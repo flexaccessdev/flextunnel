@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use jni::errors::ErrorPolicy;
 use jni::objects::{JClass, JObject, JString};
 use jni::strings::JNIString;
-use jni::sys::{jboolean, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::{Env, EnvUnowned, jni_str};
 
 use crate::{FlextunnelHandle, fetch_server_routes_inner, start_session, stop_session};
@@ -183,6 +183,17 @@ pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_init<'cal
             Ok(())
         })
         .resolve::<ThrowIllegalState>()
+}
+
+/// `protocolVersion(): Int` — the protocol version this library speaks
+/// (`flextunnel_protocol_version`), shown next to the core version so the user
+/// can match it against the server's `flextunnel --version`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_protocolVersion<'caller>(
+    _unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> jint {
+    jint::from(flextunnel_core::proxy::signaling::PROTOCOL_VERSION)
 }
 
 /// `generateClientKey(): String` — the

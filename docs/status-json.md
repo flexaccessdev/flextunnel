@@ -11,8 +11,9 @@ curl -sS -x socks5h://127.0.0.1:1080 http://flextunnel.internal/status.json
 curl -sS -x http://127.0.0.1:8081 http://flextunnel.internal/status.json
 ```
 
-Top level: `version`, `socks_listen`, `http_listen`, `idle_timeout_secs`, the
-routing table under `routes`, and one entry per destination under
+Top level: `version` (the release), `protocol` (the protocol version, which a
+server must match to connect), `socks_listen`, `http_listen`,
+`idle_timeout_secs`, the routing table under `routes`, and one entry per destination under
 `destinations`.
 
 Each `routes` entry:
@@ -47,6 +48,6 @@ Fetching it connects to that server if it is not connected.
 curl -sS -x socks5h://127.0.0.1:1080 http://flextunnel.internal/servers/machine1/status.json
 ```
 
-Fields: `version`, `server_node_id`, `routed_domains`, `routed_cidrs`,
+Fields: `version`, `protocol`, `server_node_id`, `routed_domains`, `routed_cidrs`,
 `host_aliases`, and duplicate-id blocklist counts under
 `duplicate_id_blocklist`.

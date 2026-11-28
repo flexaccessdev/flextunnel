@@ -48,6 +48,9 @@ pub enum StatusFormat {
 #[template(path = "server_status.html")]
 pub struct ServerStatusTemplate {
     pub version: &'static str,
+    /// [`super::signaling::PROTOCOL_VERSION`]: what a client must speak to
+    /// connect, whatever its release.
+    pub protocol: u16,
     pub node_id: String,
     pub routed_domains: Vec<String>,
     pub routed_cidrs: Vec<String>,
@@ -73,6 +76,7 @@ struct ServerStatusTextTemplate<'a> {
 #[derive(Serialize)]
 struct ServerStatusJson<'a> {
     version: &'static str,
+    protocol: u16,
     server_node_id: &'a str,
     routed_domains: &'a [String],
     routed_cidrs: &'a [String],
@@ -155,6 +159,7 @@ fn render_status_json(tpl: &ServerStatusTemplate) -> Result<String, serde_json::
         .collect();
     let payload = ServerStatusJson {
         version: tpl.version,
+        protocol: tpl.protocol,
         server_node_id: &tpl.node_id,
         routed_domains: &tpl.routed_domains,
         routed_cidrs: &tpl.routed_cidrs,

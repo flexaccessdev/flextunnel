@@ -113,6 +113,7 @@ struct DestinationJson<'a> {
 #[derive(Serialize)]
 struct ClientStatusJson<'a> {
     version: &'static str,
+    protocol: u16,
     socks_listen: Option<String>,
     http_listen: Option<String>,
     /// Seconds an unused connection is kept; `null` when one is never closed
@@ -324,6 +325,7 @@ struct Row<'a> {
 #[template(path = "client_status.html")]
 struct ClientStatusHtml<'a> {
     version: &'static str,
+    protocol: u16,
     socks_listen: String,
     http_listen: String,
     idle_timeout: String,
@@ -335,6 +337,7 @@ struct ClientStatusHtml<'a> {
 #[template(path = "client_status.txt")]
 struct ClientStatusText<'a> {
     version: &'static str,
+    protocol: u16,
     socks_listen: String,
     http_listen: String,
     idle_timeout: String,
@@ -419,6 +422,7 @@ fn render_at(
 ) -> (&'static str, &'static str, String) {
     let routes = routes(status, table);
     let version = env!("CARGO_PKG_VERSION");
+    let protocol = signaling::PROTOCOL_VERSION;
     let addr =
         |a: Option<std::net::SocketAddr>| a.map_or_else(|| "off".to_string(), |a| a.to_string());
     let idle_timeout = match status.idle_timeout {
@@ -428,6 +432,7 @@ fn render_at(
     let rendered = match format {
         StatusFormat::Html => ClientStatusHtml {
             version,
+            protocol,
             socks_listen: addr(status.socks_listen),
             http_listen: addr(status.http_listen),
             idle_timeout,
@@ -438,6 +443,7 @@ fn render_at(
         .map_err(|e| e.to_string()),
         StatusFormat::Text => ClientStatusText {
             version,
+            protocol,
             socks_listen: addr(status.socks_listen),
             http_listen: addr(status.http_listen),
             idle_timeout,
@@ -449,6 +455,7 @@ fn render_at(
         StatusFormat::Json => {
             let payload = ClientStatusJson {
                 version,
+                protocol,
                 socks_listen: status.socks_listen.map(|a| a.to_string()),
                 http_listen: status.http_listen.map(|a| a.to_string()),
                 idle_timeout_secs: status.idle_timeout.map(|idle| idle.as_secs()),
@@ -880,6 +887,8 @@ mod tests {
         assert_eq!(line, "200 OK");
         assert_eq!(content_type, CONTENT_TYPE_JSON);
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(json["protocol"], signaling::PROTOCOL_VERSION);
         assert_eq!(json["socks_listen"], "127.0.0.1:1080");
         assert!(json["http_listen"].is_null());
         assert_eq!(json["idle_timeout_secs"], 300);

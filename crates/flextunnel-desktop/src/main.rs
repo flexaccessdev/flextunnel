@@ -29,7 +29,7 @@ mod view;
 
 fn main() -> iced::Result {
     logging::init();
-    flextunnel_core::app::log_version(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    flextunnel_core::app::log_version(env!("CARGO_PKG_NAME"));
     flextunnel_core::app::raise_fd_limit();
     if let Err(e) = config::init_store() {
         log::error!("No settings store; settings cannot be loaded or saved: {e:#}");

@@ -142,11 +142,15 @@ pub fn build_runtime() -> Result<tokio::runtime::Runtime> {
     runtime_builder().build().map_err(Into::into)
 }
 
-/// Log the running binary's name and version. Callers pass their own crate's
-/// `env!("CARGO_PKG_NAME")` / `env!("CARGO_PKG_VERSION")`, since those must be
-/// resolved in the binary crate, not here.
-pub fn log_version(pkg_name: &str, pkg_version: &str) {
-    log::info!("{pkg_name} v{pkg_version}");
+/// Log the running binary's name, version and the protocol it speaks
+/// ([`crate::proxy::signaling::VERSION_WITH_PROTOCOL`]). Callers pass their own
+/// crate's `env!("CARGO_PKG_NAME")`, since that must be resolved in the binary
+/// crate, not here.
+pub fn log_version(pkg_name: &str) {
+    log::info!(
+        "{pkg_name} v{}",
+        crate::proxy::signaling::VERSION_WITH_PROTOCOL
+    );
 }
 
 /// Resolve when a shutdown signal arrives: SIGTERM or SIGINT on Unix, Ctrl-C

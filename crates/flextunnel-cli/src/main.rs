@@ -36,7 +36,7 @@ use flextunnel_core::{auth, config, secret, server};
 
 #[derive(Parser)]
 #[command(name = "flextunnel")]
-#[command(version)]
+#[command(version = flextunnel_core::proxy::signaling::VERSION_WITH_PROTOCOL)]
 #[command(about = "SOCKS5/HTTP proxy and port forwards over QUIC — split tunnel via iroh P2P")]
 struct Args {
     #[command(subcommand)]
@@ -234,7 +234,7 @@ enum ClientAction {
 }
 
 fn log_version() {
-    app::log_version(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    app::log_version(env!("CARGO_PKG_NAME"));
 }
 
 /// Whether the command runs with the stderr logger. Not for `client start

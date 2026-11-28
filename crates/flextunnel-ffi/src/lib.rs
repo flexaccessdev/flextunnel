@@ -234,6 +234,15 @@ pub extern "C" fn flextunnel_init_logging() {
     );
 }
 
+/// The protocol version this library speaks
+/// ([`flextunnel_core::proxy::signaling::PROTOCOL_VERSION`]), for the app to
+/// show next to the core version: a client connects to a server only when the
+/// two numbers match, which `flextunnel --version` prints server-side.
+#[unsafe(no_mangle)]
+pub extern "C" fn flextunnel_protocol_version() -> u16 {
+    flextunnel_core::proxy::signaling::PROTOCOL_VERSION
+}
+
 /// Generate a fresh client authentication keypair. Writes
 /// `{"created":"<UTC>","public_key":"ed25519-pub:...","secret_key":"ed25519-sec:..."}`
 /// to `out_buf`. The app stores the secret key in the keychain and shows the

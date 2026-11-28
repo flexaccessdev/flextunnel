@@ -517,9 +517,12 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         footer = footer.push(text(notice.as_str()).size(10).style(style::dim_text));
     }
     footer = footer.push(
-        text(concat!("v", env!("CARGO_PKG_VERSION")))
-            .size(10)
-            .style(style::faint_text),
+        text(format!(
+            "v{}",
+            flextunnel_core::proxy::signaling::VERSION_WITH_PROTOCOL
+        ))
+        .size(10)
+        .style(style::faint_text),
     );
 
     container(column![scrollable(list).height(Fill).spacing(4), footer].spacing(10))

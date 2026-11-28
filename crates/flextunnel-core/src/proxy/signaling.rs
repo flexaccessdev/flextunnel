@@ -14,12 +14,33 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// The protocol version as a bare literal, the one place the number is written:
+/// [`PROTOCOL_VERSION`] and [`VERSION_WITH_PROTOCOL`] are both spelled from it,
+/// so they cannot drift apart.
+macro_rules! protocol_version {
+    () => {
+        14
+    };
+}
+
 /// flextunnel protocol version. v14: routing moved to the client — the
 /// `HelloResponse` no longer carries the server's routed set, and a stream
 /// request can ask for the server's own loopback or status page explicitly
 /// ([`StreamRequest`]) instead of through a reserved hostname. A peer on
 /// another version is turned away at the version check, before authentication.
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = protocol_version!();
+
+/// The package version with the protocol it speaks, e.g. `0.0.116 (protocol 14)`:
+/// what `flextunnel --version` and the startup log print, so a user can compare
+/// a server and a client (CLI or app) at a glance. Releases interoperate exactly
+/// when the protocol numbers match, whatever their package versions. Every
+/// crate shares the workspace version, so this crate's is the binary's.
+pub const VERSION_WITH_PROTOCOL: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (protocol ",
+    protocol_version!(),
+    ")"
+);
 
 /// Maximum auth-handshake message size (64 KiB) — far above what a `Hello` or
 /// `HelloResponse` needs, while still bounding a misbehaving peer.
@@ -396,6 +417,17 @@ pub fn map_io_err(e: &io::Error) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_string_carries_the_protocol_version() {
+        assert_eq!(
+            VERSION_WITH_PROTOCOL,
+            format!(
+                "{} (protocol {PROTOCOL_VERSION})",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
 
     /// An IP literal in domain form is the address it names, however it is
     /// spelled; a hostname, or something only a hostname can be, stays one.

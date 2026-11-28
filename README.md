@@ -88,11 +88,14 @@ ensures both peers speak the flextunnel protocol but provides no access control
 on its own.
 
 Clients and servers are compatible when they speak the same wire protocol
-version (`PROTOCOL_VERSION` in `crates/flextunnel-core/src/proxy/signaling.rs`),
-not when they run the same release: the handshake compares only that number,
-so different releases on one protocol version work together. There is no
-compatibility across protocol versions; a release that bumps it needs every
-client and server it talks to upgraded too.
+version, not when they run the same release: the handshake compares only that
+number, so different releases on one protocol version work together.
+`flextunnel --version` prints it (`flextunnel 0.0.116 (protocol 14)`), and so do
+the startup log and the desktop app's footer; the iOS and Android apps read it
+from the core library. In the source it is `PROTOCOL_VERSION` in
+`crates/flextunnel-core/src/proxy/signaling.rs`. There is no compatibility
+across protocol versions; a release that bumps it needs every client and server
+it talks to upgraded too.
 
 All payload is end-to-end encrypted by QUIC/TLS 1.3.
 
