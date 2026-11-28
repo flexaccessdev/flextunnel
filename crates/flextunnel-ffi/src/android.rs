@@ -124,11 +124,13 @@ fn throw(env: &mut Env<'_>, message: &str) {
     if env.exception_check() {
         return;
     }
-    if let Err(e) = env.throw_new(
+    match env.throw_new(
         jni_str!("java/lang/IllegalStateException"),
         JNIString::new(message),
     ) {
-        log::error!("cannot throw IllegalStateException({message}): {e}");
+        // jni reports the exception it just threw as pending: that is success.
+        Ok(()) | Err(jni::errors::Error::JavaException) => {}
+        Err(e) => log::error!("cannot throw IllegalStateException({message}): {e}"),
     }
 }
 
