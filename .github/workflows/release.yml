@@ -145,8 +145,9 @@ jobs:
       - uses: cargo-bins/cargo-binstall@main
 
       - name: Package desktop app (.dmg, unsigned)
-        # Unsigned: browser downloads get the quarantine attribute; the README
-        # documents the standard curl/xattr workaround. build-macos-dmg.sh wraps
+        # Unsigned: browser downloads get the quarantine attribute; the desktop
+        # guide (flexaccess.dev/flextunnel/desktop#install) documents the
+        # standard curl/xattr workaround. build-macos-dmg.sh wraps
         # the cargo-packager .app in a drag-to-Applications disk image with its
         # own volume icon.
         run: |
