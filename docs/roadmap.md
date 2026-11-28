@@ -13,10 +13,23 @@ document of their own.
   client ids and their pitfalls, a signaling-server path for prompt
   duplicate-server detection, and client-side acknowledgement and flagging
   of duplicates.
-- [Client blocking mode](../README.md#roadmap): refusing targets that no
+- [Client blocking mode](#client-blocking-mode): refusing targets that no
   destination routes instead of connecting them directly.
 - [Under consideration](#under-consideration): items not yet planned.
   - [Dynamic configuration](#dynamic-configuration)
+
+## Client blocking mode
+
+Today the proxy listeners **always direct-connect** a target that no
+destination routes (split-tunneling), and this is the same for the desktop
+and iOS clients (they share the same core). A future client option — likely
+`routed_mode = "block" | "direct"` (default `"direct"`) — will let a client
+instead **refuse** such a connection, returning a SOCKS5 error to the local
+app rather than falling back to a direct connection. This is aimed mainly at
+the desktop client, where blocking unrouted traffic can be preferable to
+letting it leak out directly; the iOS client keeps defaulting to
+direct-connect. (A server's `0x02` rejection of a target off its own routed
+set is a separate, server-side control and is unaffected.)
 
 ## Under consideration
 
