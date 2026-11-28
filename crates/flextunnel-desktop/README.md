@@ -74,6 +74,24 @@ A dev store (either variable) never touches the login item, so a debug or test
 binary neither registers itself to start at login nor re-points a real
 install's login item at itself.
 
+## Recovery
+
+- **Server identity.** The identity key behind the server's endpoint id is
+  kept sealed in the settings store. *Replace identity…* (under the endpoint
+  id in the server pane) generates or imports another, warning first that
+  clients must then switch to the new endpoint id; *Export key…* copies the
+  current one to move the server to another computer. If the keychain loses
+  it, the same place offers *Import key…* to restore it and keep the endpoint
+  id, or *Generate new identity…* when it is gone for good (clients then
+  switch to the new endpoint id).
+- **Settings store.** If `profiles.json` cannot be loaded or unsealed, or its
+  sealed format version differs, the app blocks saves and offers **Quit** or
+  **Start fresh**. Quit preserves the file for recovery; Start fresh saves the
+  reset state. A sealed-format mismatch clears secrets and requires
+  re-entering them; to keep them, quit and run the build that wrote the file.
+  If the store does not unseal because the "Flextunnel Safe Storage" keychain
+  entry was deleted or replaced, quit and restore that entry.
+
 ## How it fits together
 
 ```

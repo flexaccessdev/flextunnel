@@ -190,6 +190,10 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
 - [`docs/benchmarks.md`](docs/benchmarks.md) — what a forward or `client nc`
   carries, what limits it, the Linux UDP buffer limit worth raising, and the
   measurements of the current version against an earlier one.
+- [`docs/status-json.md`](docs/status-json.md) — the fields of the client's
+  and servers' `status.json` pages, for scripts.
+- [`docs/other-socks5-tools.md`](docs/other-socks5-tools.md) — `nc -X`,
+  `proxychains-ng` and package managers through the SOCKS5 listener.
 - [`docs/roadmap.md`](docs/roadmap.md) — the roadmap: an index of the topic
   roadmaps, and the items under consideration that have no document of their
   own (dynamic configuration, for when uptime matters).
