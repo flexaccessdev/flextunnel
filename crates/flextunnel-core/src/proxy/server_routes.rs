@@ -210,6 +210,7 @@ mod tests {
             let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
             let template = ServerStatusTemplate {
                 version: "0.0.0",
+                protocol: 0,
                 node_id: "serverid".to_string(),
                 routed_domains: strings(routed_domains),
                 routed_cidrs: strings(routed_cidrs),

@@ -47,6 +47,7 @@
 #define FLEXTUNNEL_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,6 +62,14 @@ typedef struct FlextunnelHandle FlextunnelHandle;
  * "warn". Idempotent; safe to call more than once.
  */
 void flextunnel_init_logging(void);
+
+/*
+ * The protocol version this library speaks. A client connects to a server
+ * only when the two match; show it next to the core version so the user can
+ * compare it with what `flextunnel --version` prints on the server, e.g.
+ * "0.0.116 (protocol 14)".
+ */
+uint16_t flextunnel_protocol_version(void);
 
 /*
  * Generate a fresh client authentication keypair. Writes

@@ -1,5 +1,6 @@
 flextunnel client status
 version: {{ version }}
+protocol: {{ protocol }}
 socks5: {{ socks_listen }}
 http: {{ http_listen }}
 idle timeout: {{ idle_timeout }}

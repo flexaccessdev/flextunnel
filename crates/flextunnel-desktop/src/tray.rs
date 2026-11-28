@@ -273,7 +273,10 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&MenuItem::with_id(
             "version",
-            concat!("flextunnel v", env!("CARGO_PKG_VERSION")),
+            format!(
+                "flextunnel v{}",
+                flextunnel_core::proxy::signaling::VERSION_WITH_PROTOCOL
+            ),
             false,
             None,
         ))?;

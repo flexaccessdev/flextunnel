@@ -185,6 +185,7 @@ impl ProxyServer {
         let bl = self.blocklist.lock().expect("blocklist lock");
         ServerStatusTemplate {
             version: env!("CARGO_PKG_VERSION"),
+            protocol: super::signaling::PROTOCOL_VERSION,
             node_id: self.own_id.to_string(),
             routed_domains: self.routed_domains.clone(),
             routed_cidrs: self.routed_cidrs.clone(),

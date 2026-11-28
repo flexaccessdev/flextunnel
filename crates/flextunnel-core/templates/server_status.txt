@@ -1,5 +1,6 @@
 flextunnel server status
 version: {{ tpl.version }}
+protocol: {{ tpl.protocol }}
 server_node_id: {{ tpl.node_id }}
 
 routed_domains:
