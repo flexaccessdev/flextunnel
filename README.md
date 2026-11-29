@@ -61,9 +61,9 @@ the server decides which client keys it authorizes. It is **not** a multi-tenant
 service and assumes the peers it admits are trusted. An authorized client can
 reach the server's loopback and any targets the server's `routed_domains` and
 `routed_cidrs` allow. The server checks the requested name before applying any
-host alias or resolving it. Use host-level controls to restrict which addresses
-the server itself can reach. It addresses on-path attackers with encryption and
-per-client keypairs, and catches accidental
+host alias or resolving it. Authorize keys accordingly, and use host-level
+controls to restrict which addresses the server itself can reach. It addresses
+on-path attackers with encryption and per-client keypairs, and catches accidental
 misconfiguration (e.g. duplicate-id detection catching two clients or servers
 started with the same identity — an operator guard rail, not an adversary
 defense).
@@ -210,8 +210,9 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
 
 flextunnel and **ezvpn** share the iroh transport and the flexaccess-keys
 Ed25519 client key format. Each has its own wire protocol and authentication
-transcript. ezvpn creates a TUN device and sends IP packets in QUIC datagrams.
-flextunnel runs with ordinary user privileges and carries TCP connections in
+transcript. ezvpn creates a TUN device, which its CLI needs root for, and sends
+IP packets in unreliable QUIC datagrams. flextunnel exposes SOCKS5/HTTP proxy
+listeners, runs with ordinary user privileges, and carries TCP connections in
 reliable QUIC streams.
 
 ## License
