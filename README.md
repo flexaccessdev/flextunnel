@@ -58,11 +58,12 @@ local app ──SOCKS5/HTTP──► flextunnel client (optional listeners, e.g.
 flextunnel lets a set of **trusted clients** reach resources on the **server's**
 side of the network. Both ends are run by the same trusted party: whoever runs
 the server decides which client keys it authorizes. It is **not** a multi-tenant
-service and does not defend the server against the clients it admits — a client
-with an authorized key can, by design, reach whatever the server's network can
-reach (including the server's own `localhost`). Authorize keys accordingly, and
-scope the server's network access if that reach is too broad. The threats it does
-address are on-path attackers (encryption + per-client keypairs) and accidental
+service and assumes the peers it admits are trusted. An authorized client can
+reach the server's loopback and any targets the server's `routed_domains` and
+`routed_cidrs` allow. The server checks the requested name before applying any
+host alias or resolving it. Use host-level controls to restrict which addresses
+the server itself can reach. It addresses on-path attackers with encryption and
+per-client keypairs, and catches accidental
 misconfiguration (e.g. duplicate-id detection catching two clients or servers
 started with the same identity — an operator guard rail, not an adversary
 defense).
@@ -90,7 +91,7 @@ on its own.
 Clients and servers are compatible when they speak the same wire protocol
 version, not when they run the same release: the handshake compares only that
 number, so different releases on one protocol version work together.
-`flextunnel --version` prints it (`flextunnel 0.0.116 (protocol 14)`), and so do
+`flextunnel --version` prints it (`flextunnel X.Y.Z (protocol N)`), and so do
 the startup log and the desktop app's footer; the iOS and Android apps read it
 from the core library. In the source it is `PROTOCOL_VERSION` in
 `crates/flextunnel-core/src/proxy/signaling.rs`. There is no compatibility
@@ -169,7 +170,7 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
 ## Development docs
 
 - [flexaccess-iroh docs](https://github.com/flexaccessdev/flexaccess-iroh/tree/main/docs) —
-  the iroh transport layer shared with [tunnel-rs](https://github.com/andrewtheguy/tunnel-rs)
+  the iroh transport layer shared with [tunnel-rs](https://github.com/flexaccessdev/tunnel-rs)
   and [ezvpn](https://github.com/flexaccessdev/ezvpn):
   [relays and address lookup](https://github.com/flexaccessdev/flexaccess-iroh/blob/main/docs/relays-and-address-lookup.md)
   (default vs custom relays, relay hints, the per-relay startup probe, relay auth
@@ -207,11 +208,11 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
 
 ## How it relates to ezvpn
 
-flextunnel is modeled on the sibling project **ezvpn** (an IP-over-QUIC VPN),
-reusing its iroh transport and secret-key identity (client access control is
-flextunnel's own ed25519 keypair scheme). The difference: ezvpn creates a TUN device and ships IP packets over
-unreliable QUIC datagrams (and needs root); flextunnel exposes SOCKS5/HTTP proxy
-listeners and tunnels TCP over reliable QUIC streams (and needs no root).
+flextunnel and **ezvpn** share the iroh transport and the flexaccess-keys
+Ed25519 client key format. Each has its own wire protocol and authentication
+transcript. ezvpn creates a TUN device and sends IP packets in QUIC datagrams.
+flextunnel runs with ordinary user privileges and carries TCP connections in
+reliable QUIC streams.
 
 ## License
 

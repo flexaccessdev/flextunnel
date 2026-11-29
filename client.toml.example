@@ -44,13 +44,13 @@
 auth_key_file = "~/.config/flextunnel/client.key"
 
 # Optional iroh tuning.
-# Custom relays (two or more for failover), used for every destination that
-# does not name its own. Configuring custom relays disables n0 internet
-# discovery (pkarr/DNS) — a server is reached via relay hints instead; mDNS
+# One custom relay is enough. Failover requires at least two distinct relays.
+# These URLs apply to every destination that does not name its own. Custom relays
+# disable n0 internet discovery (pkarr/DNS). Clients use relay hints, and mDNS
 # local-network discovery stays on. relay_auth_token is an optional shared
 # bearer token sent to every custom relay's WebSocket upgrade; it is only
 # valid with custom relay_urls (rejected with the default iroh relays).
-# relay_urls = ["https://relay-a.example", "https://relay-b.example"]
+# relay_urls = ["https://relay.example"]
 # relay_auth_token = "shared-relay-secret"
 
 # Whether the custom relays serve QUIC address discovery, all of them or none

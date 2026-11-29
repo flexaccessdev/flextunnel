@@ -84,12 +84,12 @@ handshake authenticates it. An empty allowlist disables the quick ALPN
 entirely (a normal server rejects every quick dial).
 
 ### 2. Auth handshake (control stream)
-The protocol version is `PROTOCOL_VERSION = 14`. It is the only compatibility
+The protocol version is `PROTOCOL_VERSION = N`. It is the only compatibility
 check between peers — release numbers are never compared, so any two releases
 on the same protocol version interoperate, and a peer on another one is turned
 away before authentication. The number is written once, and the user-facing
-version string is built from it (`VERSION_WITH_PROTOCOL`, `0.0.116 (protocol
-14)`), which `flextunnel --version`, the startup log and the desktop app show.
+version string is built from it (`VERSION_WITH_PROTOCOL`, `X.Y.Z (protocol N)`),
+which `flextunnel --version`, the startup log and the desktop app show.
 The C FFI exposes it as `flextunnel_protocol_version()` and JNI as
 `FlextunnelNative.protocolVersion()`, for the mobile apps to show next to the
 core version. On the first bi-stream a

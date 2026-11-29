@@ -17,8 +17,8 @@ secret_file = "./server.key"
 authorized_keys_file = "./authorized_keys"
 
 # Optional iroh tuning.
-# Custom relay(s), two or more for failover. Configuring custom relays disables
-# n0 internet discovery (pkarr/DNS) — clients reach the server via relay hints
+# One custom relay is enough. Failover requires at least two distinct relays.
+# Custom relays disable n0 internet discovery (pkarr/DNS). Clients reach the server via relay hints
 # instead; mDNS local-network discovery stays on. relay_auth_token is an
 # optional shared bearer token sent to every custom relay's WebSocket upgrade;
 # it is only valid with custom relay_urls (rejected with the default iroh
