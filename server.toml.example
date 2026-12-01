@@ -29,8 +29,8 @@ authorized_keys_file = "./authorized_keys"
 # Whether the custom relays serve QUIC address discovery, all of them or none
 # (default: true). Set false for relays behind a Cloudflare Tunnel or another
 # HTTP-only front: left on, iroh probes them for it and each start can wait
-# out its 3 s probe timeout. Only valid with custom relay_urls; set it the
-# same on the clients.
+# out its 3 s probe timeout. Only valid with custom relay_urls. Local to this
+# server: it need not match the clients'.
 # relay_quic_addr_discovery = false
 
 # Duplicate-id blocklist (JSON). This path is fixed at
