@@ -68,8 +68,9 @@ Windows also this repo's snapshots in the build cache's restic repository.
 
 `scripts/miri.sh` runs the iOS FFI tests listed in
 [`scripts/miri-tests.txt`](../scripts/miri-tests.txt) under Miri, installing
-its pinned nightly with Miri if missing. The session test runs on Linux only:
-its tokio runtime needs epoll, which Miri emulates, and not kqueue. Windows has
+its pinned nightly with Miri if missing. The tests that hold a key (a session
+through its handle, the exports of a real key) are not among them: an
+ML-DSA-87 key is made and read by aws-lc, C code that Miri cannot call. Windows has
 no Miri leg: its only unsafe is the Win32 calls in the CLI's pipe security,
 which Miri cannot run.
 

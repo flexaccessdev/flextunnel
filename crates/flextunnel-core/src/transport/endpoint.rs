@@ -1,13 +1,12 @@
 //! flextunnel's endpoints: what this program layers onto the shared
-//! [`flexaccess_iroh::endpoint`] builder — its two ALPNs, the native
-//! quick-client allowlist hook, the client/server identity rules, and the
-//! client's rebuildable endpoint handle ([`ClientEndpoint`], the reconnect
+//! [`flexaccess_iroh::endpoint`] builder — its ALPN, the client/server
+//! identity rules, and the client's rebuildable endpoint handle ([`ClientEndpoint`], the reconnect
 //! loop's escalation for a wedged endpoint). Relay configuration, the
 //! per-relay startup probe, the bind-and-come-online policy, and the server's
 //! in-place home-relay failover come from the shared crate; the server's
 //! secret-key file is [`crate::secret`]'s.
 
-use crate::transport::{ALPN, QUICK_ALPN, build_quic_transport_config};
+use crate::transport::{ALPN, build_quic_transport_config};
 use anyhow::{Context, Result};
 use flexaccess_iroh::endpoint::{
     CreatedEndpoint, EndpointOptions, create_endpoint, endpoint_builder,
@@ -17,68 +16,17 @@ use flexaccess_iroh::relay::online_timeout;
 use futures::future::BoxFuture;
 use iroh::{
     Endpoint, EndpointId, SecretKey,
-    endpoint::{
-        AfterHandshakeOutcome, Builder as EndpointBuilder, Connection, EndpointHooks, Side, VarInt,
-    },
+    endpoint::{Builder as EndpointBuilder, Side},
 };
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::task::TaskTracker;
 
 pub use flexaccess_iroh::relay::{RELAY_CONNECT_TIMEOUT, RelayConfig};
 
-/// QUIC application close code sent when a quick client on [`QUICK_ALPN`] is
-/// rejected by the endpoint-id allowlist (distinct from the in-band
-/// auth-failure code `1` and the duplicate-id code `2` used on the keypair
-/// client path).
-pub const CLOSE_NOT_ALLOWLISTED: u32 = 3;
-
-/// Native allowlist access control: an [`EndpointHooks`] that rejects inbound
-/// [`QUICK_ALPN`] connections whose TLS-authenticated endpoint id is not one
-/// of the allowed quick clients. Runs the moment the handshake completes, so
-/// a rejected peer never reaches the accept loop; the dialer sees the
-/// connection close with [`CLOSE_NOT_ALLOWLISTED`] and the reason text.
-///
-/// The allowlist is the sole and mandatory credential on that ALPN, so an
-/// empty set disables quick mode entirely. Inbound [`ALPN`] client
-/// connections pass through (gated by their keypair handshake).
-#[derive(Debug)]
-pub struct AllowlistHook {
-    /// Clients allowed to connect over [`QUICK_ALPN`] (normally a single id,
-    /// entered on the quick server).
-    quick_clients: HashSet<EndpointId>,
-}
-
-impl AllowlistHook {
-    pub fn new(quick_clients: HashSet<EndpointId>) -> Self {
-        Self { quick_clients }
-    }
-}
-
-impl EndpointHooks for AllowlistHook {
-    async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
-        if conn.side() != Side::Server || conn.alpn() != QUICK_ALPN {
-            return AfterHandshakeOutcome::Accept;
-        }
-        let remote_id = conn.remote_id();
-        if self.quick_clients.contains(&remote_id) {
-            return AfterHandshakeOutcome::Accept;
-        }
-        let reason = if self.quick_clients.is_empty() {
-            "quick mode is not enabled on this server"
-        } else {
-            "client id is not on this server's quick-client allowlist"
-        };
-        log::warn!("Rejecting quick client {remote_id}: {reason}");
-        AfterHandshakeOutcome::Reject {
-            error_code: VarInt::from_u32(CLOSE_NOT_ALLOWLISTED),
-            reason: reason.as_bytes().to_vec(),
-        }
-    }
-}
-
-/// The shared base builder with flextunnel's QUIC transport tuning. mDNS
+/// The shared base builder with flextunnel's QUIC transport tuning. Its TLS
+/// is the shared crate's crypto provider, which requires ML-KEM-1024 of every
+/// connection an endpoint accepts ([`flexaccess_iroh::crypto`]). mDNS
 /// local-network discovery is on (the shared crate's `mdns` feature; compiled
 /// out on iOS by the crate itself).
 fn base_builder(relay_config: &RelayConfig, side: Side) -> Result<EndpointBuilder> {
@@ -93,19 +41,11 @@ fn base_builder(relay_config: &RelayConfig, side: Side) -> Result<EndpointBuilde
 }
 
 /// What makes an endpoint a flextunnel server's, whatever base it is built
-/// on: its persistent identity, the client [`ALPN`] and the quick-client
-/// [`QUICK_ALPN`], and an [`AllowlistHook`] over `quick_clients` gating the
-/// latter natively (an empty set = quick mode disabled). Applied here and
-/// nowhere else, so the hermetic tests' loopback servers get exactly what a
-/// real one does.
-pub(crate) fn server_setup(
-    base: EndpointBuilder,
-    secret: SecretKey,
-    quick_clients: HashSet<EndpointId>,
-) -> EndpointBuilder {
-    base.alpns(vec![ALPN.to_vec(), QUICK_ALPN.to_vec()])
-        .hooks(AllowlistHook::new(quick_clients))
-        .secret_key(secret)
+/// on: its identity (where clients dial; it authenticates nothing) and the
+/// [`ALPN`]. Applied here and nowhere else, so the hermetic tests' loopback
+/// servers get exactly what a real one does.
+pub(crate) fn server_setup(base: EndpointBuilder, secret: SecretKey) -> EndpointBuilder {
+    base.alpns(vec![ALPN.to_vec()]).secret_key(secret)
 }
 
 /// Create a server endpoint on the shared base (its identity published on the
@@ -138,22 +78,10 @@ pub async fn create_server_endpoint(
     .await
 }
 
-/// A client endpoint builder. A client never publishes its address (it only
-/// dials out), even with a quick-mode secret bound as its identity.
-fn client_builder(
-    relay_config: &RelayConfig,
-    secret: Option<SecretKey>,
-) -> Result<EndpointBuilder> {
-    let mut builder = base_builder(relay_config, Side::Client)?;
-    if let Some(secret) = secret {
-        builder = builder.secret_key(secret);
-    }
-    Ok(builder)
-}
-
 /// Create a client endpoint (ephemeral identity) that can rebuild itself
-/// mid-session. The first creation probes every custom relay and must come
-/// online (see [`create_endpoint`]); rebuilds are tolerant (see
+/// mid-session. A client never publishes its address (it only dials out). The
+/// first creation probes every custom relay and must come online (see
+/// [`create_endpoint`]); rebuilds are tolerant (see
 /// [`rebuild_client_endpoint`]).
 ///
 /// The closes that creation stops waiting for — a relay probe's, or the
@@ -164,36 +92,13 @@ pub async fn create_client_endpoint(
     relay_config: &RelayConfig,
     closes: &PendingCloses,
 ) -> Result<ClientEndpoint> {
-    create_client(relay_config, None, closes).await
-}
-
-/// Create a **quick-mode** client endpoint: same as [`create_client_endpoint`]
-/// but bound to the given (session-ephemeral) `secret`, so the endpoint id the
-/// user entered on the quick server is the id this endpoint presents in the
-/// TLS handshake — that id is the quick client's sole credential. The
-/// identity is still never published (the client only dials), so pkarr
-/// publishing stays off exactly as for an anonymous client, and a rebuild
-/// keeps the same id.
-pub async fn create_quick_client_endpoint(
-    relay_config: &RelayConfig,
-    secret: SecretKey,
-    closes: &PendingCloses,
-) -> Result<ClientEndpoint> {
-    create_client(relay_config, Some(secret), closes).await
-}
-
-async fn create_client(
-    relay_config: &RelayConfig,
-    secret: Option<SecretKey>,
-    closes: &PendingCloses,
-) -> Result<ClientEndpoint> {
     // A relay that failed the startup probe stays out of this endpoint's relay
     // map for its lifetime: a client only dials, runs no failover, and
     // reaches the server through the relay hints it attaches, so a rebuilt
     // endpoint (below) goes back to the full configured set instead.
     let CreatedEndpoint { endpoint, .. } = create_endpoint(
         relay_config,
-        client_builder(relay_config, secret.clone())?,
+        base_builder(relay_config, Side::Client)?,
         closes,
     )
     .await?;
@@ -201,9 +106,8 @@ async fn create_client(
         let relay_config = relay_config.clone();
         Arc::new(move || {
             let relay_config = relay_config.clone();
-            let secret = secret.clone();
             Box::pin(async move {
-                let builder = client_builder(&relay_config, secret)?;
+                let builder = base_builder(&relay_config, Side::Client)?;
                 rebuild_client_endpoint(&relay_config, builder).await
             })
         })
@@ -323,8 +227,8 @@ impl ClientEndpoint {
         self.current.read().expect("endpoint lock").endpoint.clone()
     }
 
-    /// The current endpoint id. Changes on rebuild for an ephemeral identity;
-    /// stable when the factory binds a fixed secret (quick mode).
+    /// The current endpoint id. A client's identity is ephemeral, so it
+    /// changes on rebuild.
     pub fn id(&self) -> EndpointId {
         self.endpoint().id()
     }
@@ -423,7 +327,7 @@ mod tests {
     fn loopback() -> EndpointBuilder {
         Endpoint::builder(presets::Empty)
             .relay_mode(RelayMode::Disabled)
-            .crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .crypto_provider(flexaccess_iroh::crypto::crypto_provider())
     }
 
     #[tokio::test]

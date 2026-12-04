@@ -2,9 +2,11 @@
 //!
 //! Two layers ride one iroh QUIC connection:
 //!
-//! * **Connection auth** — a [`Hello`]/[`HelloResponse`] exchange on the first
-//!   bi-stream, framed with the length-prefixed [`write_message`]/[`read_message`]
-//!   helpers (adapted from ezvpn's signaling).
+//! * **Connection auth** — on the first bi-stream, the client's [`AuthInit`],
+//!   the server's [`ServerProof`], then a [`Hello`]/[`HelloResponse`] exchange
+//!   once the client has checked that proof, each framed with the
+//!   length-prefixed [`write_message`]/[`read_message`] helpers (adapted from
+//!   ezvpn's signaling).
 //! * **Per-SOCKS5-connection** — each subsequent bi-stream carries a compact
 //!   binary request header (reusing SOCKS5 ATYP encoding), a one-byte reply, then
 //!   raw bytes in both directions.
@@ -19,18 +21,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// so they cannot drift apart.
 macro_rules! protocol_version {
     () => {
-        14
+        15
     };
 }
 
-/// flextunnel protocol version. v14: routing moved to the client — the
-/// `HelloResponse` no longer carries the server's routed set, and a stream
-/// request can ask for the server's own loopback or status page explicitly
-/// ([`StreamRequest`]) instead of through a reserved hostname. A peer on
+/// flextunnel protocol version. v15: authentication is mutual and
+/// post-quantum — the server proves an ML-DSA-87 key the client pinned
+/// ([`ServerProof`]) before the client sends its own proof ([`Hello`]), each a
+/// signature of the connection's TLS session, which is ML-KEM-1024. Quick mode
+/// authenticates the same way, with keys made for the session. A peer on
 /// another version is turned away at the version check, before authentication.
 pub const PROTOCOL_VERSION: u16 = protocol_version!();
 
-/// The package version with the protocol it speaks, e.g. `0.0.116 (protocol 14)`:
+/// The package version with the protocol it speaks, e.g. `0.0.116 (protocol 15)`:
 /// what `flextunnel --version` and the startup log print, so a user can compare
 /// a server and a client (CLI or app) at a glance. Releases interoperate exactly
 /// when the protocol numbers match, whatever their package versions. Every
@@ -42,8 +45,9 @@ pub const VERSION_WITH_PROTOCOL: &str = concat!(
     ")"
 );
 
-/// Maximum auth-handshake message size (64 KiB) — far above what a `Hello` or
-/// `HelloResponse` needs, while still bounding a misbehaving peer.
+/// Maximum auth-handshake message size (64 KiB) — far above what the largest
+/// ones need (a [`ServerProof`] or a [`Hello`]: an ML-DSA-87 public key and
+/// signature, about 9.7 KB), while still bounding a misbehaving peer.
 pub const MAX_HANDSHAKE_SIZE: usize = 64 * 1024;
 
 /// Maximum size of a control-stream frame ([`ControlMsg`]). Generous for the
@@ -76,39 +80,72 @@ pub const REP_CONN_REFUSED: u8 = 0x05;
 pub const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
 pub const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
 
-/// Public-key credential of a regular client's `Hello` (see [`crate::auth`]).
+/// Client → server: opens the auth stream (the connection's first bi-stream).
 ///
-/// Nothing in it is secret: the public key is meant to be displayed, the
-/// endpoint id is already TLS-visible, and the signature reveals nothing
-/// about the secret key — so `Debug` derives plainly.
+/// It carries the protocol version and nothing else. A QUIC stream reaches
+/// the peer only with its first bytes, so the client has to write something
+/// for the server to answer, and everything it has to say about itself waits
+/// for the server's proof.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClientAuthPayload {
-    /// The client's authentication public key (`ed25519-pub:...`), which
-    /// must be on the server's authorized-keys file.
+pub struct AuthInit {
+    pub version: u16,
+}
+
+impl AuthInit {
+    pub fn new() -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+        }
+    }
+}
+
+impl Default for AuthInit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Server → client, in answer to [`AuthInit`]: the server's authentication
+/// public key and its proof of this very connection (see [`crate::auth`]).
+/// The client checks both against the fingerprint it pinned before it sends
+/// anything else.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerProof {
+    pub version: u16,
+    /// The server's authentication public key (`mldsa87-pub:...`).
     pub public_key: String,
-    /// The iroh endpoint id this client claims to be connecting from (its
-    /// ephemeral endpoint identity). The server checks it against the
-    /// connection's TLS-authenticated `remote_id()`.
-    pub endpoint_id: String,
-    /// base64url ed25519 signature over the domain-separated `endpoint_id`
-    /// (see `auth::verify_endpoint_id_signature`), binding the credential to
-    /// this connection so a captured `Hello` cannot be replayed elsewhere.
+    /// base64url ML-DSA-87 signature of the connection's TLS session under
+    /// that key (see `auth::sign_server_proof`).
     pub signature: String,
 }
 
-/// Client → server auth handshake (first bi-stream of the connection).
+impl ServerProof {
+    pub fn new(public_key: String, signature: String) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            public_key,
+            signature,
+        }
+    }
+}
+
+/// Client → server, once the server's proof checked out: the client's
+/// credential and what it has to say about itself.
+///
+/// Nothing in it is secret: the public key is meant to be displayed and the
+/// signature reveals nothing about the secret key — so `Debug` derives
+/// plainly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
     pub version: u16,
-    /// Public-key credential for a regular [`ALPN`] client. `None` for a
-    /// quick-mode [`QUICK_ALPN`] client, whose sole credential is its
-    /// TLS-authenticated endpoint id — already checked against the server's
-    /// allowlist natively before the connection reaches the accept loop.
-    ///
-    /// [`ALPN`]: crate::transport::ALPN
-    /// [`QUICK_ALPN`]: crate::transport::QUICK_ALPN
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth: Option<ClientAuthPayload>,
+    /// The client's authentication public key (`mldsa87-pub:...`), which the
+    /// server must authorize: by its authorized-keys file, or in quick mode
+    /// by the fingerprint entered on it.
+    pub public_key: String,
+    /// base64url ML-DSA-87 signature of the connection's TLS session under
+    /// that key (see `auth::sign_client_proof`), so a captured `Hello` proves
+    /// nothing on any other connection.
+    pub signature: String,
     /// Random per-process identity of the *client process*, distinct from its
     /// (ephemeral) iroh node id. Lets the server tell a benign reconnect of one
     /// client (same nonce) apart from two distinct processes presenting the same
@@ -142,12 +179,13 @@ pub struct HelloResponse {
 }
 
 impl Hello {
-    /// A client `Hello`. `auth` is `Some` for a keypair client, `None` for
-    /// a quick-mode client (see the field docs).
-    pub fn new(auth: Option<ClientAuthPayload>, client_instance_nonce: u128) -> Self {
+    /// A client `Hello` presenting `public_key` and its proof of the
+    /// connection, `signature`.
+    pub fn new(public_key: String, signature: String, client_instance_nonce: u128) -> Self {
         Self {
             version: PROTOCOL_VERSION,
-            auth,
+            public_key,
+            signature,
             client_instance_nonce,
             duplicate_server_observed: false,
         }
@@ -176,7 +214,7 @@ impl HelloResponse {
 
 /// Control-stream frames exchanged after the auth handshake.
 ///
-/// The first bi-stream is not closed after `Hello`/`HelloResponse`; it stays
+/// The first bi-stream is not closed after the auth handshake; it stays
 /// open as a control channel. The client sends [`ControlMsg::Heartbeat`] every
 /// [`HEARTBEAT_INTERVAL`](crate::transport::HEARTBEAT_INTERVAL) and the server
 /// replies [`ControlMsg::HeartbeatAck`]. This is an app-level liveness signal
@@ -272,6 +310,40 @@ pub async fn read_message<R: AsyncReadExt + Unpin>(
     Ok(data)
 }
 
+/// Reject a handshake message whose `version` is not [`PROTOCOL_VERSION`].
+fn check_version(version: u16) -> io::Result<()> {
+    if version != PROTOCOL_VERSION {
+        return Err(io::Error::other(format!(
+            "Unsupported protocol version: {version} (expected {PROTOCOL_VERSION})"
+        )));
+    }
+    Ok(())
+}
+
+/// Encode an `AuthInit` to JSON bytes.
+pub fn encode_auth_init(init: &AuthInit) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(init).map_err(io::Error::other)
+}
+
+/// Decode an `AuthInit` from JSON bytes, validating the protocol version.
+pub fn decode_auth_init(data: &[u8]) -> io::Result<AuthInit> {
+    let init: AuthInit = serde_json::from_slice(data).map_err(io::Error::other)?;
+    check_version(init.version)?;
+    Ok(init)
+}
+
+/// Encode a `ServerProof` to JSON bytes.
+pub fn encode_server_proof(proof: &ServerProof) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(proof).map_err(io::Error::other)
+}
+
+/// Decode a `ServerProof` from JSON bytes, validating the protocol version.
+pub fn decode_server_proof(data: &[u8]) -> io::Result<ServerProof> {
+    let proof: ServerProof = serde_json::from_slice(data).map_err(io::Error::other)?;
+    check_version(proof.version)?;
+    Ok(proof)
+}
+
 /// Encode a `Hello` to JSON bytes.
 pub fn encode_hello(hello: &Hello) -> io::Result<Vec<u8>> {
     serde_json::to_vec(hello).map_err(io::Error::other)
@@ -280,12 +352,7 @@ pub fn encode_hello(hello: &Hello) -> io::Result<Vec<u8>> {
 /// Decode a `Hello` from JSON bytes, validating the protocol version.
 pub fn decode_hello(data: &[u8]) -> io::Result<Hello> {
     let hello: Hello = serde_json::from_slice(data).map_err(io::Error::other)?;
-    if hello.version != PROTOCOL_VERSION {
-        return Err(io::Error::other(format!(
-            "Unsupported protocol version: {} (expected {})",
-            hello.version, PROTOCOL_VERSION
-        )));
-    }
+    check_version(hello.version)?;
     Ok(hello)
 }
 
@@ -297,12 +364,7 @@ pub fn encode_hello_response(resp: &HelloResponse) -> io::Result<Vec<u8>> {
 /// Decode a `HelloResponse` from JSON bytes, validating the protocol version.
 pub fn decode_hello_response(data: &[u8]) -> io::Result<HelloResponse> {
     let resp: HelloResponse = serde_json::from_slice(data).map_err(io::Error::other)?;
-    if resp.version != PROTOCOL_VERSION {
-        return Err(io::Error::other(format!(
-            "Unsupported protocol version: {} (expected {})",
-            resp.version, PROTOCOL_VERSION
-        )));
-    }
+    check_version(resp.version)?;
     Ok(resp)
 }
 
@@ -486,35 +548,52 @@ mod tests {
         assert_eq!(rep, REP_HOST_UNREACHABLE);
     }
 
+    /// Tokens the size of real ones: an `mldsa87-pub:` key (3468 bytes) and a
+    /// base64url ML-DSA-87 signature (6170 bytes).
+    fn ml_dsa_87_sized() -> (String, String) {
+        (
+            format!("mldsa87-pub:{}", "k".repeat(3456)),
+            "s".repeat(6170),
+        )
+    }
+
+    #[test]
+    fn auth_init_roundtrip() {
+        let decoded = decode_auth_init(&encode_auth_init(&AuthInit::new()).unwrap()).unwrap();
+        assert_eq!(decoded.version, PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn server_proof_roundtrip() {
+        let (public_key, signature) = ml_dsa_87_sized();
+        let proof = ServerProof::new(public_key.clone(), signature.clone());
+        let encoded = encode_server_proof(&proof).unwrap();
+        assert!(encoded.len() <= MAX_HANDSHAKE_SIZE);
+        let decoded = decode_server_proof(&encoded).unwrap();
+        assert_eq!(decoded.version, PROTOCOL_VERSION);
+        assert_eq!(decoded.public_key, public_key);
+        assert_eq!(decoded.signature, signature);
+    }
+
     #[test]
     fn hello_roundtrip() {
+        let (public_key, signature) = ml_dsa_87_sized();
         let hello = Hello::new(
-            Some(ClientAuthPayload {
-                public_key: "ed25519-pub:abc".to_string(),
-                endpoint_id: "endpointid".to_string(),
-                signature: "sig".to_string(),
-            }),
+            public_key.clone(),
+            signature.clone(),
             0x1234_5678_9abc_def0_1122_3344_5566_7788,
         );
         let encoded = encode_hello(&hello).unwrap();
+        assert!(encoded.len() <= MAX_HANDSHAKE_SIZE);
         let decoded = decode_hello(&encoded).unwrap();
-        let auth = decoded.auth.expect("auth payload present");
-        assert_eq!(auth.public_key, "ed25519-pub:abc");
-        assert_eq!(auth.endpoint_id, "endpointid");
-        assert_eq!(auth.signature, "sig");
+        assert_eq!(decoded.public_key, public_key);
+        assert_eq!(decoded.signature, signature);
         assert_eq!(decoded.version, PROTOCOL_VERSION);
         assert_eq!(
             decoded.client_instance_nonce,
             0x1234_5678_9abc_def0_1122_3344_5566_7788
         );
         assert!(!decoded.duplicate_server_observed);
-
-        // A quick-mode hello carries no credential (the endpoint-id allowlist
-        // is the credential); the field is omitted on the wire entirely.
-        let quick = Hello::new(None, 7);
-        let encoded = encode_hello(&quick).unwrap();
-        assert!(!String::from_utf8_lossy(&encoded).contains("auth"));
-        assert!(decode_hello(&encoded).unwrap().auth.is_none());
     }
 
     #[test]
@@ -537,16 +616,21 @@ mod tests {
     #[test]
     fn version_mismatch_is_rejected_before_auth() {
         // A peer on another protocol version must be rejected at the version
-        // check — decode fails before any credential is even looked at, on
-        // both directions of the handshake.
-        let mut old = Hello::new(
-            Some(ClientAuthPayload {
-                public_key: "ed25519-pub:abc".to_string(),
-                endpoint_id: "endpointid".to_string(),
-                signature: "sig".to_string(),
-            }),
-            7,
-        );
+        // check, on every message of the handshake: the server turns a client
+        // away at its `AuthInit`, before it proves anything to it, and a
+        // client turns a server away at its `ServerProof`, before it looks at
+        // the proof.
+        let mut init = AuthInit::new();
+        init.version = PROTOCOL_VERSION - 1;
+        let err = decode_auth_init(&serde_json::to_vec(&init).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("Unsupported protocol version"));
+
+        let mut proof = ServerProof::new("mldsa87-pub:abc".to_string(), "sig".to_string());
+        proof.version = PROTOCOL_VERSION - 1;
+        let err = decode_server_proof(&serde_json::to_vec(&proof).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("Unsupported protocol version"));
+
+        let mut old = Hello::new("mldsa87-pub:abc".to_string(), "sig".to_string(), 7);
         old.version = PROTOCOL_VERSION - 1;
         let err = decode_hello(&serde_json::to_vec(&old).unwrap()).unwrap_err();
         assert!(err.to_string().contains("Unsupported protocol version"));
@@ -554,6 +638,18 @@ mod tests {
         let mut resp = HelloResponse::rejected(7, "nope");
         resp.version = PROTOCOL_VERSION - 1;
         assert!(decode_hello_response(&serde_json::to_vec(&resp).unwrap()).is_err());
+    }
+
+    /// The first message of the previous protocol, a `Hello` in the place of
+    /// an `AuthInit`, is turned away by its version.
+    #[test]
+    fn a_previous_protocols_hello_is_no_auth_init() {
+        let old = serde_json::json!({
+            "version": PROTOCOL_VERSION - 1,
+            "client_instance_nonce": 7u64,
+        });
+        let err = decode_auth_init(&serde_json::to_vec(&old).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("Unsupported protocol version"));
     }
 
     #[test]

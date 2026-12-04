@@ -24,26 +24,27 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "7"
 env_logger = "0.11"
-# Shared FlexAccess auth key format (`ed25519-sec:` / `ed25519-pub:` tokens,
-# key files, authorized-keys parsing). Key generation is the standalone
-# `flexaccess-keys` CLI; this library only parses, signs, and verifies.
-flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.0.2", default-features = false }
 futures = "0.3"
 ipnetwork = "0.21"
 # Shared iroh transport layer (relay config + probe, endpoint building and
-# rebuild, home-relay watchdog, endpoint-bound auth transcript). `mdns` turns on
-# local-network discovery on every endpoint (compiled out on iOS by the crate);
-# `relay-health` is the custom-relay `/healthz` check the status views show
-# (see `transport::paths`).
-flexaccess-iroh = { git = "https://github.com/flexaccessdev/flexaccess-iroh", tag = "v0.0.29", features = ["mdns", "relay-health"] }
-iroh = "1.5.0"
+# rebuild, home-relay watchdog, the ML-KEM-1024 TLS provider and the mutual
+# ML-DSA-87 auth transcript). `mdns` turns on local-network discovery on every
+# endpoint (compiled out on iOS by the crate); `relay-health` is the
+# custom-relay `/healthz` check the status views show (see `transport::paths`).
+# The shared auth key format (`mldsa87-sec:` / `mldsa87-pub:` tokens, `SHA384:`
+# fingerprints, key files, authorized-keys parsing) is its re-export of
+# flexaccess-keys, so keys are parsed, signed and verified with the version
+# the transcript uses. Key generation is the standalone `flexaccess-keys` CLI.
+flexaccess-iroh = { git = "https://github.com/flexaccessdev/flexaccess-iroh", tag = "v0.0.31", features = ["mdns", "relay-health"] }
+# iroh's default features, with the aws-lc-rs TLS backend in place of ring (as
+# flexaccess-iroh requires: only aws-lc-rs has the ML-KEM-1024 key exchange).
+# Keeping ring out leaves rustls one process-default provider.
+iroh = { version = "1.6.0", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
 libc = "0.2"
 log = "0.4"
 n0-future = "0.3"
 rand = "0.10"
 ratatui = "0.30"
-# The ring crypto provider handed to iroh's endpoint builder.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -68,7 +69,7 @@ block = { path = "vendor/block" }
 # iroh"). Cargo.lock pins each tested branch commit. What they do for the data
 # path is in docs/architecture.md, under "Byte piping".
 #
-# Forked from netwatch v0.20.2 (n0-computer/net-tools). Opens a connected UDP
+# Forked from netwatch v0.20.3 (n0-computer/net-tools). Opens a connected UDP
 # socket per busy peer beside the unconnected main socket, sharing its port
 # with SO_REUSEPORT. On Linux that keeps a peer's datagrams on one NIC transmit
 # queue: an unconnected socket's queue follows the sending thread's CPU on a
@@ -78,8 +79,8 @@ block = { path = "vendor/block" }
 # the UDP socket buffers past net.core.rmem_max/wmem_max when the process
 # holds CAP_NET_ADMIN, which flextunnel normally does not (docs/benchmarks.md
 # has the sysctl).
-netwatch = { git = "https://github.com/flexaccessdev/net-tools.git", branch = "flextunnel-0.20.2" }
-# Forked from noq v1.5.0. Packs up to 32 datagrams into one GSO send where
+netwatch = { git = "https://github.com/flexaccessdev/net-tools.git", branch = "flextunnel-0.20.3" }
+# Forked from noq v1.6.0. Packs up to 32 datagrams into one GSO send where
 # upstream stops at 10, releases the connection lock across each UDP send
 # (except on Windows), adds `UdpSocketState::send_connected` for the netwatch
 # fork's peer sockets on Apple platforms, stamps each received batch as it is
@@ -91,16 +92,16 @@ netwatch = { git = "https://github.com/flexaccessdev/net-tools.git", branch = "f
 # stream of a connection one fixed window: `transport/mod.rs` sets the three
 # sizes and says why. All three crates come from the fork so the graph holds a
 # single `noq-udp`.
-noq = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.5.0" }
-noq-proto = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.5.0" }
-noq-udp = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.5.0" }
-# Forked from iroh v1.5.0. Keeps a transmit a UDP socket could not take, so noq
+noq = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.6.0" }
+noq-proto = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.6.0" }
+noq-udp = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.6.0" }
+# Forked from iroh v1.6.0. Keeps a transmit a UDP socket could not take, so noq
 # retries it instead of counting a local discard as sent, and puts the noq
 # fork's receive window growth settings on the transport config builder.
 # `iroh-base` comes from the fork with it: the mDNS address lookup depends on
 # that crate directly, and from crates.io its key types would not be iroh's.
-iroh = { git = "https://github.com/flexaccessdev/iroh.git", branch = "flextunnel-1.5.0" }
-iroh-base = { git = "https://github.com/flexaccessdev/iroh.git", branch = "flextunnel-1.5.0" }
+iroh = { git = "https://github.com/flexaccessdev/iroh.git", branch = "flextunnel-1.6.0" }
+iroh-base = { git = "https://github.com/flexaccessdev/iroh.git", branch = "flextunnel-1.6.0" }
 
 # Profiles are only honored in the workspace root manifest.
 [profile.release]

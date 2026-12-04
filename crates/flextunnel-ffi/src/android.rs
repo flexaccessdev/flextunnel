@@ -214,7 +214,7 @@ pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_generateC
         .0
 }
 
-/// `clientPublicKey(secret: String): String` — the `ed25519-pub:…` half of a
+/// `clientPublicKey(secret: String): String` — the `mldsa87-pub:…` half of a
 /// secret key; throws for one that does not parse, which makes this the
 /// validator for a pasted key too.
 #[unsafe(no_mangle)]

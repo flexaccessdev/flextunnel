@@ -24,9 +24,7 @@ pub use client::{
     ClientConfig, ClientStatus, HeldDestination, LocalListeners, ProxyClient, TunnelDialer,
     TunnelStream,
 };
-pub use destination::{
-    ClientAuth, DestinationConfig, DestinationState, DestinationStatus, EndpointProvider,
-};
+pub use destination::{DestinationConfig, DestinationState, DestinationStatus, EndpointProvider};
 pub use forward::{ForwardManager, ForwardSpec, ForwardState, ForwardStatus};
 pub use route_table::{Route, RouteSpec, RouteTable, validate_destination_name};
 pub use routed_set::RoutedSet;

@@ -8,6 +8,7 @@ use crate::proxy::signaling::{self, ControlMsg, HelloResponse, StreamRequest, Ta
 use crate::proxy::status_page::{self, ServerStatusTemplate};
 use crate::proxy::{RoutedSet, dial, reserved};
 use crate::transport::LIVENESS_WINDOW;
+use flexaccess_iroh::flexaccess_keys::PublicKey;
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId};
 use rand::RngExt;
@@ -19,10 +20,12 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, Semaphore};
 
-/// Deadline for receiving the client's auth handshake once a connection opens.
+/// Deadline for the client's side of the auth handshake once a connection
+/// opens: its `AuthInit`, and its `Hello` after this server's proof.
 /// Heartbeats only start after the handshake, so without this a peer that never
-/// opens the handshake stream would hold the task until the QUIC idle timeout,
-/// or indefinitely if it keeps the connection alive itself.
+/// opens the handshake stream, or never answers the proof, would hold the task
+/// until the QUIC idle timeout, or indefinitely if it keeps the connection
+/// alive itself.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cap on concurrent connection handlers. A flood of inbound connections would
 /// otherwise spawn unbounded handler tasks; once this many are live the accept
@@ -54,10 +57,9 @@ struct ConnEntry {
     last_seen: Instant,
     /// Handle to the connection, so a confirmed duplicate can be torn down.
     connection: Connection,
-    /// The authorized key (`ed25519-pub:...`) the client authenticated with;
-    /// `None` for a quick-mode client (no keypair). Lets an embedding app show
-    /// which of its authorized clients are connected.
-    client_key: Option<String>,
+    /// The key (`mldsa87-pub:...`) the client authenticated with. Lets an
+    /// embedding app show which of its authorized clients are connected.
+    client_key: String,
 }
 
 /// `EndpointId → (conn_seq → entry)`. Two live entries under one node id with
@@ -96,9 +98,13 @@ pub struct ProxyServer {
     /// server instances that share this identity — how a duplicate server is
     /// detected client-side.
     server_instance_nonce: u128,
-    /// Authorized **client** public keys (`ed25519-pub:`), loaded from the
-    /// server's authorized-keys file at startup.
-    authorized_keys: crate::auth::AuthorizedKeys,
+    /// This server's authentication key, which it proves to every client
+    /// before the client says anything about itself.
+    server_key: crate::auth::ServerKey,
+    /// The **client** keys this server admits: its authorized-keys file as
+    /// loaded at startup, or in quick mode the one key whose fingerprint was
+    /// entered.
+    authorized_clients: crate::auth::AuthorizedClients,
     /// Host aliases rewritten before connecting. Keys are lowercased and may be an
     /// exact host or a `*.suffix` wildcard; see [`resolve_alias`]/[`apply_alias`].
     host_aliases: HashMap<String, String>,
@@ -125,7 +131,8 @@ pub struct ProxyServer {
 /// same-typed collections can't be swapped positionally.
 pub struct ProxyServerParams {
     pub own_id: EndpointId,
-    pub authorized_keys: crate::auth::AuthorizedKeys,
+    pub server_key: crate::auth::ServerKey,
+    pub authorized_clients: crate::auth::AuthorizedClients,
     pub host_aliases: HashMap<String, String>,
     pub routed_set: RoutedSet,
     pub routed_domains: Vec<String>,
@@ -142,7 +149,8 @@ impl ProxyServer {
         Arc::new(Self {
             own_id: params.own_id,
             server_instance_nonce: rand::rng().random(),
-            authorized_keys: params.authorized_keys,
+            server_key: params.server_key,
+            authorized_clients: params.authorized_clients,
             host_aliases: params.host_aliases,
             routed_set: params.routed_set,
             routed_domains: params.routed_domains,
@@ -166,15 +174,15 @@ impl ProxyServer {
         host_aliases
     }
 
-    /// The distinct authorized keys (`ed25519-pub:...`) of the clients
-    /// connected right now, sorted. A passive read of the duplicate-detection
+    /// The distinct keys (`mldsa87-pub:...`) of the clients connected right
+    /// now, sorted. A passive read of the duplicate-detection
     /// registry, which holds exactly the authenticated live connections.
     pub fn connected_client_keys(&self) -> Vec<String> {
         let reg = self.registry.lock().expect("registry lock");
         let keys: std::collections::BTreeSet<&str> = reg
             .values()
             .flat_map(HashMap::values)
-            .filter_map(|e| e.client_key.as_deref())
+            .map(|e| e.client_key.as_str())
             .collect();
         keys.into_iter().map(str::to_owned).collect()
     }
@@ -304,7 +312,7 @@ impl ProxyServer {
         conn_seq: u64,
         nonce: u128,
         connection: Connection,
-        client_key: Option<String>,
+        client_key: String,
     ) -> Result<(), Vec<Connection>> {
         let mut reg = self.registry.lock().expect("registry lock");
         let now = Instant::now();
@@ -329,50 +337,35 @@ impl ProxyServer {
         Ok(())
     }
 
-    /// Verify a regular client's public-key credential: the claimed endpoint
-    /// id must equal the connection's TLS-authenticated `remote_id`, the
-    /// signature must verify under the presented public key, and the key must
-    /// be on the authorized-keys set. Failures are logged (with the reason)
-    /// but the wire rejection stays generic.
+    /// Verify a client's credential on `connection`: the presented public key
+    /// must be one this server admits, and the signature must prove it on this
+    /// very connection. Returns the key on success. Failures are logged (with
+    /// the reason) but the wire rejection stays generic.
     fn verify_client_auth(
         &self,
-        auth: &signaling::ClientAuthPayload,
-        remote_id: &EndpointId,
-    ) -> bool {
-        let claimed = match auth.endpoint_id.parse::<EndpointId>() {
-            Ok(claimed) => claimed,
-            Err(e) => {
-                log::warn!("Client {remote_id} sent an unparseable claimed endpoint id: {e}");
-                return false;
-            }
-        };
-        if claimed != *remote_id {
-            log::warn!(
-                "Client {remote_id} claimed a different endpoint id ({claimed}) in its \
-                 auth payload"
-            );
-            return false;
-        }
-        let public = match auth.public_key.parse::<flexaccess_keys::PublicKey>() {
+        hello: &signaling::Hello,
+        connection: &Connection,
+    ) -> Option<PublicKey> {
+        let remote_id = connection.remote_id();
+        let public = match hello.public_key.parse::<PublicKey>() {
             Ok(public) => public,
             Err(e) => {
                 log::warn!("Client {remote_id} sent an invalid public key: {e}");
-                return false;
+                return None;
             }
         };
-        if !self.authorized_keys.contains(&public) {
+        if !self.authorized_clients.admits(&public) {
             log::warn!(
-                "Client {remote_id} presented a key that is not on the authorized-keys \
-                 file: {}",
-                auth.public_key
+                "Client {remote_id} presented a key this server does not authorize: {}",
+                public.fingerprint()
             );
-            return false;
+            return None;
         }
-        if !crate::auth::verify_endpoint_id_signature(&public, remote_id, &auth.signature) {
+        if !crate::auth::verify_client_proof(&public, connection, &hello.signature) {
             log::warn!("Client {remote_id} sent an invalid auth signature");
-            return false;
+            return None;
         }
-        true
+        Some(public)
     }
 
     /// Authenticate a connection, then serve its multiplexed SOCKS5 streams and
@@ -390,14 +383,30 @@ impl ProxyServer {
         // returns.
         let _path_watcher = crate::transport::paths::watch_connection_paths(&connection);
 
-        // Control stream: read the handshake. Kept open afterwards for
-        // heartbeats, so the send/recv halves flow through to the heartbeat
-        // loop. Bounded so a peer that opens the connection but never sends the
-        // handshake can't hang us.
+        // Control stream: the handshake. Kept open afterwards for heartbeats,
+        // so the send/recv halves flow through to the heartbeat loop. Bounded
+        // so a peer that opens the connection but never sends its part can't
+        // hang us.
+        //
+        // The server proves itself first: the client's `AuthInit` says only
+        // which protocol it speaks, and it sends its `Hello` — its key, its
+        // proof and what it has to say about itself — only once this proof
+        // matched the fingerprint it pinned.
         let (mut send, recv, data) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let (send, mut recv) = connection.accept_bi().await.map_err(|e| {
+            let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| {
                 ProxyError::Signaling(format!("Failed to accept handshake stream: {e}"))
             })?;
+            let init = signaling::read_message(&mut recv, signaling::MAX_HANDSHAKE_SIZE).await?;
+            signaling::decode_auth_init(&init)?;
+
+            let signature =
+                crate::auth::sign_server_proof(&self.server_key, &connection).map_err(|e| {
+                    ProxyError::Signaling(format!("Failed to prove the server key: {e:#}"))
+                })?;
+            let proof = signaling::ServerProof::new(self.server_key.public_str(), signature);
+            signaling::write_message(&mut send, &signaling::encode_server_proof(&proof)?).await?;
+            send.flush().await?;
+
             let data = signaling::read_message(&mut recv, signaling::MAX_HANDSHAKE_SIZE).await?;
             Ok::<(SendStream, RecvStream, Vec<u8>), ProxyError>((send, recv, data))
         })
@@ -407,39 +416,36 @@ impl ProxyServer {
         let hello = signaling::decode_hello(&data)?;
 
         // Authenticate first: only a validated, non-blocklisted peer may influence
-        // server behavior — including the duplicate-server self-block below. A
-        // quick-mode client (QUICK_ALPN) is already authenticated: the endpoint's
-        // `AllowlistHook` checked its TLS-authenticated id against the quick
-        // allowlist at the handshake, so a non-allowlisted one never gets here.
-        // For a keypair client the ALPN is not a credential, so without the
-        // signature gate an unauthenticated peer could trip self-block + shutdown.
-        let auth_ok = connection.alpn() == crate::transport::QUICK_ALPN
-            || hello
-                .auth
-                .as_ref()
-                .is_some_and(|auth| self.verify_client_auth(auth, &remote_id));
+        // server behavior — including the duplicate-server self-block below. The
+        // ALPN is not a credential, so without the signature gate an
+        // unauthenticated peer could trip self-block + shutdown.
+        let client_key = self.verify_client_auth(&hello, &connection);
         let blocked = self.is_client_blocked(&remote_id);
-        if !auth_ok || blocked {
-            let reason = if blocked {
-                log::warn!("Rejecting {remote_id}: node id is blocklisted (duplicate id)");
-                "node id is blocklisted (duplicate id previously detected)"
-            } else {
-                log::warn!("Rejecting {remote_id}: public-key authentication failed");
-                "public-key authentication failed"
-            };
-            let resp = HelloResponse::rejected(self.server_instance_nonce, reason);
-            signaling::write_message(&mut send, &signaling::encode_hello_response(&resp)?).await?;
-            let _ = send.finish();
-            // Give the client a brief moment to read the rejection response, then
-            // close gracefully with the reason (an abrupt drop would surface on
-            // the client as a generic "connection lost"). Bounded so a non-reading
-            // client can never stall this path.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            connection.close(1u32.into(), b"authentication rejected");
-            return Err(ProxyError::AuthenticationFailed(format!(
-                "client {remote_id} rejected: {reason}"
-            )));
-        }
+        let client_key = match client_key {
+            Some(client_key) if !blocked => client_key,
+            _ => {
+                let reason = if blocked {
+                    log::warn!("Rejecting {remote_id}: node id is blocklisted (duplicate id)");
+                    "node id is blocklisted (duplicate id previously detected)"
+                } else {
+                    log::warn!("Rejecting {remote_id}: public-key authentication failed");
+                    "public-key authentication failed"
+                };
+                let resp = HelloResponse::rejected(self.server_instance_nonce, reason);
+                signaling::write_message(&mut send, &signaling::encode_hello_response(&resp)?)
+                    .await?;
+                let _ = send.finish();
+                // Give the client a brief moment to read the rejection response,
+                // then close gracefully with the reason (an abrupt drop would
+                // surface on the client as a generic "connection lost"). Bounded
+                // so a non-reading client can never stall this path.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                connection.close(1u32.into(), b"authentication rejected");
+                return Err(ProxyError::AuthenticationFailed(format!(
+                    "client {remote_id} rejected: {reason}"
+                )));
+            }
+        };
 
         // Duplicate-server advisory (only reachable once authenticated): a trusted
         // client observed a pattern indicating another server shares this
@@ -479,20 +485,12 @@ impl ProxyServer {
         // concurrently-live connection for the same node id with a *different*
         // instance nonce — a confirmed duplicate (a benign same-process reconnect
         // reuses the same nonce and is not flagged).
-        // Only a keypair client's key was verified above; a quick-mode client
-        // got in on its ALPN, so whatever key it sent is unchecked.
-        let client_key = hello
-            .auth
-            .as_ref()
-            .filter(|_| connection.alpn() != crate::transport::QUICK_ALPN)
-            .and_then(|auth| auth.public_key.parse::<flexaccess_keys::PublicKey>().ok())
-            .map(|public| public.to_token());
         let _guard = match self.try_register(
             remote_id,
             conn_seq,
             hello.client_instance_nonce,
             connection.clone(),
-            client_key,
+            client_key.to_token(),
         ) {
             Ok(()) => ConnGuard {
                 registry: self.registry.clone(),

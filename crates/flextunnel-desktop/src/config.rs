@@ -9,12 +9,12 @@
 //! server's tunnel set and authorized clients) lives in a plaintext
 //! `profiles.json` under the local data dir — same treatment as the iOS app's
 //! `forwards.json`. The secrets (auth-key secret halves, the server's identity
-//! key, and the destinations' and server's custom relay auth tokens) ride in
+//! and authentication keys, and the destinations' and server's custom relay auth tokens) ride in
 //! the same file, sealed the way Chrome/Slack/Notion store their secrets: a
 //! single keychain entry ("Flextunnel Safe Storage", macOS Keychain / Windows
 //! Credential Manager) holds a random 256-bit master key, and the id → secret
-//! map (key ids, the reserved [`SERVER_SECRET_ID`] and
-//! [`SERVER_RELAY_SECRET_ID`], and a [`DESTINATION_RELAY_PREFIX`]ed id per
+//! map (key ids, the reserved [`SERVER_SECRET_ID`], [`SERVER_AUTH_SECRET_ID`]
+//! and [`SERVER_RELAY_SECRET_ID`], and a [`DESTINATION_RELAY_PREFIX`]ed id per
 //! destination relay token) is
 //! AES-256-GCM-encrypted with it into the file's `sealed_keys` blob. The
 //! keychain holds one small fixed-size entry regardless of how many keys
@@ -69,7 +69,7 @@ const SAFE_STORAGE_USER: &str = "Flextunnel";
 /// re-entered — one fresh start instead of some secrets loading and others
 /// silently missing. The master key is not versioned: it is random bytes
 /// whatever the format.
-const SEALED_VERSION: u32 = 1;
+const SEALED_VERSION: u32 = 2;
 
 /// Set this (to `1`/`true` for the default dev path, or to an explicit file
 /// path) to store the settings as plaintext JSON instead of the system keychain.
@@ -156,6 +156,12 @@ pub struct Destination {
     /// proxy or a forward reaches that port on the server's own loopback.
     pub name: String,
     pub server_node_id: String,
+    /// The fingerprint (`SHA384:...`) of the server's authentication key, in
+    /// its canonical form: the server has to prove that key before the client
+    /// sends it anything. Empty when not entered yet (a hand-written import);
+    /// the destination cannot be used until it is.
+    #[serde(default)]
+    pub server_fingerprint: String,
     /// Further domains sent through the server (exact, `*.suffix`, or `*`).
     /// The server must route them too.
     #[serde(default)]
@@ -282,7 +288,8 @@ impl ClientSettings {
     }
 }
 
-/// Why `destination` cannot be used, if it can't: it lacks its server or a
+/// Why `destination` cannot be used, if it can't: it lacks its server, the
+/// fingerprint of its server's key or a
 /// usable key (the secret goes missing when the key's keychain entry was lost
 /// — re-entered in the Keys pane).
 pub fn destination_blocker(destination: &Destination, keys: &[AuthKey]) -> Option<String> {
@@ -290,6 +297,12 @@ pub fn destination_blocker(destination: &Destination, keys: &[AuthKey]) -> Optio
     if destination.server_node_id.is_empty() {
         return Some(format!(
             "Destination \"{name}\" has no server node id — edit it."
+        ));
+    }
+    if destination.server_fingerprint.is_empty() {
+        return Some(format!(
+            "Destination \"{name}\" has no server key fingerprint — edit it to enter the one \
+             its server shows."
         ));
     }
     match find_key(keys, &destination.auth_key_id) {
@@ -377,6 +390,8 @@ pub fn server_coverage(
 const SERVER_SECRET_ID: &str = "server";
 /// The server's custom relay auth token in the sealed map.
 const SERVER_RELAY_SECRET_ID: &str = "server-relay";
+/// The server's authentication key secret is sealed under this id.
+const SERVER_AUTH_SECRET_ID: &str = "server-auth";
 /// A destination's custom relay auth token is sealed under this prefix plus
 /// the destination id.
 const DESTINATION_RELAY_PREFIX: &str = "relay:";
@@ -388,6 +403,7 @@ fn destination_relay_secret_id(destination_id: &str) -> String {
 /// Whether a key id would collide with a non-key entry of the sealed map.
 fn is_reserved_secret_id(id: &str) -> bool {
     id == SERVER_SECRET_ID
+        || id == SERVER_AUTH_SECRET_ID
         || id == SERVER_RELAY_SECRET_ID
         || id.starts_with(DESTINATION_RELAY_PREFIX)
 }
@@ -397,13 +413,13 @@ fn is_reserved_secret_id(id: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorizedClient {
     pub name: String,
-    /// `ed25519-pub:...`, in its canonical token form.
+    /// `mldsa87-pub:...`, in its canonical token form.
     pub public_key: String,
 }
 
 /// The app's one server — the desktop equivalent of a `server.toml`, core
-/// settings only: an iroh identity, the authorized clients, the tunnel set
-/// and relays (no host aliases). Runs in-process.
+/// settings only: an iroh identity, an authentication key, the authorized
+/// clients, the tunnel set and relays (no host aliases). Runs in-process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// The endpoint id clients connect to. Derived from the secret, but stored
@@ -416,6 +432,18 @@ pub struct ServerConfig {
     /// dev file backend re-adds it via [`StoredServer`].
     #[serde(skip)]
     pub secret: String,
+    /// The fingerprint (`SHA384:...`) of the server's authentication key,
+    /// which every client pins for this server. Derived from the key's
+    /// secret, but stored plaintext like the endpoint id (it is public —
+    /// clients need it) so the UI can show it even when the secret is lost.
+    /// Empty for a server that has no authentication key.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// The authentication key's secret (`mldsa87-sec:...`, the token of a
+    /// `flexaccess-keys generate-auth-key` file). Sealed like [`Self::secret`];
+    /// the dev file backend re-adds it via [`StoredServer`].
+    #[serde(skip)]
+    pub auth_secret: String,
     /// The clients allowed to connect. May be empty: the server is then set up
     /// but cannot start until one is added.
     #[serde(default)]
@@ -445,14 +473,20 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Why the server cannot start, if it can't: its identity secret is
-    /// missing (the keychain entry was lost — import it again), or no client
-    /// is authorized yet (the core refuses a server nobody may use).
+    /// Why the server cannot start, if it can't: its identity secret or its
+    /// authentication key is missing (the keychain entry was lost — import it
+    /// again), or no client is authorized yet (the core refuses a server
+    /// nobody may use).
     pub fn start_blocker(&self) -> Option<&'static str> {
         if self.secret.is_empty() {
             Some(
                 "The identity key is missing from the keychain — import it, or generate a new \
                  identity, under Endpoint ID.",
+            )
+        } else if self.auth_secret.is_empty() {
+            Some(
+                "The server has no authentication key — import it, or generate a new one, \
+                 under Key fingerprint.",
             )
         } else if self.authorized_clients.is_empty() {
             Some("Authorize at least one client to start the server.")
@@ -466,7 +500,7 @@ impl ServerConfig {
     }
 }
 
-/// The canonical `ed25519-pub:...` token of a client public key, or why it
+/// The canonical `mldsa87-pub:...` token of a client public key, or why it
 /// isn't one.
 pub fn parse_client_public_key(value: &str) -> Result<String, String> {
     value
@@ -474,6 +508,13 @@ pub fn parse_client_public_key(value: &str) -> Result<String, String> {
         .parse::<flextunnel_core::flexaccess_keys::PublicKey>()
         .map(|key| key.to_token())
         .map_err(|e| format!("Invalid public key: {e}"))
+}
+
+/// The canonical `SHA384:...` form of a key fingerprint, or why it isn't one.
+pub fn parse_fingerprint(value: &str) -> Result<String, String> {
+    flextunnel_core::auth::parse_fingerprint(value)
+        .map(|fingerprint| fingerprint.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// Drop structurally invalid authorized clients from a (possibly hand-edited)
@@ -583,12 +624,14 @@ struct StoredKey {
     key: AuthKey,
 }
 
-/// Dev file twin of [`StoredKey`] for the server's identity secret and relay
-/// auth token.
+/// Dev file twin of [`StoredKey`] for the server's identity secret,
+/// authentication key secret and relay auth token.
 #[derive(Serialize, Deserialize)]
 struct StoredServer {
     #[serde(default)]
     secret: String,
+    #[serde(default)]
+    auth_secret: String,
     #[serde(default)]
     relay_auth_token: Option<String>,
     #[serde(flatten)]
@@ -750,7 +793,8 @@ fn safe_storage_key() -> Result<[u8; 32]> {
 
 /// The `(id, secret)` pairs sealed into `sealed_keys`: every auth key, every
 /// destination's relay auth token, plus the server identity under
-/// [`SERVER_SECRET_ID`] and its relay auth token under
+/// [`SERVER_SECRET_ID`], its authentication key under
+/// [`SERVER_AUTH_SECRET_ID`] and its relay auth token under
 /// [`SERVER_RELAY_SECRET_ID`].
 fn secret_entries<'a>(
     keys: &'a [AuthKey],
@@ -769,6 +813,7 @@ fn secret_entries<'a>(
         .chain(server.into_iter().flat_map(move |s| {
             [
                 (SERVER_SECRET_ID.to_owned(), s.secret.as_str()),
+                (SERVER_AUTH_SECRET_ID.to_owned(), s.auth_secret.as_str()),
                 (
                     SERVER_RELAY_SECRET_ID.to_owned(),
                     relay(&s.relay_auth_token),
@@ -823,6 +868,7 @@ fn open_secrets(
 /// keeping the first occurrence of duplicates: an empty id would match
 /// destinations with no key picked, duplicate ids break the destinations' references
 /// and the keychain keying, malformed or duplicate names break the picker,
+/// a public key that is no key cannot be the half of a usable one,
 /// and a duplicate public key means the same keypair was accidentally added
 /// twice. The form rejects all of these; this is the backstop.
 fn drop_invalid_keys(keys: Vec<AuthKey>) -> Vec<AuthKey> {
@@ -856,6 +902,13 @@ fn drop_invalid_keys(keys: Vec<AuthKey>) -> Vec<AuthKey> {
             }
             if !names.insert(k.name.clone()) {
                 log::error!("Ignoring a key: duplicate key name \"{}\"", k.name);
+                return false;
+            }
+            if parse_client_public_key(&k.public_key).as_deref() != Ok(k.public_key.as_str()) {
+                log::error!(
+                    "Ignoring key \"{}\": its public key is not a canonical public key",
+                    k.name
+                );
                 return false;
             }
             if !publics.insert(k.public_key.clone()) {
@@ -895,6 +948,17 @@ fn drop_invalid(destinations: Vec<Destination>) -> Vec<Destination> {
             }
             if names.contains(&d.name) {
                 log::error!("Ignoring a destination: duplicate name \"{}\"", d.name);
+                return false;
+            }
+            if !d.server_fingerprint.is_empty()
+                && parse_fingerprint(&d.server_fingerprint).as_deref()
+                    != Ok(d.server_fingerprint.as_str())
+            {
+                log::error!(
+                    "Ignoring destination \"{}\": its server key fingerprint is not a canonical \
+                     fingerprint",
+                    d.name
+                );
                 return false;
             }
             if servers.contains(&d.server_node_id) {
@@ -1018,6 +1082,13 @@ pub fn load_store() -> Result<Store> {
                     Some(secret) => server.secret = secret.clone(),
                     None => log::warn!(
                         "No keychain secret for the server; its identity key must be re-entered"
+                    ),
+                }
+                match secrets.get(SERVER_AUTH_SECRET_ID) {
+                    Some(secret) => server.auth_secret = secret.clone(),
+                    None => log::warn!(
+                        "No keychain secret for the server's authentication key; it must be \
+                         imported again or replaced"
                     ),
                 }
                 server.relay_auth_token = secrets.get(SERVER_RELAY_SECRET_ID).cloned();
@@ -1179,6 +1250,7 @@ fn load_dev_file(path: &Path) -> Result<Store> {
         client,
         server: stored.server.map(|s| ServerConfig {
             secret: s.secret,
+            auth_secret: s.auth_secret,
             relay_auth_token: s.relay_auth_token,
             ..s.server
         }),
@@ -1213,6 +1285,7 @@ fn save_dev_file(
             .collect(),
         server: server.map(|s| StoredServer {
             secret: s.secret.clone(),
+            auth_secret: s.auth_secret.clone(),
             relay_auth_token: s.relay_auth_token.clone(),
             server: s.clone(),
         }),
@@ -1246,6 +1319,12 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+/// A well-formed key fingerprint for test fixtures, in its canonical form;
+/// no key behind it is ever asked for.
+#[cfg(test)]
+pub(crate) const TEST_FINGERPRINT: &str =
+    "SHA384:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,7 +1333,7 @@ mod tests {
         AuthKey {
             id: "key1".into(),
             name: "work laptop".into(),
-            public_key: "ed25519-pub:abc".into(),
+            public_key: "mldsa87-pub:abc".into(),
             // Distinctive sentinel so the leak-check assertions match the
             // secret *value* and don't collide with field names.
             secret: "ftc-secret-authtok".into(),
@@ -1271,9 +1350,11 @@ mod tests {
         ServerConfig {
             endpoint_id: "endpoint".into(),
             secret: "ftc-secret-identity".into(),
+            fingerprint: TEST_FINGERPRINT.into(),
+            auth_secret: "ftc-secret-serverauth".into(),
             authorized_clients: vec![AuthorizedClient {
                 name: "work laptop".into(),
-                public_key: "ed25519-pub:abc".into(),
+                public_key: "mldsa87-pub:abc".into(),
             }],
             routed_domains: vec!["*.internal".into()],
             routed_cidrs: vec!["10.0.0.0/8".into()],
@@ -1293,6 +1374,7 @@ mod tests {
             id: "00000000deadbeef".into(),
             name: "prod".into(),
             server_node_id: "node".into(),
+            server_fingerprint: crate::config::TEST_FINGERPRINT.into(),
             routed_domains: vec!["*.corp.example".into()],
             routed_cidrs: vec!["10.0.0.0/8".into()],
             auth_key_id: "key1".into(),
@@ -1368,6 +1450,14 @@ mod tests {
             !json.contains("ftc-secret-identity"),
             "server secret leaked: {json}"
         );
+        assert!(
+            !json.contains("ftc-secret-serverauth"),
+            "server authentication key leaked: {json}"
+        );
+        assert!(
+            json.contains(&format!("\"fingerprint\":\"{TEST_FINGERPRINT}\"")),
+            "key fingerprint dropped: {json}"
+        );
         // The server's public identity and settings persist.
         assert!(
             json.contains("\"endpoint_id\":\"endpoint\""),
@@ -1377,7 +1467,7 @@ mod tests {
         // The non-secret halves of the key persist, as does the destination's
         // reference to it.
         assert!(
-            json.contains("ed25519-pub:abc"),
+            json.contains("mldsa87-pub:abc"),
             "public key dropped: {json}"
         );
         assert!(
@@ -1435,12 +1525,16 @@ mod tests {
             "server secret leaked: {sealed}"
         );
         assert!(
+            !sealed.contains("ftc-secret-serverauth"),
+            "server authentication key leaked: {sealed}"
+        );
+        assert!(
             !sealed.contains("ftc-secret-relaypsk"),
             "relay token leaked: {sealed}"
         );
         let map = open_secrets(&master, &sealed).unwrap();
         // The destination without a relay token seals nothing.
-        assert_eq!(map.len(), 4);
+        assert_eq!(map.len(), 5);
         assert_eq!(
             map.get("key1").map(String::as_str),
             Some("ftc-secret-authtok")
@@ -1448,6 +1542,10 @@ mod tests {
         assert_eq!(
             map.get(SERVER_SECRET_ID).map(String::as_str),
             Some("ftc-secret-identity")
+        );
+        assert_eq!(
+            map.get(SERVER_AUTH_SECRET_ID).map(String::as_str),
+            Some("ftc-secret-serverauth")
         );
         assert_eq!(
             map.get(SERVER_RELAY_SECRET_ID).map(String::as_str),
@@ -1557,6 +1655,15 @@ mod tests {
                 .contains("server node id")
         );
 
+        let mut unpinned = client();
+        unpinned.destinations[0].server_fingerprint = String::new();
+        assert!(
+            unpinned
+                .start_blocker(&keys)
+                .unwrap()
+                .contains("no server key fingerprint")
+        );
+
         // The destinations' routes are checked together, by the core's table.
         let mut bad_route = client();
         bad_route.destinations[0].routed_cidrs = vec!["not-a-cidr".into()];
@@ -1583,6 +1690,7 @@ mod tests {
             id: host.into(),
             name: host.into(),
             server_node_id: format!("node-{host}"),
+            server_fingerprint: crate::config::TEST_FINGERPRINT.into(),
             routed_domains: domains.iter().map(|d| d.to_string()).collect(),
             routed_cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
             auth_key_id: String::new(),
@@ -1699,6 +1807,15 @@ mod tests {
             lost.start_blocker().unwrap().contains("identity"),
             "lost identity"
         );
+        let mut no_auth_key = server();
+        no_auth_key.auth_secret = String::new();
+        assert!(
+            no_auth_key
+                .start_blocker()
+                .unwrap()
+                .contains("authentication key"),
+            "no authentication key"
+        );
     }
 
     #[test]
@@ -1714,7 +1831,7 @@ mod tests {
             // Dropped for its key, so it doesn't reserve "phone".
             client("phone", &a_key),
             client(" padded", &b_key),
-            client("garbage", "ed25519-pub:nope"),
+            client("garbage", "mldsa87-pub:nope"),
             client("spaced", &format!(" {b_key}")),
             client("phone", &b_key),
         ]);
@@ -1726,42 +1843,57 @@ mod tests {
 
     #[test]
     fn invalid_and_duplicate_keys_are_dropped() {
-        let a = key();
-        let mut same_id = key();
+        let mut a = key();
+        a.public_key = client_public_key();
+        let mut same_id = a.clone();
         same_id.name = "other".into();
-        same_id.public_key = "ed25519-pub:other".into();
-        let mut same_name = key();
+        same_id.public_key = client_public_key();
+        let mut same_name = a.clone();
         same_name.id = "key2".into();
-        same_name.public_key = "ed25519-pub:def".into();
-        let mut same_public = key();
+        same_name.public_key = client_public_key();
+        let mut same_public = a.clone();
         same_public.id = "key3".into();
         same_public.name = "same pubkey".into();
-        let mut bad_name = key();
+        let mut bad_name = a.clone();
         bad_name.id = "key4".into();
         bad_name.name = " padded ".into();
-        bad_name.public_key = "ed25519-pub:ghi".into();
-        let mut empty_id = key();
+        bad_name.public_key = client_public_key();
+        let mut empty_id = a.clone();
         empty_id.id = String::new();
         empty_id.name = "no id".into();
-        empty_id.public_key = "ed25519-pub:mno".into();
+        empty_id.public_key = client_public_key();
+        // What is no key of this format cannot be half of a usable one: a
+        // key of another format, or one not in its canonical spelling.
+        let mut not_a_key = a.clone();
+        not_a_key.id = "key6".into();
+        not_a_key.name = "no key".into();
+        not_a_key.public_key = "ed25519-pub:abc".into();
+        let mut respelled = a.clone();
+        respelled.id = "key7".into();
+        respelled.name = "respelled".into();
+        respelled.public_key = format!(" {}", client_public_key());
         // The server's slot in the sealed secret map.
-        let mut reserved_id = key();
+        let mut reserved_id = a.clone();
         reserved_id.id = SERVER_SECRET_ID.into();
         reserved_id.name = "reserved".into();
-        reserved_id.public_key = "ed25519-pub:pqr".into();
+        reserved_id.public_key = client_public_key();
+        let mut server_auth_id = a.clone();
+        server_auth_id.id = SERVER_AUTH_SECRET_ID.into();
+        server_auth_id.name = "server auth".into();
+        server_auth_id.public_key = client_public_key();
         // The relay tokens' slots: the server's and a destination's.
-        let mut server_relay_id = key();
+        let mut server_relay_id = a.clone();
         server_relay_id.id = SERVER_RELAY_SECRET_ID.into();
         server_relay_id.name = "server relay".into();
-        server_relay_id.public_key = "ed25519-pub:stu".into();
-        let mut destination_relay_id = key();
+        server_relay_id.public_key = client_public_key();
+        let mut destination_relay_id = a.clone();
         destination_relay_id.id = destination_relay_secret_id("00000000deadbeef");
         destination_relay_id.name = "destination relay".into();
-        destination_relay_id.public_key = "ed25519-pub:vwx".into();
-        let mut unique = key();
+        destination_relay_id.public_key = client_public_key();
+        let mut unique = a.clone();
         unique.id = "key5".into();
         unique.name = "home".into();
-        unique.public_key = "ed25519-pub:jkl".into();
+        unique.public_key = client_public_key();
 
         let kept = drop_invalid_keys(vec![
             a.clone(),
@@ -1770,7 +1902,10 @@ mod tests {
             same_public,
             bad_name,
             empty_id,
+            not_a_key,
+            respelled,
             reserved_id,
+            server_auth_id,
             server_relay_id,
             destination_relay_id,
             unique.clone(),
@@ -1785,6 +1920,7 @@ mod tests {
             id: id.into(),
             name: host.into(),
             server_node_id: server.into(),
+            server_fingerprint: crate::config::TEST_FINGERPRINT.into(),
             ..destination()
         };
         let unique = variant("d", "staging", "unique");
@@ -1952,6 +2088,10 @@ mod tests {
         assert!(
             raw.contains("\"secret\": \"ftc-secret-identity\""),
             "server secret missing: {raw}"
+        );
+        assert!(
+            raw.contains("\"auth_secret\": \"ftc-secret-serverauth\""),
+            "server authentication key missing: {raw}"
         );
         assert!(
             raw.contains("\"00000000deadbeef\": \"ftc-secret-relaypsk\""),

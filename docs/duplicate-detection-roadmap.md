@@ -7,10 +7,9 @@ extensions, not implemented features.
 
 ## Persistent client identities
 
-Normal clients use ephemeral endpoint ids, including a new id after an
-endpoint rebuild. Quick clients keep their session's id across rebuilds so
-that the quick server's allowlist remains valid. Neither persists it across
-process restarts.
+Clients use ephemeral endpoint ids, including a new id after an endpoint
+rebuild, and never persist one across process restarts. Quick clients are no
+exception: a quick server knows its client by the session's auth key.
 
 If clients gain persistent identities, revisit automatic duplicate blocking:
 copying a key between devices could then block a legitimate client until an

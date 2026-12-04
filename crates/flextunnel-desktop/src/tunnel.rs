@@ -26,8 +26,8 @@ use flextunnel_core::config::DEFAULT_IDLE_TIMEOUT;
 use flextunnel_core::error::ProxyError;
 use flextunnel_core::forwards::{ForwardManager, ForwardStatus, PortForward};
 use flextunnel_core::proxy::{
-    ClientAuth, ClientConfig, DestinationConfig, DestinationStatus, HeldDestination,
-    LocalListeners, ProxyClient, ServerRoutes,
+    ClientConfig, DestinationConfig, DestinationStatus, HeldDestination, LocalListeners,
+    ProxyClient, ServerRoutes,
 };
 use flextunnel_core::transport::endpoint::{RelayConfig, tear_down_runtime};
 use flextunnel_core::transport::paths::ConnectionSnapshot;
@@ -125,7 +125,8 @@ pub struct ClientSpec {
 
 impl ClientSpec {
     /// Resolve the settings against the key list: each destination with its
-    /// key's secret, or held when it cannot be used — no server, or a key
+    /// key's secret, or held when it cannot be used — no server, no
+    /// fingerprint for its key, or a key
     /// missing or without its secret ([`ClientSettings::start_blocker`] says
     /// so in words).
     pub fn resolve(client: &ClientSettings, keys: &[AuthKey]) -> Self {
@@ -342,10 +343,11 @@ impl Controller {
     }
 }
 
-/// A server to ask for its routes: its id, and the key and relays a
-/// destination for it would use.
+/// A server to ask for its routes: its id, the fingerprint of the key it has
+/// to prove, and the key and relays a destination for it would use.
 pub struct RoutesQuery {
     pub server_id: flextunnel_core::iroh::EndpointId,
+    pub server_fingerprint: flextunnel_core::auth::Fingerprint,
     pub key: flextunnel_core::auth::ClientKey,
     pub relay: RelayConfig,
 }
@@ -363,14 +365,19 @@ pub async fn fetch_server_routes(query: RoutesQuery) -> Result<ServerRoutes, Str
     let answer = flextunnel_core::proxy::fetch_server_routes(
         CLIENT_THREAD_NAME,
         query.server_id,
+        query.server_fingerprint,
         query.key,
         query.relay,
     );
     match answer.await {
         Ok(Ok(routes)) => Ok(routes),
+        // Either side's refusal, in the core's words: the server did not
+        // prove the key with this fingerprint, or it does not authorize this
+        // client's.
         Ok(Err(ProxyError::AuthenticationFailed(reason))) => Err(format!(
-            "The server refused this client ({reason}): it must authorize the auth key's \
-             public half before it answers."
+            "No answer from the server: {reason}. It answers a client whose auth key's \
+             public half it authorizes, and only a server that proves the key with the \
+             fingerprint above is asked."
         )),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("The request to the server could not be made".into()),
@@ -912,10 +919,15 @@ fn destination_config(spec: &DestinationSpec) -> Result<DestinationConfig, Strin
         .trim()
         .parse()
         .map_err(|e| format!("Destination \"{name}\": invalid server node id: {e}"))?;
+    let server_fingerprint =
+        flextunnel_core::auth::parse_fingerprint(&destination.server_fingerprint).map_err(|e| {
+            format!("Destination \"{name}\": invalid server key fingerprint: {e:#}")
+        })?;
     Ok(DestinationConfig {
         name: name.clone(),
         server_id,
-        auth: ClientAuth::Key(Box::new(client_key)),
+        server_fingerprint,
+        client_key: Arc::new(client_key),
         relay,
         routed_domains: destination.routed_domains.clone(),
         routed_cidrs: destination.routed_cidrs.clone(),
@@ -1146,7 +1158,7 @@ mod tests {
         AuthKey {
             id: id.into(),
             name: format!("key {id}"),
-            public_key: format!("ed25519-pub:{id}"),
+            public_key: format!("mldsa87-pub:{id}"),
             secret: secret.into(),
         }
     }
@@ -1156,6 +1168,7 @@ mod tests {
             id: host.into(),
             name: host.into(),
             server_node_id: format!("node-{host}"),
+            server_fingerprint: crate::config::TEST_FINGERPRINT.into(),
             routed_domains: Vec::new(),
             routed_cidrs: Vec::new(),
             auth_key_id: auth_key_id.into(),
@@ -1250,13 +1263,25 @@ mod tests {
             .to_string();
         let mut good = destination("a", "k1");
         good.server_node_id = server_id.clone();
-        assert!(destination_config(&spec(good.clone(), &secret)).is_ok());
+        let config = destination_config(&spec(good.clone(), &secret)).expect("usable");
+        assert_eq!(
+            config.server_fingerprint.to_string(),
+            good.server_fingerprint
+        );
 
         let err = |spec: DestinationSpec| destination_config(&spec).err().expect("rejected");
         assert!(err(spec(good.clone(), "not-a-key")).contains("\"a\": invalid client auth key"));
         let mut bad_server = good.clone();
         bad_server.server_node_id = "nope".into();
         assert!(err(spec(bad_server, &secret)).contains("invalid server node id"));
+        for bad in ["", "SHA256:abc", server_id.as_str()] {
+            let mut bad_pin = good.clone();
+            bad_pin.server_fingerprint = bad.into();
+            assert!(
+                err(spec(bad_pin, &secret)).contains("\"a\": invalid server key fingerprint"),
+                "{bad:?}"
+            );
+        }
         let mut one_relay = good.clone();
         one_relay.relay_urls = vec!["https://only.example".into()];
         let config = destination_config(&spec(one_relay.clone(), &secret)).expect("one relay");

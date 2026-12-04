@@ -17,16 +17,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+use flextunnel_core::auth::{ClientKey, Fingerprint};
 use flextunnel_core::config::ForwardConfig;
 use flextunnel_core::forwards::{
     ForwardManager, ForwardState, ForwardStatus, PortForward, disable_failed_forwards,
     validate_label, validate_remote_host,
 };
-use flextunnel_core::iroh::{EndpointId, SecretKey};
+use flextunnel_core::iroh::EndpointId;
 use flextunnel_core::proxy::signaling::Target;
 use flextunnel_core::proxy::{
-    ClientAuth, ClientConfig, ClientStatus, DestinationConfig, DestinationStatus, LocalListeners,
-    ProxyClient, TunnelDialer, reserved,
+    ClientConfig, ClientStatus, DestinationConfig, DestinationStatus, LocalListeners, ProxyClient,
+    TunnelDialer, reserved,
 };
 use flextunnel_core::transport::endpoint::RelayConfig;
 use flextunnel_core::transport::paths::{ConnPath, ConnPathKind};
@@ -43,16 +44,16 @@ pub async fn run(r: config::ResolvedClient) -> Result<()> {
     // socket.
     let name = instance::instance_name(r.name.as_deref())?;
     let proxy_config = r.proxy_config()?;
-    // The public halves are what the server operators need on their
-    // authorized-keys files — never a secret, so log them plainly.
+    // Which keys this client proves, by fingerprint — never a secret, so
+    // logged plainly. A server operator needs the whole public key on the
+    // authorized-keys file: `flexaccess-keys show-auth-key` prints that entry
+    // from the key file.
     let mut logged = Vec::new();
     for destination in &proxy_config.destinations {
-        if let ClientAuth::Key(key) = &destination.auth {
-            let public = key.public_str();
-            if !logged.contains(&public) {
-                log::info!("Client auth public key: {public}");
-                logged.push(public);
-            }
+        let fingerprint = destination.client_key.public_key().fingerprint();
+        if !logged.contains(&fingerprint) {
+            log::info!("Client auth key fingerprint: {fingerprint}");
+            logged.push(fingerprint);
         }
     }
 
@@ -101,6 +102,8 @@ pub const QUICK_NAME: &str = "quick";
 pub struct QuickSession {
     /// The quick server's EndpointId.
     pub server_id: EndpointId,
+    /// The fingerprint of the quick server's key, which it has to prove.
+    pub server_fingerprint: Fingerprint,
     pub socks_port: Option<u16>,
     pub http_port: Option<u16>,
     pub relay_urls: Vec<String>,
@@ -122,11 +125,10 @@ pub struct QuickSession {
 /// and is dialed at once and kept connected, because the quick server exits
 /// unless its client shows up soon after it starts.
 ///
-/// `client_secret` is the session's pre-generated identity, whose endpoint id
-/// the caller already printed for the user to allowlist on the quick server —
-/// that id (not a keypair) is the quick client's credential, so the endpoint must
-/// bind with exactly this secret.
-pub async fn run_quick(quick: QuickSession, client_secret: SecretKey) -> Result<()> {
+/// `client_key` is the session's pre-generated key, whose fingerprint the
+/// caller already printed for the user to enter on the quick server: the one
+/// key that server admits.
+pub async fn run_quick(quick: QuickSession, client_key: ClientKey) -> Result<()> {
     let relay = RelayConfig::from_settings(
         &quick.relay_urls,
         quick.relay_auth_token,
@@ -138,7 +140,8 @@ pub async fn run_quick(quick: QuickSession, client_secret: SecretKey) -> Result<
             destinations: vec![DestinationConfig {
                 name: QUICK_NAME.to_string(),
                 server_id: quick.server_id,
-                auth: ClientAuth::Quick(Box::new(client_secret)),
+                server_fingerprint: quick.server_fingerprint,
+                client_key: Arc::new(client_key),
                 relay,
                 routed_domains: vec!["*".to_string()],
                 routed_cidrs: vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
@@ -595,16 +598,20 @@ fn wire_conn_path(p: &ConnPath) -> WireConnPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flextunnel_core::iroh::SecretKey;
 
     /// A dialer over two destinations: `m1` routing `*.internal` and
     /// `2001:db8::/32`, `m2` routing `10.0.0.0/8`. Building it
     /// connects nothing.
     fn dialer() -> TunnelDialer {
+        // Throwaway keys: nothing here connects.
+        let client_key = Arc::new(ClientKey::generate().unwrap());
         let destination =
             |name: &str, seed: u8, domains: &[&str], cidrs: &[&str]| DestinationConfig {
                 name: name.to_string(),
                 server_id: SecretKey::from_bytes(&[seed; 32]).public(),
-                auth: ClientAuth::Quick(Box::new(SecretKey::from_bytes(&[seed + 100; 32]))),
+                server_fingerprint: client_key.public_key().fingerprint(),
+                client_key: client_key.clone(),
                 relay: RelayConfig::default(),
                 routed_domains: domains.iter().map(|s| s.to_string()).collect(),
                 routed_cidrs: cidrs.iter().map(|s| s.to_string()).collect(),
@@ -728,11 +735,13 @@ mod tests {
     /// The status snapshot reports every destination, idle before any use.
     #[tokio::test]
     async fn snapshot_lists_the_destinations() {
+        let client_key = ClientKey::generate().unwrap();
         let client = ProxyClient::new(ClientConfig {
             destinations: vec![DestinationConfig {
                 name: "m1".to_string(),
                 server_id: SecretKey::from_bytes(&[1; 32]).public(),
-                auth: ClientAuth::Quick(Box::new(SecretKey::from_bytes(&[9; 32]))),
+                server_fingerprint: client_key.public_key().fingerprint(),
+                client_key: Arc::new(client_key),
                 relay: RelayConfig::default(),
                 routed_domains: vec!["*.corp.example".to_string()],
                 routed_cidrs: Vec::new(),

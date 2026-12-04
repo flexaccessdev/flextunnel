@@ -50,14 +50,17 @@
 //!
 //! ## Config JSON (input to `flextunnel_start`)
 //!
-//! `auth_key` (the client's `ed25519-sec:...` secret key, whose public half
+//! `auth_key` (the client's `mldsa87-sec:...` secret key, whose public half
 //! must be on each server's authorized-keys file) and at least one entry in
 //! `destinations` are required; the rest is optional.
 //!
 //! A destination gives a server a `name`: one DNS label (letters, digits and
 //! inner hyphens, up to 63, case-insensitive), unique within the config.
 //! `<name>.localhost.flextunnel.internal:<port>` through the client reaches
-//! that port on the server's own loopback. Its optional
+//! that port on the server's own loopback. Its `server_fingerprint`
+//! (`SHA384:...`, as the server logs it at startup) is required: the
+//! fingerprint of the key the server has to prove on every connection before
+//! the client sends it anything. Its optional
 //! `routed_domains` / `routed_cidrs` are further targets sent through that
 //! server (which must route them too — its own routed set is the allowlist).
 //! Routing is entirely this config's: a session learns nothing from a server,
@@ -75,7 +78,7 @@
 //!
 //! ```json
 //! {
-//!   "auth_key": "ed25519-sec:...",
+//!   "auth_key": "mldsa87-sec:...",
 //!   "socks_port": null,
 //!   "relay_urls": ["https://relay-a.example/", "https://relay-b.example/"],
 //!   "relay_auth_token": null,
@@ -83,6 +86,7 @@
 //!   "idle_timeout_secs": 300,
 //!   "destinations": [
 //!     { "name": "machine1", "server_node_id": "<iroh endpoint id>",
+//!       "server_fingerprint": "SHA384:...",
 //!       "routed_domains": ["*.corp.example"], "routed_cidrs": ["10.0.0.0/8"] }
 //!   ]
 //! }
@@ -112,8 +116,8 @@ use flextunnel_core::config::DEFAULT_IDLE_TIMEOUT;
 use flextunnel_core::error::ProxyResult;
 use flextunnel_core::proxy::signaling::Target;
 use flextunnel_core::proxy::{
-    ClientAuth, ClientConfig, DestinationConfig, ForwardManager, ForwardSpec, ForwardState,
-    LocalListeners, ProxyClient,
+    ClientConfig, DestinationConfig, ForwardManager, ForwardSpec, ForwardState, LocalListeners,
+    ProxyClient,
 };
 use flextunnel_core::transport::endpoint::{RelayConfig, tear_down_runtime};
 use flextunnel_core::transport::paths::ConnPathKind;
@@ -156,7 +160,7 @@ pub struct FlextunnelHandle {
 
 #[derive(Deserialize)]
 struct FfiConfig {
-    /// The client's secret key (`ed25519-sec:...`); the app stores it
+    /// The client's secret key (`mldsa87-sec:...`); the app stores it
     /// in the iOS keychain and passes it here at start.
     auth_key: String,
     /// Loopback SOCKS5 port to bind. `None` disables the SOCKS5 front-end;
@@ -189,6 +193,8 @@ struct FfiDestination {
     /// is the server's own loopback.
     name: String,
     server_node_id: String,
+    /// The fingerprint (`SHA384:...`) of the key the server has to prove.
+    server_fingerprint: String,
     /// Further domains sent through this server.
     #[serde(default)]
     routed_domains: Vec<String>,
@@ -203,6 +209,7 @@ struct FfiDestination {
 struct FfiRoutesRequest {
     auth_key: String,
     server_node_id: String,
+    server_fingerprint: String,
     #[serde(default)]
     relay_urls: Vec<String>,
     #[serde(default)]
@@ -244,10 +251,12 @@ pub extern "C" fn flextunnel_protocol_version() -> u16 {
 }
 
 /// Generate a fresh client authentication keypair. Writes
-/// `{"created":"<UTC>","public_key":"ed25519-pub:...","secret_key":"ed25519-sec:..."}`
+/// `{"created":"<UTC>","public_key":"mldsa87-pub:...","secret_key":"mldsa87-sec:..."}`
 /// to `out_buf`. The app stores the secret key in the keychain and shows the
 /// public key (never a secret) for the user to put on the server's
-/// authorized-keys file. Returns 1 on success, 0 if `out_buf` is too small.
+/// authorized-keys file. An ML-DSA-87 public key is about 3.5 KB of text, so
+/// the document needs a buffer of 4 KiB. Returns 1 on success, 0 if `out_buf`
+/// is too small.
 ///
 /// # Safety
 /// `out_buf` must point to at least `out_len` writable bytes (may be null only
@@ -277,9 +286,9 @@ fn generate_client_key_json() -> Result<String, String> {
     .to_string())
 }
 
-/// Derive the public key (`ed25519-pub:...`) of a stored secret key, so
+/// Derive the public key (`mldsa87-pub:...`) of a stored secret key, so
 /// the app can display it unmasked without persisting it separately. Writes
-/// the public key string to `out_buf` on success (returns 1), or an error
+/// the public key string (about 3.5 KB: give it 4 KiB) to `out_buf` on success (returns 1), or an error
 /// message (returns 0) for an invalid secret. A too-small `out_buf` also
 /// returns 0, but then holds the truncated output rather than a diagnostic.
 ///
@@ -313,7 +322,7 @@ pub unsafe extern "C" fn flextunnel_client_public_key(
     }
 }
 
-/// The public key (`ed25519-pub:...`) of the secret key `secret`.
+/// The public key (`mldsa87-pub:...`) of the secret key `secret`.
 fn client_public_key_str(secret: &str) -> Result<String, String> {
     flextunnel_core::auth::ClientKey::from_secret_str(secret.trim())
         .map(|key| key.public_str())
@@ -439,8 +448,10 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
         cfg.relay_quic_addr_discovery,
     )
     .map_err(|e| format!("invalid relay configuration: {e}"))?;
-    let client_key = flextunnel_core::auth::ClientKey::from_secret_str(cfg.auth_key.trim())
-        .map_err(|e| format!("invalid auth key: {e:#}"))?;
+    let client_key = Arc::new(
+        flextunnel_core::auth::ClientKey::from_secret_str(cfg.auth_key.trim())
+            .map_err(|e| format!("invalid auth key: {e:#}"))?,
+    );
     let idle_timeout = match cfg.idle_timeout_secs {
         None => Some(DEFAULT_IDLE_TIMEOUT),
         Some(0) => None,
@@ -454,10 +465,20 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
                 destination.name
             )
         })?;
+        let server_fingerprint = flextunnel_core::auth::parse_fingerprint(
+            &destination.server_fingerprint,
+        )
+        .map_err(|e| {
+            format!(
+                "destination {:?}: invalid server_fingerprint: {e:#}",
+                destination.name
+            )
+        })?;
         destinations.push(DestinationConfig {
             name: destination.name,
             server_id,
-            auth: ClientAuth::Key(Box::new(client_key.clone())),
+            server_fingerprint,
+            client_key: client_key.clone(),
             relay: relay.clone(),
             routed_domains: destination.routed_domains,
             routed_cidrs: destination.routed_cidrs,
@@ -509,14 +530,16 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
 /// it would:
 ///
 /// ```json
-/// { "auth_key": "ed25519-sec:...", "server_node_id": "<iroh endpoint id>",
+/// { "auth_key": "mldsa87-sec:...", "server_node_id": "<iroh endpoint id>",
+///   "server_fingerprint": "SHA384:...",
 ///   "relay_urls": [], "relay_auth_token": null,
 ///   "relay_quic_addr_discovery": null }
 /// ```
 ///
 /// `relay_urls`, `relay_auth_token` and `relay_quic_addr_discovery` are
 /// optional, with the rules they have in a session's config. The server must
-/// already authorize the key's public half. The server's answer is
+/// prove the key with that fingerprint, as for a destination, and must
+/// already authorize the client key's public half. The server's answer is
 ///
 /// ```json
 /// { "routed_domains": ["*.corp.example"], "routed_cidrs": ["10.0.0.0/8"] }
@@ -530,7 +553,7 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
 /// a larger return it holds a NUL-terminated truncation: call again with a
 /// buffer of at least the returned size (which asks the server again). Returns
 /// -1, with an error message in `out_buf`, for an invalid request, an
-/// unreachable server or a key it refuses — a failure a larger buffer does not
+/// unreachable server, one that does not prove its key or a key it refuses — a failure a larger buffer does not
 /// change.
 ///
 /// **Blocks** until the server has answered or an attempt has failed — a few
@@ -585,14 +608,21 @@ fn fetch_server_routes_inner(json: &str) -> Result<String, String> {
         .trim()
         .parse()
         .map_err(|e| format!("invalid server_node_id: {e}"))?;
+    let server_fingerprint = flextunnel_core::auth::parse_fingerprint(&request.server_fingerprint)
+        .map_err(|e| format!("invalid server_fingerprint: {e:#}"))?;
 
     // The request has a thread of its own, which stays to close the endpoint
     // once this one has the answer.
-    let routes =
-        flextunnel_core::proxy::fetch_server_routes(ROUTES_THREAD_NAME, server_id, key, relay)
-            .blocking_recv()
-            .map_err(|_| "the routes request could not be started".to_string())?
-            .map_err(|e| e.to_string())?;
+    let routes = flextunnel_core::proxy::fetch_server_routes(
+        ROUTES_THREAD_NAME,
+        server_id,
+        server_fingerprint,
+        key,
+        relay,
+    )
+    .blocking_recv()
+    .map_err(|_| "the routes request could not be started".to_string())?
+    .map_err(|e| e.to_string())?;
     serde_json::to_string(&routes).map_err(|e| format!("failed to encode the routes: {e}"))
 }
 
@@ -1185,6 +1215,15 @@ mod tests {
             .to_string()
     }
 
+    /// A well-formed server key fingerprint; nothing here connects to prove it.
+    fn fingerprint() -> String {
+        flextunnel_core::auth::ClientKey::generate()
+            .unwrap()
+            .public_key()
+            .fingerprint()
+            .to_string()
+    }
+
     fn node_id(seed: u8) -> String {
         flextunnel_core::iroh::SecretKey::from_bytes(&[seed; 32])
             .public()
@@ -1196,9 +1235,9 @@ mod tests {
     #[test]
     fn start_is_lazy_and_reports_idle_destinations() {
         let json = config(serde_json::json!([
-            { "name": "Machine1", "server_node_id": node_id(1),
+            { "name": "Machine1", "server_node_id": node_id(1), "server_fingerprint": fingerprint(),
               "routed_domains": ["*.corp.example"], "routed_cidrs": ["10.0.0.0/8"] },
-            { "name": "m2", "server_node_id": node_id(2) },
+            { "name": "m2", "server_node_id": node_id(2), "server_fingerprint": fingerprint() },
         ]));
         let (handle, result) = start_inner(&json).expect("starts");
         assert_eq!(result, r#"{"socks_port":null}"#);
@@ -1231,7 +1270,7 @@ mod tests {
             let mut json = serde_json::json!({
                 "auth_key": key.secret_str(),
                 "relay_urls": relay_urls,
-                "destinations": [{ "name": "m1", "server_node_id": node_id(1) }],
+                "destinations": [{ "name": "m1", "server_node_id": node_id(1), "server_fingerprint": fingerprint() }],
             });
             if let Some(discovery) = discovery {
                 json["relay_quic_addr_discovery"] = discovery.into();
@@ -1258,7 +1297,7 @@ mod tests {
         let json = serde_json::json!({
             "auth_key": key.secret_str(),
             "relay_urls": ["https://only.example"],
-            "destinations": [{ "name": "m1", "server_node_id": node_id(1) }],
+            "destinations": [{ "name": "m1", "server_node_id": node_id(1), "server_fingerprint": fingerprint() }],
         })
         .to_string();
         let (handle, _) = start_inner(&json).expect("starts");
@@ -1280,7 +1319,7 @@ mod tests {
         let json = serde_json::json!({
             "auth_key": key.secret_str(),
             "idle_timeout_secs": 0,
-            "destinations": [{ "name": "m1", "server_node_id": node_id(1) }],
+            "destinations": [{ "name": "m1", "server_node_id": node_id(1), "server_fingerprint": fingerprint() }],
         })
         .to_string();
         let (handle, _) = start_inner(&json).expect("starts");
@@ -1357,16 +1396,28 @@ mod tests {
         );
         assert!(err(serde_json::json!({ "auth_key": key })).contains("server_node_id"));
         assert!(
-            err(serde_json::json!({ "auth_key": key, "server_node_id": "nope" }))
+            err(serde_json::json!({ "auth_key": key, "server_node_id": node_id(1) }))
+                .contains("server_fingerprint")
+        );
+        assert!(
+            err(serde_json::json!({
+                "auth_key": key,
+                "server_node_id": node_id(1),
+                "server_fingerprint": "SHA256:abc",
+            }))
+            .contains("invalid server_fingerprint")
+        );
+        assert!(
+            err(serde_json::json!({ "auth_key": key, "server_node_id": "nope", "server_fingerprint": fingerprint() }))
                 .contains("invalid server_node_id")
         );
         assert!(
-            err(serde_json::json!({ "auth_key": "nope", "server_node_id": node_id(1) }))
+            err(serde_json::json!({ "auth_key": "nope", "server_node_id": node_id(1), "server_fingerprint": fingerprint() }))
                 .contains("invalid auth key")
         );
         let bad_relay = serde_json::json!({
             "auth_key": key,
-            "server_node_id": node_id(1),
+            "server_node_id": node_id(1), "server_fingerprint": fingerprint(),
             "relay_urls": ["not a url"],
         });
         assert!(err(bad_relay).contains("invalid relay configuration"));
@@ -1374,7 +1425,7 @@ mod tests {
         // session's config.
         let stray_discovery = serde_json::json!({
             "auth_key": key,
-            "server_node_id": node_id(1),
+            "server_node_id": node_id(1), "server_fingerprint": fingerprint(),
             "relay_quic_addr_discovery": false,
         });
         assert!(err(stray_discovery).contains("invalid relay configuration"));
@@ -1420,12 +1471,12 @@ mod tests {
     }
 
     /// The key exports through their buffer contracts: a buffer of exactly the
-    /// right size, one byte short, room for only the NUL, none at all, and
-    /// refused secrets — so under Miri a write past `out_len` (or a read past
-    /// the secret's NUL) is reported as undefined behavior.
+    /// right size, one byte short, room for only the NUL and none at all. Not
+    /// run under Miri, which cannot call the C code that makes an ML-DSA-87
+    /// key; [`refused_secret_keys_keep_to_their_buffers`] is the part it can.
     #[test]
     fn key_exports_keep_to_their_buffers() {
-        let mut doc = vec![FILL; 512];
+        let mut doc = vec![FILL; 4096];
         assert_eq!(
             unsafe { flextunnel_generate_client_key(doc.as_mut_ptr(), doc.len()) },
             1
@@ -1457,7 +1508,15 @@ mod tests {
             0
         );
         assert_eq!(public_key(&mut []), 0);
+    }
 
+    /// A refused secret key through the same contracts: no secret at all, one
+    /// that is not UTF-8, one that is no key — into a buffer with room, one
+    /// too short for the message and none — so under Miri a write past
+    /// `out_len` (or a read past the secret's NUL) is reported as undefined
+    /// behavior. No key is made here, so Miri can run it.
+    #[test]
+    fn refused_secret_keys_keep_to_their_buffers() {
         let mut err = vec![FILL; 128];
         let refused = |secret: *const c_char, err: &mut [c_char]| {
             let status =
@@ -1473,6 +1532,13 @@ mod tests {
         );
         let message = refused(c"not-a-key".as_ptr(), &mut err);
         assert!(message.starts_with("invalid secret key"), "{message}");
+
+        let mut short = vec![FILL; 8];
+        assert_eq!(refused(c"not-a-key".as_ptr(), &mut short), "invalid");
+        assert_eq!(
+            unsafe { flextunnel_client_public_key(ptr::null(), ptr::null_mut(), 0) },
+            0
+        );
     }
 
     /// Every handle call refuses a null handle without touching anything but
@@ -1508,7 +1574,7 @@ mod tests {
     #[test]
     fn a_session_runs_through_its_handle() {
         let json = std::ffi::CString::new(config(serde_json::json!([
-            { "name": "m1", "server_node_id": node_id(1), "routed_domains": ["*.corp.example"] },
+            { "name": "m1", "server_node_id": node_id(1), "server_fingerprint": fingerprint(), "routed_domains": ["*.corp.example"] },
         ])))
         .unwrap();
         let result = r#"{"socks_port":null}"#;
@@ -1612,28 +1678,43 @@ mod tests {
         assert!(start_error(&old.to_string()).contains("destinations"));
 
         assert!(start_error(&config(serde_json::json!([]))).contains("no destinations"));
-        let bad_id = config(serde_json::json!([{ "name": "m1", "server_node_id": "nope" }]));
+        let bad_id = config(
+            serde_json::json!([{ "name": "m1", "server_node_id": "nope", "server_fingerprint": fingerprint() }]),
+        );
         let message = start_error(&bad_id);
         assert!(
             message.contains("\"m1\"") && message.contains("server_node_id"),
             "{message}"
         );
+        let no_pin = config(serde_json::json!([{ "name": "m1", "server_node_id": node_id(1) }]));
+        assert!(start_error(&no_pin).contains("server_fingerprint"));
+        for bad_pin in ["nope", "SHA256:abc", node_id(1).as_str()] {
+            let bad = config(serde_json::json!([
+                { "name": "m1", "server_node_id": node_id(1), "server_fingerprint": bad_pin },
+            ]));
+            let message = start_error(&bad);
+            assert!(
+                message.contains("\"m1\"") && message.contains("invalid server_fingerprint"),
+                "{bad_pin:?}: {message}"
+            );
+        }
         for bad_name in ["m1.internal", "10.0.0.1", "my_host", "-m1"] {
-            let bad =
-                config(serde_json::json!([{ "name": bad_name, "server_node_id": node_id(1) }]));
+            let bad = config(
+                serde_json::json!([{ "name": bad_name, "server_node_id": node_id(1), "server_fingerprint": fingerprint() }]),
+            );
             assert!(
                 start_error(&bad).contains("Destination name"),
                 "{bad_name:?}"
             );
         }
         let same_name = config(serde_json::json!([
-            { "name": "m1", "server_node_id": node_id(1) },
-            { "name": "M1", "server_node_id": node_id(2) },
+            { "name": "m1", "server_node_id": node_id(1), "server_fingerprint": fingerprint() },
+            { "name": "M1", "server_node_id": node_id(2), "server_fingerprint": fingerprint() },
         ]));
         assert!(start_error(&same_name).contains("more than once"));
         let same_server = config(serde_json::json!([
-            { "name": "m1", "server_node_id": node_id(1) },
-            { "name": "m2", "server_node_id": node_id(1) },
+            { "name": "m1", "server_node_id": node_id(1), "server_fingerprint": fingerprint() },
+            { "name": "m2", "server_node_id": node_id(1), "server_fingerprint": fingerprint() },
         ]));
         assert!(start_error(&same_server).contains("same server"));
     }

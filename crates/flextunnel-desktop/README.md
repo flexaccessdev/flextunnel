@@ -53,8 +53,8 @@ Requires a recent Rust toolchain (edition 2024).
 ## Settings store for development
 
 The app keeps its settings in `profiles.json` in the platform's local data
-directory, with auth-key secrets, the server identity key and relay auth tokens
-sealed (AES-256-GCM) under a random master key held in the system keychain
+directory, with auth-key secrets, the server's identity and authentication
+keys and relay auth tokens sealed (AES-256-GCM) under a random master key held in the system keychain
 ("Flextunnel Safe Storage"). Two environment variables change that for
 development and tests:
 
@@ -84,6 +84,14 @@ install's login item at itself.
   it, the same place offers *Import key…* to restore it and keep the endpoint
   id, or *Generate new identity…* when it is gone for good (clients then
   switch to the new endpoint id).
+- **Server authentication key.** The key the server proves to its clients,
+  who pin its fingerprint, is sealed in the same store and handled the same
+  way under the key fingerprint in the server pane: *Replace key…* generates
+  or imports another (clients must then enter the new fingerprint), *Export
+  key…* copies the current one to move the server with its identity, and a
+  server without one (lost from the keychain, or emptied with the other
+  secrets by a settings-store reset) offers *Import key…* or *Generate new
+  key…*.
 - **Settings store.** If `profiles.json` cannot be loaded or unsealed, or its
   sealed format version differs, the app blocks saves and offers **Quit** or
   **Start fresh**. Quit preserves the file for recovery; Start fresh saves the

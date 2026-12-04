@@ -24,6 +24,7 @@ pub const MENU_TOGGLE_CLIENT: &str = "toggle-client";
 /// Enable or Disable, by whether the server is enabled (see [`server_toggle`]).
 pub const MENU_TOGGLE_SERVER: &str = "toggle-server";
 pub const MENU_COPY_SERVER_ID: &str = "copy-server-id";
+pub const MENU_COPY_SERVER_FINGERPRINT: &str = "copy-server-fingerprint";
 pub const MENU_SET_UP_SERVER: &str = "set-up-server";
 pub const MENU_LAUNCH_AT_LOGIN: &str = "launch-at-login";
 
@@ -249,11 +250,18 @@ impl Tray {
         let server_toggle = if has_server {
             let toggle = MenuItem::with_id(MENU_TOGGLE_SERVER, "Disable Server", false, None);
             menu.append(&toggle)?;
-            // The endpoint id is public and known even while stopped, so
-            // copying it is always available.
+            // The endpoint id and the key fingerprint — the two things a
+            // client is given — are public and known even while stopped, so
+            // copying them is always available.
             menu.append(&MenuItem::with_id(
                 MENU_COPY_SERVER_ID,
                 "Copy Endpoint ID",
+                true,
+                None,
+            ))?;
+            menu.append(&MenuItem::with_id(
+                MENU_COPY_SERVER_FINGERPRINT,
+                "Copy Key Fingerprint",
                 true,
                 None,
             ))?;
@@ -373,7 +381,7 @@ mod tests {
     fn snapshot(phase: ServerPhase, clients: usize) -> ServerSnapshot {
         ServerSnapshot {
             phase,
-            connected_clients: (0..clients).map(|i| format!("ed25519-pub:{i}")).collect(),
+            connected_clients: (0..clients).map(|i| format!("mldsa87-pub:{i}")).collect(),
             ..ServerSnapshot::default()
         }
     }
@@ -382,6 +390,8 @@ mod tests {
         ServerConfig {
             endpoint_id: "e".into(),
             secret: "s".into(),
+            fingerprint: "f".into(),
+            auth_secret: "a".into(),
             authorized_clients: Vec::new(),
             routed_domains: Vec::new(),
             routed_cidrs: Vec::new(),
@@ -397,6 +407,7 @@ mod tests {
             id: host.into(),
             name: host.into(),
             server_node_id: format!("node-{host}"),
+            server_fingerprint: crate::config::TEST_FINGERPRINT.into(),
             routed_domains: Vec::new(),
             routed_cidrs: Vec::new(),
             auth_key_id: String::new(),

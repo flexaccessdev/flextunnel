@@ -68,21 +68,25 @@ misconfiguration (e.g. duplicate-id detection catching two clients or servers
 started with the same identity — an operator guard rail, not an adversary
 defense).
 
-Normal client connections authenticate with an ed25519 keypair:
+Connections are post-quantum resistant: TLS 1.3 with an ML-KEM-1024 key
+exchange, and ML-DSA-87 keypairs in the shared
+[flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys) format
+(`flexaccess-keys generate-auth-key`) that authenticate both sides, each with a
+signature bound to the connection's TLS session, so a captured handshake
+proves nothing on another connection:
 
-- **Client keypair** — each client generates a keypair in the shared
-  [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys) format
-  (`flexaccess-keys generate-auth-key`); the server keeps the public keys in an
-  ssh-style authorized-keys file. In the handshake the client sends its public
-  key, its (ephemeral) iroh endpoint id, and a signature over that id; the
-  server accepts only if the claimed id matches the connection's
-  TLS-authenticated id, the signature verifies, and the key is authorized —
-  the secret never leaves the client, and a captured handshake cannot be
-  replayed from another endpoint.
+- **Server keypair** — the server proves its key first. A client pins the
+  key's fingerprint (`server_fingerprint`, which the server logs at startup)
+  and sends nothing about itself to a server that does not prove it.
+- **Client keypair** — the client then proves its own key, and the server
+  accepts it only if it is on its ssh-style authorized-keys file.
 
-(The keyless exception is a `--quick` session, whose credential is the
-client's TLS-authenticated **EndpointId**: it is entered at the quick server's
-prompt and checked natively at the handshake.)
+Neither secret ever leaves its machine. The algorithms, and what remains
+classical, are in the shared
+[cryptography inventory](https://github.com/flexaccessdev/flexaccess-iroh/blob/main/docs/cryptography.md).
+
+(A `--quick` session is the same exchange with keys made for the session and
+never stored: each side shows its key's fingerprint for the other's prompt.)
 
 The QUIC ALPN is a fixed protocol identifier (`flextunnel/1`), not a secret: it
 ensures both peers speak the flextunnel protocol but provides no access control
@@ -178,12 +182,12 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
   [self-hosting](https://github.com/flexaccessdev/flexaccess-iroh/blob/main/docs/self-hosting.md)
   (running your own iroh relay).
 - [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys) — the
-  app-independent Ed25519 key format and tooling shared with tunnel-rs: the
-  `ed25519-sec:` / `ed25519-pub:` tokens, key files, authorized-keys documents
+  app-independent ML-DSA-87 key format and tooling shared with tunnel-rs: the
+  `mldsa87-sec:` / `mldsa87-pub:` tokens, fingerprints, key files, authorized-keys documents
   ([key-format specification](https://github.com/flexaccessdev/flexaccess-keys/blob/main/docs/key-format.md)),
-  and the `generate-auth-key` / `show-auth-key` CLI. flextunnel links against
-  the same crate for parsing and verification and retains only its own
-  domain-separated authentication transcript.
+  and the `generate-auth-key` / `show-auth-key` CLI. flextunnel uses the same
+  crate, through flexaccess-iroh, for parsing and verification and adds only
+  its own authentication context.
 - [`docs/architecture.md`](docs/architecture.md) — how it works: connection
   lifecycle (fixed ALPN, auth handshake, per-stream protocol), module map,
   concurrency model, the client's per-destination connection policy, security
@@ -208,9 +212,8 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
 
 ## How it relates to ezvpn
 
-flextunnel and **ezvpn** share the iroh transport and the flexaccess-keys
-Ed25519 client key format. Each has its own wire protocol and authentication
-transcript. ezvpn creates a TUN device, which its CLI needs root for, and sends
+flextunnel and **ezvpn** share the iroh transport. Each has its own wire
+protocol and authentication. ezvpn creates a TUN device, which its CLI needs root for, and sends
 IP packets in unreliable QUIC datagrams. flextunnel exposes SOCKS5/HTTP proxy
 listeners, runs with ordinary user privileges, and carries TCP connections in
 reliable QUIC streams.

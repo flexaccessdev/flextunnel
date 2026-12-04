@@ -19,9 +19,10 @@ local app ──SOCKS5/HTTP──► flextunnel client                    flextu
                           │                                          │
                           │   per destination, opened on first use:  │
                           │   one iroh QUIC Connection               │
-                          │   (fixed ALPN + TLS 1.3)                 │
+                          │   (fixed ALPN + TLS 1.3, ML-KEM-1024)    │
                           │                                          │
-                          ├── control bi-stream ───────────────────►│  verify client keypair
+                          ├── control bi-stream ───────────────────►│  prove server key,
+                          │      AuthInit / ServerProof /            │  verify client key
                           │      Hello / HelloResponse, heartbeats   │
                           │                                          │
    per routed request ────┼── data bi-stream #1 ───────────────────►│  resolve DNS, TcpStream::connect
@@ -45,10 +46,10 @@ Core paths below are relative to `crates/flextunnel-core/src/`.
 | --- | --- |
 | `app.rs`, `config.rs` | Runtime options, TOML parsing, CLI/file/default merging and validation |
 | `server.rs` | Shared CLI/desktop server preparation, per-identity lock, endpoint binding and serving |
-| `auth.rs`, `secret.rs` | Flextunnel auth context and identity-key commands; shared key parsing and auth primitives come from `flexaccess-keys` and `flexaccess-iroh` |
+| `auth.rs`, `secret.rs` | Flextunnel auth context, the two session proofs and identity-key commands; key parsing and the proof primitives come from `flexaccess-iroh` (which re-exports `flexaccess-keys`) |
 | `blocklist.rs`, `error.rs` | Persisted duplicate-id records and recoverable/permanent errors |
-| `transport/mod.rs` | Flextunnel ALPNs, QUIC tuning and heartbeat timing |
-| `transport/endpoint.rs` | Endpoint allowlist hook and rebuildable `ClientEndpoint`, using the shared endpoint builder |
+| `transport/mod.rs` | Flextunnel ALPN, QUIC tuning and heartbeat timing |
+| `transport/endpoint.rs` | Server endpoint setup and rebuildable `ClientEndpoint`, using the shared endpoint builder |
 | `transport/paths.rs` | Direct/relay path snapshots and on-demand relay health checks |
 | `proxy/signaling.rs` | Handshakes, control frames, stream-request codec and reply codes |
 | `proxy/client.rs` | Local proxy listeners, request routing, the `TunnelDialer` for forwards and `nc`, heartbeats |
@@ -69,19 +70,18 @@ the read-only terminal panel. `flextunnel-desktop` embeds core directly;
 
 ## Connection lifecycle
 
-### 1. ALPN
-Clients connect with the fixed constant `flextunnel/1` (`transport::ALPN`);
-quick-mode clients connect with `flextunnel-quick/1` (`transport::QUICK_ALPN`).
-The ALPN is a protocol-negotiation label sent **unencrypted** in the TLS/QUIC
-handshake, not a secret: it carries the peer's *role*, never a credential.
-Keypair-client access control is the auth handshake below; quick-client access
-control is an endpoint-id allowlist (the single client id entered on a quick
-server), enforced **natively at the TLS handshake** by an iroh
-`EndpointHooks::after_handshake` hook (`transport::endpoint::AllowlistHook`) —
-a non-allowlisted client's connection is closed with the reason before it ever
-reaches the accept loop, and the id needs no further proof because iroh's
-handshake authenticates it. An empty allowlist disables the quick ALPN
-entirely (a normal server rejects every quick dial).
+### 1. ALPN and TLS
+Clients connect with the fixed constant `flextunnel/1` (`transport::ALPN`),
+quick-mode clients included. The ALPN is a protocol-negotiation label sent
+**unencrypted** in the TLS/QUIC handshake, not a secret: it carries no
+credential. Access control is the auth handshake below.
+
+Every endpoint is built with the shared crate's TLS provider
+(`flexaccess_iroh::crypto::crypto_provider`, on aws-lc-rs): TLS 1.3 with an
+ML-KEM-1024 key exchange, which a server requires of every connection it
+accepts. What each algorithm protects, and what stays classical (iroh's
+Ed25519 endpoint ids, which route and authenticate nothing here), is in the
+shared [cryptography inventory](https://github.com/flexaccessdev/flexaccess-iroh/blob/main/docs/cryptography.md).
 
 ### 2. Auth handshake (control stream)
 The protocol version is `PROTOCOL_VERSION = N`. It is the only compatibility
@@ -92,28 +92,41 @@ version string is built from it (`VERSION_WITH_PROTOCOL`, `X.Y.Z (protocol N)`),
 which `flextunnel --version`, the startup log and the desktop app show.
 The C FFI exposes it as `flextunnel_protocol_version()` and JNI as
 `FlextunnelNative.protocolVersion()`, for the mobile apps to show next to the
-core version. On the first bi-stream a
-client sends
-`Hello { version, auth?, client_instance_nonce, duplicate_server_observed }`
-where `auth` is `ClientAuthPayload { public_key, endpoint_id, signature }`
-and the server replies
-`HelloResponse { version, accepted, reject_reason, server_instance_nonce }`,
-both length-prefixed JSON via `signaling::write_message` / `read_message` (4-byte
-big-endian length + payload, capped at `MAX_HANDSHAKE_SIZE` = 64 KiB). On the
-client ALPN `auth` is required: the server checks that the claimed
-`endpoint_id` equals the connection's TLS-authenticated `remote_id()`, that the
-ed25519 `signature` (over a domain-separated hash of that id) verifies under
-`public_key`, and that `public_key` is on the server's authorized-keys file —
-binding the credential to this connection so a captured `Hello` cannot be
-replayed from another endpoint. The signature does not name the server, and
-needs not to: a client uses a different endpoint, hence a different id, for
-each destination. On the quick ALPN `auth` is absent — the allowlist hook
-already authenticated the endpoint id, and everything after the handshake
-(duplicate detection, heartbeats, data streams) is identical for both. The
-response carries no routing: each side configures its own (see
-[Routing](#routing-client)). On rejection the server closes the connection gracefully
-(with a short drain) carrying the reason. Nothing in the payload is secret, so
-`Hello` derives `Debug` plainly.
+core version.
+
+Authentication is mutual and runs on the first bi-stream, which the client
+opens. Each side holds an ML-DSA-87 key in the
+[flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys) format, and
+the server proves its own first:
+
+1. the client sends `AuthInit { version }`, which says nothing about it;
+2. the server replies `ServerProof { version, public_key, signature }`;
+3. the client checks that `public_key` has the fingerprint its destination
+   pins (`server_fingerprint`) and that `signature` verifies, and otherwise
+   closes the connection (code 4) having sent nothing further;
+4. the client sends
+   `Hello { version, public_key, signature, client_instance_nonce, duplicate_server_observed }`;
+5. the server checks that `signature` verifies under `public_key` and that the
+   key is one it admits — on its authorized-keys file, or in quick mode the one
+   key whose fingerprint was entered — and replies
+   `HelloResponse { version, accepted, reject_reason, server_instance_nonce }`.
+
+All four are length-prefixed JSON via `signaling::write_message` /
+`read_message` (4-byte big-endian length + payload, capped at
+`MAX_HANDSHAKE_SIZE` = 64 KiB; a key and its signature come to about 9.7 KB).
+Each signature is over keying material exported from this connection's TLS
+session, under a label of its own for each direction and flextunnel's context
+(`auth::AUTH_CONTEXT`), and is accepted only on an ML-KEM-1024 session: a
+proof captured on one connection verifies on no other, in neither role, and a
+relaying impostor between the two has a different session with each. The
+primitives are the shared crate's (`flexaccess_iroh::auth`); the
+[cryptography inventory](https://github.com/flexaccessdev/flexaccess-iroh/blob/main/docs/cryptography.md)
+has the details. Everything after the handshake (duplicate detection,
+heartbeats, data streams) is the same in quick mode, whose two keys are made
+for the session and never stored. The response carries no routing: each side
+configures its own (see [Routing](#routing-client)). On rejection the server
+closes the connection gracefully (with a short drain) carrying the reason.
+Nothing in the messages is secret, so they derive `Debug` plainly.
 
 The `*_instance_nonce` fields are random per-process ids (distinct from the iroh
 node id) that drive duplicate-id detection (see below); `duplicate_server_observed`
@@ -391,8 +404,9 @@ use: built on the first dial with the shared `create_client_endpoint` (bind,
 relay probe beside it, online wait), closed when the destination goes idle. It is built
 in a detached task so that tearing the client down mid-build never drops a
 bound endpoint; `ProxyClient::close` waits for a build in flight, closes what
-it produced, and then waits for the relay probes that close stopped. Normal clients get a new ephemeral id each time; quick
-mode binds its session secret so it remains allowlisted.
+it produced, and then waits for the relay probes that close stopped. Every
+endpoint gets a new ephemeral id, a quick session's included: a client is known
+by its auth key, never by its endpoint id.
 
 **Failures.** `ConnectionLost`, `Network` and `Signaling` errors — including a
 failed first attempt and an endpoint that could not be built — are recoverable:
@@ -463,11 +477,17 @@ to the server's network; it is not a multi-tenant isolation layer. Routed-set
 checks enforce the configured routing policy, while duplicate-id detection
 catches accidental identity reuse.
 
-- Normal clients authenticate with an Ed25519 signature bound to their
-  TLS-authenticated endpoint id under flextunnel's auth context. Key encoding
-  and files use [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys).
-- Quick-mode clients authenticate through an endpoint-id allowlist. ALPN
-  labels select the protocol role and carry no credential.
+- Server and client authenticate each other with ML-DSA-87 signatures bound to
+  the connection's TLS session (ML-KEM-1024 key exchange) under flextunnel's
+  auth context: the server proves the key whose fingerprint the client pins,
+  before the client sends anything about itself, and the client a key the
+  server authorizes. Key encoding and files use
+  [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys). No
+  authentication rests on iroh's Ed25519 endpoint ids, which only say where to
+  dial.
+- Quick mode is the same exchange with keys made for the session: the two
+  users exchange fingerprints at the prompts. The ALPN label selects the
+  protocol and carries no credential.
 - Every admitted client can reach the server's own loopback services (a
   loopback stream request, which a client sends for a destination's
   `<name>.localhost.flextunnel.internal`)
@@ -513,10 +533,9 @@ catches accidental identity reuse.
 | `MAX_HANDSHAKE_SIZE` | 64 KiB | `proxy/signaling.rs` |
 | `MAX_CONTROL_MSG_SIZE` | 16 KiB | `proxy/signaling.rs` |
 | `MAX_HTTP_HEADER` | 64 KiB | `proxy/http.rs` |
-| `PROTOCOL_VERSION` | 14 | `proxy/signaling.rs` |
-| client key encoding | ed25519, base64url (32-byte keys, 64-byte sigs) | flexaccess-keys, flexaccess-iroh `auth` |
+| `PROTOCOL_VERSION` | 15 | `proxy/signaling.rs` |
+| auth key encoding | ML-DSA-87, base64url (2592-byte public keys, 4627-byte signatures); fingerprints `SHA384:` | flexaccess-keys, flexaccess-iroh `auth` |
 | `ALPN` | `flextunnel/1` | `transport/mod.rs` |
-| `QUICK_ALPN` | `flextunnel-quick/1` | `transport/mod.rs` |
 
 ## Relation to ezvpn
 

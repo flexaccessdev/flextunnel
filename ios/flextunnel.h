@@ -73,18 +73,19 @@ uint16_t flextunnel_protocol_version(void);
 
 /*
  * Generate a fresh client authentication keypair. Writes
- *   {"created":"<UTC>","public_key":"ed25519-pub:...",
- *    "secret_key":"ed25519-sec:..."}
+ *   {"created":"<UTC>","public_key":"mldsa87-pub:...",
+ *    "secret_key":"mldsa87-sec:..."}
  * to out_buf. Store the secret key in the keychain; show the public key (never
- * a secret) for the user to put on the server's authorized-keys file.
+ * a secret) for the user to put on the server's authorized-keys file. An
+ * ML-DSA-87 public key is about 3.5 KB of text: give the document 4 KiB.
  * Returns 1 on success, 0 if out_buf is too small.
  */
 int flextunnel_generate_client_key(char *out_buf, size_t out_len);
 
 /*
- * Derive the public key ("ed25519-pub:...") of a stored secret key, so the
+ * Derive the public key ("mldsa87-pub:...") of a stored secret key, so the
  * app can display it unmasked without persisting it separately. On success
- * writes the public key to out_buf and returns 1. For an invalid secret it
+ * writes the public key (about 3.5 KB: give it 4 KiB) to out_buf and returns 1. For an invalid secret it
  * writes an error message and returns 0. If out_buf is too small it also
  * returns 0, but out_buf then holds the truncated (NUL-terminated) output —
  * no diagnostic text — so retry with a larger buffer.
@@ -97,11 +98,12 @@ int flextunnel_client_public_key(const char *secret_key, char *out_buf, size_t o
  * destination connects on first use (see flextunnel_status).
  *
  * config_json : NUL-terminated UTF-8 JSON, e.g.
- *   {"auth_key":"ed25519-sec:...","socks_port":0,
+ *   {"auth_key":"mldsa87-sec:...","socks_port":0,
  *    "relay_urls":[],"relay_auth_token":null,
  *    "relay_quic_addr_discovery":null,"idle_timeout_secs":300,
  *    "destinations":[
  *      {"name":"machine1","server_node_id":"<id>",
+ *       "server_fingerprint":"SHA384:...",
  *       "routed_domains":["*.corp.example"],"routed_cidrs":["10.0.0.0/8"]}]}
  *   auth_key is this client's secret key (from flextunnel_generate_client_key
  *   or `flexaccess-keys generate-auth-key`); its public half must be on each
@@ -125,6 +127,10 @@ int flextunnel_client_public_key(const char *secret_key, char *out_buf, size_t o
  *   case-insensitive); "<name>.localhost.flextunnel.internal:<port>" through
  *   the client is that port on the server's own loopback. Names and server
  *   ids must each be unique.
+ *   server_fingerprint is required: the fingerprint ("SHA384:...") of the
+ *   server's authentication key, as the server logs it at startup. The server
+ *   has to prove that key on every connection before the client sends it
+ *   anything, its own key included.
  *   routed_domains (exact name, "*.suffix", or "*") and routed_cidrs (network
  *   or bare IP) are optional further targets sent through that server, which
  *   must route them too — its own routed set is the allowlist. The same rule
@@ -151,17 +157,20 @@ FlextunnelHandle *flextunnel_start(const char *config_json, char *out_buf, size_
  *
  * request_json : NUL-terminated UTF-8 JSON naming the server and how to reach
  *   it, as a destination for it would:
- *   {"auth_key":"ed25519-sec:...","server_node_id":"<id>",
+ *   {"auth_key":"mldsa87-sec:...","server_node_id":"<id>",
+ *    "server_fingerprint":"SHA384:...",
  *    "relay_urls":[],"relay_auth_token":null,
  *    "relay_quic_addr_discovery":null}
  *   relay_urls, relay_auth_token and relay_quic_addr_discovery are optional,
- *   with the rules they have in flextunnel_start. The server must already authorize the key's public half.
+ *   with the rules they have in flextunnel_start. The server must prove the
+ *   key with that fingerprint, as for a destination, and must already
+ *   authorize the client key's public half.
  * out_buf/out_len : caller buffer. Once the server has answered it receives
  *   {"routed_domains":["*.corp.example"],"routed_cidrs":["10.0.0.0/8"]}
  *   in the syntax a destination's own lists use; both are empty for a server
  *   that routes nothing beyond itself. On failure receives an error message:
- *   an invalid request, a server that could not be reached, or one that refuses
- *   the key. Always NUL-terminated.
+ *   an invalid request, a server that could not be reached, one that does not
+ *   prove its key, or one that refuses the client's. Always NUL-terminated.
  *
  * BLOCKS until the server has answered or the one attempt has failed — a few
  * seconds as a rule, about a minute against a server that never answers — so

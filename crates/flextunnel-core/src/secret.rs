@@ -139,7 +139,7 @@ pub fn generate_iroh_key(output: PathBuf, force: bool, json: bool) -> Result<()>
     let secret = SecretKey::generate();
     let secret_base64 = BASE64.encode(secret.to_bytes());
     let endpoint_id = secret_to_endpoint_id(&secret);
-    let created = flexaccess_keys::rfc3339_utc(std::time::SystemTime::now());
+    let created = crate::flexaccess_keys::rfc3339_utc(std::time::SystemTime::now());
     let contents = format!("# created: {created}\n# public key: {endpoint_id}\n{secret_base64}\n");
     if output.as_os_str() == std::ffi::OsStr::new("-") {
         // Print the whole key file (comments + secret) to stdout, or one JSON

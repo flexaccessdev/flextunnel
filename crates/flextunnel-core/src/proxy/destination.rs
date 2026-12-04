@@ -39,6 +39,7 @@
 //! reconnect escalation that rebuilds a wedged endpoint must not sever the
 //! connections to the other destinations' servers.
 
+use crate::auth::{ClientKey, Fingerprint};
 use crate::error::{ProxyError, ProxyResult};
 use crate::proxy::client::{
     HANDSHAKE_TIMEOUT, TUNNEL_RECOVERY_HOLD, calculate_backoff, client_heartbeat_loop,
@@ -49,12 +50,11 @@ use crate::proxy::server_routes::{self, ServerRoutes};
 use crate::proxy::signaling::{self, Hello, HelloResponse};
 use crate::transport::endpoint::{
     ClientEndpoint, PendingCloses, RelayConfig, create_client_endpoint,
-    create_quick_client_endpoint,
 };
 use crate::transport::paths::ConnectionSnapshot;
 use futures::future::BoxFuture;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -71,24 +71,6 @@ use tokio_util::task::TaskTracker;
 /// request arrives.
 const IDLE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How a destination's client authenticates to its server.
-#[derive(Clone)]
-pub enum ClientAuth {
-    /// Regular client: dial the client [`ALPN`](crate::transport::ALPN) and
-    /// present this keypair's public key plus a signature over the client's
-    /// own (ephemeral) endpoint id in the `Hello` (see [`crate::auth`]).
-    Key(Box<crate::auth::ClientKey>),
-    /// Quick-mode client: dial [`QUICK_ALPN`](crate::transport::QUICK_ALPN)
-    /// with no keypair. The sole credential is the endpoint's
-    /// TLS-authenticated id, which the quick server has allowlisted, so the
-    /// endpoint is bound to this session secret (see
-    /// [`create_quick_client_endpoint`]).
-    ///
-    /// Both variants are boxed: the keys are a couple of hundred bytes each,
-    /// and a destination's config is cloned around.
-    Quick(Box<SecretKey>),
-}
-
 /// One destination of a client: a name and the server behind it.
 #[derive(Clone)]
 pub struct DestinationConfig {
@@ -97,9 +79,15 @@ pub struct DestinationConfig {
     ///
     /// [`validate_destination_name`]: crate::proxy::route_table::validate_destination_name
     pub name: String,
-    /// The server's iroh endpoint id.
+    /// The server's iroh endpoint id: where to dial. It routes and proves
+    /// nothing; `server_fingerprint` is what the server has to prove.
     pub server_id: EndpointId,
-    pub auth: ClientAuth,
+    /// The fingerprint of the server's authentication key. The server proves
+    /// that key on every connection before this client sends it anything.
+    pub server_fingerprint: Fingerprint,
+    /// The key this client proves to the server, which the server must
+    /// authorize. Shared: a destination's config is cloned around.
+    pub client_key: Arc<ClientKey>,
     /// The relays this destination's endpoint uses. Custom relays double as
     /// the hints attached when dialing the server.
     pub relay: RelayConfig,
@@ -117,14 +105,10 @@ impl DestinationConfig {
     /// Whether `other` configures the same destination in every respect —
     /// what a reconfigure keeps a destination's connection for.
     pub(crate) fn same_as(&self, other: &Self) -> bool {
-        let same_auth = match (&self.auth, &other.auth) {
-            (ClientAuth::Key(a), ClientAuth::Key(b)) => a.secret_str() == b.secret_str(),
-            (ClientAuth::Quick(a), ClientAuth::Quick(b)) => a.to_bytes() == b.to_bytes(),
-            _ => false,
-        };
-        same_auth
+        self.client_key.public_key() == other.client_key.public_key()
             && self.name == other.name
             && self.server_id == other.server_id
+            && self.server_fingerprint == other.server_fingerprint
             && self.relay == other.relay
             && self.routed_domains == other.routed_domains
             && self.routed_cidrs == other.routed_cidrs
@@ -138,34 +122,23 @@ pub type EndpointProvider = Arc<
     dyn Fn(&DestinationConfig) -> BoxFuture<'static, anyhow::Result<ClientEndpoint>> + Send + Sync,
 >;
 
-/// The production [`EndpointProvider`]: an ephemeral-identity client endpoint,
-/// or one bound to the session secret for a quick-mode destination. Each
-/// endpoint's startup relay probe, and any close its creation stops waiting
+/// The production [`EndpointProvider`]: an ephemeral-identity client
+/// endpoint. Each endpoint's startup relay probe, and any close its creation stops waiting
 /// for, is kept in `closes`, which the client drains when it closes (see
 /// [`ProxyClient::close`](crate::proxy::ProxyClient::close)).
 pub(crate) fn default_endpoint_provider(closes: PendingCloses) -> EndpointProvider {
     Arc::new(move |cfg: &DestinationConfig| {
         let relay = cfg.relay.clone();
         let closes = closes.clone();
-        let secret = match &cfg.auth {
-            ClientAuth::Key(_) => None,
-            ClientAuth::Quick(secret) => Some(secret.clone()),
-        };
-        Box::pin(async move {
-            match secret {
-                Some(secret) => create_quick_client_endpoint(&relay, *secret, &closes).await,
-                None => create_client_endpoint(&relay, &closes).await,
-            }
-        })
+        Box::pin(async move { create_client_endpoint(&relay, &closes).await })
     })
 }
 
-/// Dial the server `server_id` from `endpoint`, on the ALPN `auth` calls for.
+/// Dial the server `server_id` from `endpoint`.
 pub(crate) async fn dial_server(
     endpoint: &Endpoint,
     server_id: EndpointId,
     relay: &RelayConfig,
-    auth: &ClientAuth,
 ) -> ProxyResult<Connection> {
     // Custom relays are also where the server is found: with them
     // configured, internet discovery is off and these hints are the route.
@@ -173,21 +146,26 @@ pub(crate) async fn dial_server(
     for relay_url in relay.custom_urls() {
         addr = addr.with_relay_url(relay_url.clone());
     }
-    let alpn = match auth {
-        ClientAuth::Key(_) => crate::transport::ALPN,
-        ClientAuth::Quick(_) => crate::transport::QUICK_ALPN,
-    };
-    connect_with_timeout(endpoint, addr, alpn).await
+    connect_with_timeout(endpoint, addr, crate::transport::ALPN).await
 }
 
-/// Send this client's `Hello` on the connection's first bi-stream and read the
-/// server's answer, returning it — accepted or not — with the stream halves.
-/// The stream is the connection's control channel: the server ends the
-/// connection when it closes, so the halves are kept for as long as the
-/// connection is used.
+/// QUIC application close code a client sends when the server did not prove
+/// the key the client pinned (distinct from the server's own codes: `1` for a
+/// rejected client, `2` for a duplicate id).
+pub const CLOSE_SERVER_NOT_PROVEN: u32 = 4;
+
+/// Run the auth handshake on the connection's first bi-stream and return the
+/// server's answer — accepted or not — with the stream halves. The stream is
+/// the connection's control channel: the server ends the connection when it
+/// closes, so the halves are kept for as long as the connection is used.
 ///
-/// `own_id` is the client's endpoint id, which a keypair client signs into its
-/// credential so the server can bind the signature to this very connection.
+/// The server proves itself first. This client opens the stream with an
+/// `AuthInit` that says only which protocol it speaks, and checks the proof
+/// the server answers with against `server_fingerprint`, the key it pinned.
+/// Only then does it send its `Hello`: `key`'s public half, its own proof of
+/// this connection, and its nonces. A server that proves another key, or none
+/// that verifies, is an impostor as far as this client can tell: the
+/// connection is closed and it has seen nothing of `key`.
 ///
 /// The whole exchange has [`HANDSHAKE_TIMEOUT`], the stream's opening
 /// included: `open_bi` waits for the peer to grant a stream, with no bound of
@@ -195,31 +173,41 @@ pub(crate) async fn dial_server(
 /// long as it keeps the connection up.
 pub(crate) async fn exchange_hello(
     connection: &Connection,
-    auth: &ClientAuth,
-    own_id: EndpointId,
+    key: &ClientKey,
+    server_fingerprint: &Fingerprint,
     instance_nonce: u128,
     duplicate_server_observed: bool,
 ) -> ProxyResult<(SendStream, RecvStream, HelloResponse)> {
-    let auth = match auth {
-        ClientAuth::Key(key) => Some(signaling::ClientAuthPayload {
-            public_key: key.public_str(),
-            endpoint_id: own_id.to_string(),
-            signature: crate::auth::sign_endpoint_id(key, &own_id),
-        }),
-        // Quick mode: the endpoint id is the credential; the server's
-        // allowlist hook already authenticated it at the TLS handshake.
-        ClientAuth::Quick(_) => None,
-    };
-    let mut hello = Hello::new(auth, instance_nonce);
-    hello.duplicate_server_observed = duplicate_server_observed;
-    let hello = signaling::encode_hello(&hello)?;
+    let init = signaling::encode_auth_init(&signaling::AuthInit::new())?;
 
     let exchange = async {
         let (mut send, mut recv) = connection
             .open_bi()
             .await
             .map_err(|e| ProxyError::Signaling(format!("Failed to open handshake stream: {e}")))?;
-        signaling::write_message(&mut send, &hello).await?;
+        signaling::write_message(&mut send, &init).await?;
+        send.flush().await?;
+
+        let proof = signaling::read_message(&mut recv, signaling::MAX_HANDSHAKE_SIZE).await?;
+        let proof = signaling::decode_server_proof(&proof)?;
+        if !crate::auth::verify_server_proof(
+            server_fingerprint,
+            connection,
+            &proof.public_key,
+            &proof.signature,
+        ) {
+            connection.close(CLOSE_SERVER_NOT_PROVEN.into(), b"server key not proven");
+            return Err(ProxyError::AuthenticationFailed(format!(
+                "the server did not prove the key this client pins for it ({server_fingerprint}); \
+                 check the destination's server key fingerprint against the server's own"
+            )));
+        }
+
+        let signature = crate::auth::sign_client_proof(key, connection)
+            .map_err(|e| ProxyError::Signaling(format!("Failed to prove the client key: {e:#}")))?;
+        let mut hello = Hello::new(key.public_str(), signature, instance_nonce);
+        hello.duplicate_server_observed = duplicate_server_observed;
+        signaling::write_message(&mut send, &signaling::encode_hello(&hello)?).await?;
         send.flush().await?;
         let data = signaling::read_message(&mut recv, signaling::MAX_HANDSHAKE_SIZE).await?;
         ProxyResult::Ok((send, recv, data))
@@ -1237,15 +1225,9 @@ impl Destination {
             self.name(),
             self.cfg.server_id
         );
-        let connection = dial_server(
-            endpoint,
-            self.cfg.server_id,
-            &self.cfg.relay,
-            &self.cfg.auth,
-        )
-        .await?;
+        let connection = dial_server(endpoint, self.cfg.server_id, &self.cfg.relay).await?;
         log::info!("{}: connected, authenticating...", self.name());
-        let (send, recv) = self.handshake(&connection, endpoint.id()).await?;
+        let (send, recv) = self.handshake(&connection).await?;
         log::info!("{}: authenticated", self.name());
         Ok((connection, send, recv))
     }
@@ -1253,19 +1235,11 @@ impl Destination {
     /// Perform the connection-level auth handshake on the first bi-stream,
     /// returning the control-stream halves — the stream is **not** closed; it
     /// stays open as the heartbeat channel.
-    ///
-    /// `own_id` is this client's (ephemeral) endpoint id, which a keypair
-    /// client signs into its credential so the server can bind the signature
-    /// to this very connection.
-    async fn handshake(
-        &self,
-        connection: &Connection,
-        own_id: EndpointId,
-    ) -> ProxyResult<(SendStream, RecvStream)> {
+    async fn handshake(&self, connection: &Connection) -> ProxyResult<(SendStream, RecvStream)> {
         let (send, recv, response) = exchange_hello(
             connection,
-            &self.cfg.auth,
-            own_id,
+            &self.cfg.client_key,
+            &self.cfg.server_fingerprint,
             self.shared.instance_nonce,
             self.duplicate_server.load(Ordering::Relaxed),
         )
@@ -1533,12 +1507,14 @@ mod tests {
     }
 
     fn destination(keep_connected: bool) -> Arc<Destination> {
-        let secret = SecretKey::from_bytes(&[7u8; 32]);
+        // Throwaway keys: these tests never connect.
+        let client_key = ClientKey::generate().unwrap();
         Destination::new(
             DestinationConfig {
                 name: "m1".to_string(),
-                server_id: secret.public(),
-                auth: ClientAuth::Quick(Box::new(secret)),
+                server_id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+                server_fingerprint: client_key.public_key().fingerprint(),
+                client_key: Arc::new(client_key),
                 relay: RelayConfig::default(),
                 routed_domains: Vec::new(),
                 routed_cidrs: Vec::new(),
