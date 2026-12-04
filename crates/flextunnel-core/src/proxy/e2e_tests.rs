@@ -1579,6 +1579,56 @@ async fn a_servers_routes_are_fetched_in_one_connection() {
     endpoint.close().await;
 }
 
+/// Asking a server for its routes with the key of a live tunnel leaves that
+/// tunnel alone. A duplicate client is two live connections from one endpoint
+/// id; the fetch has an endpoint of its own, and two endpoints proving one
+/// key are one client asking twice.
+#[tokio::test]
+async fn a_routes_fetch_with_a_live_tunnels_key_leaves_the_tunnel_alone() {
+    let blocklist = temp_blocklist("routes-fetch-live");
+    let (server_ep, server_addr) = server_endpoint(SecretKey::generate()).await;
+    let server_id = server_ep.id();
+    let server = spawn_server_handle(server_ep, base_params(server_id, blocklist.clone()));
+
+    // The live tunnel, authenticated with the key the fetch uses.
+    let tunnel_ep = loopback_endpoint(SecretKey::generate(), false).await;
+    let (tunnel, _send, _recv, response) =
+        client_handshake(&tunnel_ep, server_addr.clone(), 1, false).await;
+    assert!(response.accepted, "the tunnel's client is accepted");
+
+    let fetch_ep = loopback_endpoint_full(
+        SecretKey::generate(),
+        false,
+        MemoryLookup::from_endpoint_info(vec![server_addr]),
+    )
+    .await;
+    with_timeout(server_routes::fetch_over(
+        &fetch_ep,
+        server_id,
+        &test_server_fingerprint(),
+        test_client_key(),
+        &RelayConfig::default(),
+    ))
+    .await
+    .expect("the key of a live tunnel is answered");
+
+    // The tunnel is still there and still served: a stream opened on it now
+    // is answered, and nobody was taken for a duplicate.
+    assert!(tunnel.close_reason().is_none(), "the tunnel was closed");
+    let page = fetch_status(&tunnel, "/", None).await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page:.40}");
+    assert_eq!(
+        server.connected_client_keys(),
+        [test_client_key().public_str()]
+    );
+    let recorded = BlockList::load(blocklist.clone()).map(|bl| bl.blocked_client_count());
+    assert_eq!(recorded.unwrap_or(0), 0, "a client was blocklisted");
+
+    fetch_ep.close().await;
+    tunnel_ep.close().await;
+    let _ = std::fs::remove_file(&blocklist);
+}
+
 /// A peer that takes the connection but grants no stream to authenticate on
 /// holds the handshake for its timeout and no longer: opening the stream waits
 /// on the peer, and has no bound of its own.
@@ -2615,7 +2665,8 @@ async fn a_client_tells_a_server_that_proves_another_key_nothing() {
     let impostor_key: ServerKey = flexaccess_keys::PrivateKey::generate().unwrap().into();
     let server = loopback_endpoint(SecretKey::generate(), true).await;
     let server_addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
-    // What the impostor read after its proof: the close it was sent.
+    // What the impostor read after its proof — every byte, not whole messages
+    // — and the close it was sent.
     let impostor = tokio::spawn({
         let server = server.clone();
         async move {
@@ -2634,8 +2685,14 @@ async fn a_client_tells_a_server_that_proves_another_key_nothing() {
                 .await
                 .unwrap();
             send.flush().await.unwrap();
-            let next = signaling::read_message(&mut recv, signaling::MAX_HANDSHAKE_SIZE).await;
-            (next.map(|data| data.len()), conn.closed().await)
+            // Raw bytes: a message reader reports a `Hello` the close cut
+            // short as an error, the same as none sent at all.
+            let mut after_proof = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(Some(n)) = recv.read(&mut buf).await {
+                after_proof.extend_from_slice(&buf[..n]);
+            }
+            (after_proof, conn.closed().await)
         }
     });
 
@@ -2659,8 +2716,12 @@ async fn a_client_tells_a_server_that_proves_another_key_nothing() {
         Ok(_) => panic!("a server proving another key was trusted"),
     }
 
-    let (next, closed) = with_timeout(impostor).await.unwrap();
-    assert!(next.is_err(), "the client sent a message after the proof");
+    let (after_proof, closed) = with_timeout(impostor).await.unwrap();
+    assert!(
+        after_proof.is_empty(),
+        "the client sent {} byte(s) after the proof",
+        after_proof.len()
+    );
     let closed = closed.to_string();
     assert!(
         closed.contains("server key not proven"),

@@ -159,7 +159,8 @@ pub struct Destination {
     /// The fingerprint (`SHA384:...`) of the server's authentication key, in
     /// its canonical form: the server has to prove that key before the client
     /// sends it anything. Empty when not entered yet (a hand-written import);
-    /// the destination cannot be used until it is.
+    /// the destination cannot be used until it is, nor with one that is no
+    /// fingerprint (a hand-edited store) — see [`destination_blocker`].
     #[serde(default)]
     pub server_fingerprint: String,
     /// Further domains sent through the server (exact, `*.suffix`, or `*`).
@@ -303,6 +304,12 @@ pub fn destination_blocker(destination: &Destination, keys: &[AuthKey]) -> Optio
         return Some(format!(
             "Destination \"{name}\" has no server key fingerprint — edit it to enter the one \
              its server shows."
+        ));
+    }
+    if parse_fingerprint(&destination.server_fingerprint).is_err() {
+        return Some(format!(
+            "Destination \"{name}\" has an invalid server key fingerprint — edit it to enter \
+             the one its server shows."
         ));
     }
     match find_key(keys, &destination.auth_key_id) {
@@ -883,7 +890,9 @@ fn drop_invalid_keys(keys: Vec<AuthKey>) -> Vec<AuthKey> {
                 log::error!("Ignoring key \"{}\": empty key id", k.name);
                 return false;
             }
-            if !ids.insert(k.id.clone()) {
+            // Every check before anything is reserved: a dropped entry must
+            // not shadow a later valid one sharing its id, name or public key.
+            if ids.contains(&k.id) {
                 log::error!("Ignoring key \"{}\": duplicate key id {}", k.name, k.id);
                 return false;
             }
@@ -900,7 +909,7 @@ fn drop_invalid_keys(keys: Vec<AuthKey>) -> Vec<AuthKey> {
                 );
                 return false;
             }
-            if !names.insert(k.name.clone()) {
+            if names.contains(&k.name) {
                 log::error!("Ignoring a key: duplicate key name \"{}\"", k.name);
                 return false;
             }
@@ -911,13 +920,16 @@ fn drop_invalid_keys(keys: Vec<AuthKey>) -> Vec<AuthKey> {
                 );
                 return false;
             }
-            if !publics.insert(k.public_key.clone()) {
+            if publics.contains(&k.public_key) {
                 log::error!(
                     "Ignoring key \"{}\": another key already holds its public key",
                     k.name
                 );
                 return false;
             }
+            ids.insert(k.id.clone());
+            names.insert(k.name.clone());
+            publics.insert(k.public_key.clone());
             true
         })
         .collect()
@@ -948,17 +960,6 @@ fn drop_invalid(destinations: Vec<Destination>) -> Vec<Destination> {
             }
             if names.contains(&d.name) {
                 log::error!("Ignoring a destination: duplicate name \"{}\"", d.name);
-                return false;
-            }
-            if !d.server_fingerprint.is_empty()
-                && parse_fingerprint(&d.server_fingerprint).as_deref()
-                    != Ok(d.server_fingerprint.as_str())
-            {
-                log::error!(
-                    "Ignoring destination \"{}\": its server key fingerprint is not a canonical \
-                     fingerprint",
-                    d.name
-                );
                 return false;
             }
             if servers.contains(&d.server_node_id) {
@@ -1663,6 +1664,15 @@ mod tests {
                 .unwrap()
                 .contains("no server key fingerprint")
         );
+        for bad in ["SHA256:abc", "nope", "SHA384:tooshort"] {
+            let mut mispinned = client();
+            mispinned.destinations[0].server_fingerprint = bad.into();
+            let blocker = mispinned.start_blocker(&keys).unwrap();
+            assert!(
+                blocker.contains("invalid server key fingerprint"),
+                "{bad:?}: {blocker}"
+            );
+        }
 
         // The destinations' routes are checked together, by the core's table.
         let mut bad_route = client();
@@ -1872,6 +1882,12 @@ mod tests {
         respelled.id = "key7".into();
         respelled.name = "respelled".into();
         respelled.public_key = format!(" {}", client_public_key());
+        // Dropped for its key, so `not_a_key` took neither its id nor its
+        // name from the valid entry after it.
+        let mut after_dropped = a.clone();
+        after_dropped.id = not_a_key.id.clone();
+        after_dropped.name = not_a_key.name.clone();
+        after_dropped.public_key = client_public_key();
         // The server's slot in the sealed secret map.
         let mut reserved_id = a.clone();
         reserved_id.id = SERVER_SECRET_ID.into();
@@ -1904,13 +1920,14 @@ mod tests {
             empty_id,
             not_a_key,
             respelled,
+            after_dropped.clone(),
             reserved_id,
             server_auth_id,
             server_relay_id,
             destination_relay_id,
             unique.clone(),
         ]);
-        assert_eq!(kept, vec![a, unique]);
+        assert_eq!(kept, vec![a, after_dropped, unique]);
     }
 
     #[test]
@@ -1924,6 +1941,11 @@ mod tests {
             ..destination()
         };
         let unique = variant("d", "staging", "unique");
+        // A fingerprint that is none keeps its destination, and so the routes
+        // it holds back from going direct: it waits to be edited (see
+        // `client_start_blockers`).
+        let mut bad_pin = variant("p", "pinless", "pinless-server");
+        bad_pin.server_fingerprint = "SHA256:abc".into();
         // Dropped for its server, "late"; so neither its id nor its
         // host is taken from the entry after it.
         let late = variant("late", "late", "late-server");
@@ -1939,9 +1961,10 @@ mod tests {
             variant("i", "10.0.0.1", "address"),
             variant("r", "flextunnel.internal", "reserved"),
             variant("e", "", "hostless"),
+            bad_pin.clone(),
             unique.clone(),
         ]);
-        assert_eq!(kept, vec![a, late, unique]);
+        assert_eq!(kept, vec![a, late, bad_pin, unique]);
     }
 
     #[test]

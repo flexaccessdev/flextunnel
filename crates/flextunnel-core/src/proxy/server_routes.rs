@@ -66,9 +66,12 @@ impl ServerRoutes {
 /// at all drops it.
 ///
 /// One attempt, on an endpoint of its own: a server that is unreachable, that
-/// does not prove its key or that does not authorize `key`
-/// ([`ProxyError::AuthenticationFailed`] for both), is an error and nothing is
-/// retried. Each step is bounded (the endpoint's relay
+/// proves another key than the one pinned or that does not authorize `key`
+/// ([`ProxyError::AuthenticationFailed`] for these two refusals alone), is an
+/// error and nothing is retried. A server that sends no proof, or no answer,
+/// within the handshake's timeout is a [`ProxyError::Signaling`] like any
+/// other failed exchange, so a stalled handshake is not read as a wrong
+/// credential. Each step is bounded (the endpoint's relay
 /// probe, the connect, the handshake, the status exchange), so the answer can
 /// take about a minute against a server that never answers.
 ///

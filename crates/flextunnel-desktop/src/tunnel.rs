@@ -1208,6 +1208,14 @@ mod tests {
             held(&[key("k1", ""), key("k2", "s")]),
             (1, vec!["b".to_string()])
         );
+
+        // So does a server key fingerprint that is none: the destination is
+        // held, its routes refused rather than sent direct.
+        let mut mispinned = client.clone();
+        mispinned.destinations[0].server_fingerprint = "SHA256:abc".into();
+        let spec = ClientSpec::resolve(&mispinned, &keys);
+        let names: Vec<&str> = spec.held.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!((spec.destinations.len(), names), (1, vec!["a"]));
     }
 
     /// What an apply reconfigures the client for: the ports, the destinations
