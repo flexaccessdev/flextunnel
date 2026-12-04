@@ -13,10 +13,10 @@
 //! follows the server's config afterwards.
 
 use super::client_status;
-use super::destination::{ClientAuth, dial_server, exchange_hello};
+use super::destination::{dial_server, exchange_hello};
 use super::routed_set::{Coverage, RoutedSet, Rule};
 use super::status_page::{CONTENT_TYPE_JSON, STATUS_JSON_PATH, StatusFormat};
-use crate::auth::ClientKey;
+use crate::auth::{ClientKey, Fingerprint};
 use crate::error::{ProxyError, ProxyResult};
 use crate::transport::endpoint::{PendingCloses, RelayConfig, create_client_endpoint};
 use iroh::endpoint::Connection;
@@ -59,14 +59,19 @@ impl ServerRoutes {
     }
 }
 
-/// Ask the server `server_id` what it routes, authenticating with `key` and
-/// reaching it through `relay` — what a destination for it would use. The
+/// Ask the server `server_id` what it routes, authenticating with `key` once
+/// it has proven the key `server_fingerprint` names, and reaching it through
+/// `relay` — what a destination for it would use. The
 /// answer arrives on the returned channel; a request that could not be started
 /// at all drops it.
 ///
-/// One attempt, on an endpoint of its own: a server that is unreachable, or
-/// that does not authorize `key` ([`ProxyError::AuthenticationFailed`]), is an
-/// error and nothing is retried. Each step is bounded (the endpoint's relay
+/// One attempt, on an endpoint of its own: a server that is unreachable, that
+/// proves another key than the one pinned or that does not authorize `key`
+/// ([`ProxyError::AuthenticationFailed`] for these two refusals alone), is an
+/// error and nothing is retried. A server that sends no proof, or no answer,
+/// within the handshake's timeout is a [`ProxyError::Signaling`] like any
+/// other failed exchange, so a stalled handshake is not read as a wrong
+/// credential. Each step is bounded (the endpoint's relay
 /// probe, the connect, the handshake, the status exchange), so the answer can
 /// take about a minute against a server that never answers.
 ///
@@ -81,15 +86,24 @@ impl ServerRoutes {
 pub fn fetch_server_routes(
     thread_name: &str,
     server_id: EndpointId,
+    server_fingerprint: Fingerprint,
     key: ClientKey,
     relay: RelayConfig,
 ) -> oneshot::Receiver<ProxyResult<ServerRoutes>> {
     on_own_thread(thread_name, move |answer| async move {
-        let auth = ClientAuth::Key(Box::new(key));
         let closes = PendingCloses::new();
         let endpoint = create_client_endpoint(&relay, &closes).await;
         let routes = match &endpoint {
-            Ok(endpoint) => fetch_over(&endpoint.endpoint(), server_id, &relay, &auth).await,
+            Ok(endpoint) => {
+                fetch_over(
+                    &endpoint.endpoint(),
+                    server_id,
+                    &server_fingerprint,
+                    &key,
+                    &relay,
+                )
+                .await
+            }
             Err(e) => Err(ProxyError::Signaling(format!(
                 "Failed to create the iroh endpoint: {e:#}"
             ))),
@@ -148,12 +162,13 @@ where
 pub(crate) async fn fetch_over(
     endpoint: &Endpoint,
     server_id: EndpointId,
+    server_fingerprint: &Fingerprint,
+    key: &ClientKey,
     relay: &RelayConfig,
-    auth: &ClientAuth,
 ) -> ProxyResult<ServerRoutes> {
     log::info!("Asking server {server_id} what it routes");
-    let connection = dial_server(endpoint, server_id, relay, auth).await?;
-    let routes = ask(&connection, auth, endpoint.id()).await;
+    let connection = dial_server(endpoint, server_id, relay).await?;
+    let routes = ask(&connection, server_fingerprint, key).await;
     connection.close(0u32.into(), b"done");
     routes
 }
@@ -162,8 +177,8 @@ pub(crate) async fn fetch_over(
 /// page.
 async fn ask(
     connection: &Connection,
-    auth: &ClientAuth,
-    own_id: EndpointId,
+    server_fingerprint: &Fingerprint,
+    key: &ClientKey,
 ) -> ProxyResult<ServerRoutes> {
     // A process of one connection: its own instance nonce, and no history of
     // the server's to report a duplicate from. The control stream is held to
@@ -171,7 +186,7 @@ async fn ask(
     // heartbeat for an exchange this short.
     let instance_nonce: u128 = rand::rng().random();
     let (_ctrl_send, _ctrl_recv, response) =
-        exchange_hello(connection, auth, own_id, instance_nonce, false).await?;
+        exchange_hello(connection, key, server_fingerprint, instance_nonce, false).await?;
     if !response.accepted {
         let reason = response
             .reject_reason

@@ -20,23 +20,25 @@
 //!   production, so a fixed key is injected here — the only way to reproduce a
 //!   duplicate client id, exactly as the design intends.
 
+use crate::auth::{AuthorizedClients, ClientKey, Fingerprint, ServerKey};
 use crate::blocklist::BlockList;
 use crate::error::ProxyError;
+use crate::flexaccess_keys;
 use crate::proxy::signaling::{self, Hello, HelloResponse, StreamRequest, Target};
 use crate::proxy::{
-    ClientAuth, ClientConfig, DestinationConfig, DestinationState, DestinationStatus,
-    EndpointProvider, ForwardManager, ForwardSpec, HeldDestination, LocalListeners, ProxyClient,
-    ProxyServer, ProxyServerParams, RoutedSet, ServerRoutes, server_routes,
+    ClientConfig, DestinationConfig, DestinationState, DestinationStatus, EndpointProvider,
+    ForwardManager, ForwardSpec, HeldDestination, LocalListeners, ProxyClient, ProxyServer,
+    ProxyServerParams, RoutedSet, ServerRoutes, server_routes,
 };
 use crate::transport::endpoint::{ClientEndpoint, RelayConfig, server_setup};
-use crate::transport::{ALPN, QUICK_ALPN, build_quic_transport_config};
+use crate::transport::{ALPN, build_quic_transport_config};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
     Builder as EndpointBuilder, Connection, QuicTransportConfig, RecvStream, SendStream, Side,
     presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,33 +46,45 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// The one authorized client keypair shared by the tests: servers authorize
-/// its public half, clients sign their handshakes with it.
-fn test_client_key() -> &'static crate::auth::ClientKey {
-    static KEY: std::sync::OnceLock<crate::auth::ClientKey> = std::sync::OnceLock::new();
-    KEY.get_or_init(|| crate::auth::ClientKey::generate().unwrap())
+/// its public half, clients prove it in their handshakes.
+fn test_client_key() -> &'static ClientKey {
+    static KEY: std::sync::OnceLock<ClientKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| ClientKey::generate().unwrap())
 }
 
-/// An authorized-keys set holding only [`test_client_key`]'s public half.
-fn test_authorized_keys() -> crate::auth::AuthorizedKeys {
-    flexaccess_keys::parse_authorized_key_entries(&[test_client_key().public_str()], "e2e_tests")
-        .unwrap()
+/// The one server keypair shared by the tests: every test server proves it,
+/// and clients pin [`test_server_fingerprint`].
+fn test_server_key() -> &'static ServerKey {
+    static KEY: std::sync::OnceLock<ServerKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| flexaccess_keys::PrivateKey::generate().unwrap().into())
 }
 
-/// A valid signed auth payload for `ep` (binding its own endpoint id), signed
-/// with [`test_client_key`].
-fn test_auth_payload(ep: &Endpoint) -> signaling::ClientAuthPayload {
-    signaling::ClientAuthPayload {
-        public_key: test_client_key().public_str(),
-        endpoint_id: ep.id().to_string(),
-        signature: crate::auth::sign_endpoint_id(test_client_key(), &ep.id()),
-    }
+/// [`test_client_key`]'s private key, to sign with in another role.
+fn client_private_key() -> flexaccess_keys::PrivateKey {
+    test_client_key().secret_str().parse().unwrap()
+}
+
+/// The fingerprint of [`test_server_key`].
+fn test_server_fingerprint() -> Fingerprint {
+    test_server_key().fingerprint()
+}
+
+/// The clients a test server admits by default: [`test_client_key`] alone.
+fn test_authorized_clients() -> AuthorizedClients {
+    authorizing(test_client_key())
+}
+
+/// An authorized-keys set holding only `key`'s public half.
+fn authorizing(key: &ClientKey) -> AuthorizedClients {
+    AuthorizedClients::Keys(
+        flexaccess_keys::parse_authorized_key_entries(&[key.public_str()], "e2e_tests").unwrap(),
+    )
 }
 
 /// Bind a hermetic loopback endpoint: relay off, no discovery, `127.0.0.1:0`.
-/// Servers get the ALPNs so they can accept (with quick mode disabled: the
-/// hook gets an empty allowlist); clients only dial.
+/// Servers get the ALPN so they can accept; clients only dial.
 async fn loopback_endpoint(secret: SecretKey, is_server: bool) -> Endpoint {
-    loopback_endpoint_full(secret, is_server, MemoryLookup::new(), HashSet::new()).await
+    loopback_endpoint_full(secret, is_server, MemoryLookup::new()).await
 }
 
 /// The hermetic base every test endpoint is built on, in place of the relay
@@ -88,20 +102,18 @@ fn loopback_base_with(
     Endpoint::builder(presets::Empty)
         .relay_mode(RelayMode::Disabled)
         .transport_config(transport_config)
-        .crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .crypto_provider(flexaccess_iroh::crypto::crypto_provider())
         .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .unwrap()
         .address_lookup(lookup)
 }
 
 /// The full-knob loopback endpoint: a server is made one as a real server is
-/// (both ALPNs, the native allowlist hook over `quick_clients`); clients only
-/// dial.
+/// (its identity and the ALPN); clients only dial.
 async fn loopback_endpoint_full(
     secret: SecretKey,
     is_server: bool,
     lookup: MemoryLookup,
-    quick_clients: HashSet<EndpointId>,
 ) -> Endpoint {
     let side = if is_server {
         Side::Server
@@ -110,7 +122,7 @@ async fn loopback_endpoint_full(
     };
     let base = loopback_base(side, lookup);
     let builder = if is_server {
-        server_setup(base, secret, quick_clients)
+        server_setup(base, secret)
     } else {
         base.secret_key(secret)
     };
@@ -157,7 +169,8 @@ fn spawn_server_task(
     let no_cidrs: Vec<String> = Vec::new();
     let server = ProxyServer::new(ProxyServerParams {
         own_id,
-        authorized_keys: test_authorized_keys(),
+        server_key: test_server_key().clone(),
+        authorized_clients: test_authorized_clients(),
         host_aliases,
         routed_set: RoutedSet::new(&routed_domains, &no_cidrs).unwrap(),
         routed_domains,
@@ -183,12 +196,13 @@ fn spawn_server_task(
     (own_id, task)
 }
 
-/// Baseline [`ProxyServerParams`]: the [`test_client_key`] authorized and
-/// everything else empty/off. Tests override the fields they exercise.
+/// Baseline [`ProxyServerParams`]: [`test_server_key`] to prove, the
+/// [`test_client_key`] authorized and everything else empty/off. Tests override the fields they exercise.
 fn base_params(own_id: iroh::EndpointId, blocklist_path: std::path::PathBuf) -> ProxyServerParams {
     ProxyServerParams {
         own_id,
-        authorized_keys: test_authorized_keys(),
+        server_key: test_server_key().clone(),
+        authorized_clients: test_authorized_clients(),
         host_aliases: HashMap::new(),
         routed_set: RoutedSet::default(),
         routed_domains: Vec::new(),
@@ -267,32 +281,75 @@ async fn spawn_echo() -> u16 {
 }
 
 /// Perform the client side of the auth handshake and return the open control
-/// stream + the server's response.
+/// stream + the server's response: the [`test_client_key`] credential, sent
+/// once the server proved [`test_server_key`].
 async fn client_handshake(
     ep: &Endpoint,
     server_addr: EndpointAddr,
     nonce: u128,
     duplicate_server_observed: bool,
 ) -> (Connection, SendStream, RecvStream, HelloResponse) {
-    handshake_on_alpn(ep, server_addr, ALPN, nonce, duplicate_server_observed).await
+    handshake_with_key(
+        ep,
+        server_addr,
+        test_client_key(),
+        nonce,
+        duplicate_server_observed,
+    )
+    .await
 }
 
-/// [`client_handshake`] on an explicit ALPN. The `Hello` carries a
-/// [`test_client_key`]-signed credential on the client ALPN and no credential
-/// on the quick ALPN, matching production.
-async fn handshake_on_alpn(
+/// [`client_handshake`] proving `key` in place of [`test_client_key`].
+async fn handshake_with_key(
     ep: &Endpoint,
     server_addr: EndpointAddr,
-    alpn: &[u8],
+    key: &ClientKey,
     nonce: u128,
     duplicate_server_observed: bool,
 ) -> (Connection, SendStream, RecvStream, HelloResponse) {
-    let auth = (alpn == ALPN).then(|| test_auth_payload(ep));
-    let conn = with_timeout(ep.connect(server_addr, alpn)).await.unwrap();
-    let (mut send, mut recv) = with_timeout(conn.open_bi()).await.unwrap();
-    let mut hello = Hello::new(auth, nonce);
+    let conn = with_timeout(ep.connect(server_addr, ALPN)).await.unwrap();
+    let (send, recv) = open_auth_stream(&conn).await;
+    let signature = crate::auth::sign_client_proof(key, &conn).unwrap();
+    let mut hello = Hello::new(key.public_str(), signature, nonce);
     hello.duplicate_server_observed = duplicate_server_observed;
-    signaling::write_message(&mut send, &signaling::encode_hello(&hello).unwrap())
+    let (send, recv, resp) = send_hello(send, recv, &hello).await;
+    (conn, send, recv, resp)
+}
+
+/// Open the auth stream on `conn` as a client does, up to the server's proof,
+/// which must be [`test_server_key`]'s for this connection.
+async fn open_auth_stream(conn: &Connection) -> (SendStream, RecvStream) {
+    let (mut send, mut recv) = with_timeout(conn.open_bi()).await.unwrap();
+    let init = signaling::encode_auth_init(&signaling::AuthInit::new()).unwrap();
+    signaling::write_message(&mut send, &init).await.unwrap();
+    send.flush().await.unwrap();
+    let proof = with_timeout(signaling::read_message(
+        &mut recv,
+        signaling::MAX_HANDSHAKE_SIZE,
+    ))
+    .await
+    .unwrap();
+    let proof = signaling::decode_server_proof(&proof).unwrap();
+    assert!(
+        crate::auth::verify_server_proof(
+            &test_server_fingerprint(),
+            conn,
+            &proof.public_key,
+            &proof.signature
+        ),
+        "the server proves its key on this connection"
+    );
+    (send, recv)
+}
+
+/// Send `hello` on an auth stream the server has proven itself on, and return
+/// the stream with the server's response.
+async fn send_hello(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    hello: &Hello,
+) -> (SendStream, RecvStream, HelloResponse) {
+    signaling::write_message(&mut send, &signaling::encode_hello(hello).unwrap())
         .await
         .unwrap();
     send.flush().await.unwrap();
@@ -303,68 +360,7 @@ async fn handshake_on_alpn(
     .await
     .unwrap();
     let resp = signaling::decode_hello_response(&data).unwrap();
-    (conn, send, recv, resp)
-}
-
-/// Dial `server_addr` on the quick ALPN and assert the native allowlist hook
-/// rejects it (see [`assert_rejected_by_allowlist`]).
-async fn assert_quick_client_rejected(ep: &Endpoint, server_addr: EndpointAddr, reason: &str) {
-    let hello = signaling::encode_hello(&Hello::new(None, 1)).unwrap();
-    assert_rejected_by_allowlist(ep, server_addr, hello, reason).await;
-}
-
-/// Dial `server_addr` on the quick ALPN and assert the native allowlist hook
-/// rejects it: the server closes the connection at the TLS handshake with `reason`,
-/// before any application handshake (`hello`) can be exchanged.
-async fn assert_rejected_by_allowlist(
-    ep: &Endpoint,
-    server_addr: EndpointAddr,
-    hello: Vec<u8>,
-    reason: &str,
-) {
-    // The QUIC handshake itself completes on the dialer side (the rejection is
-    // an application close right after it), so `connect` may return Ok; the
-    // rejection then surfaces as the connection closing with the hook's
-    // reason. A `connect` error (rejection raced the handshake) is fine too.
-    match with_timeout(ep.connect(server_addr, QUICK_ALPN)).await {
-        Ok(conn) => {
-            // Attempting the application handshake must fail...
-            let handshake = async {
-                let (mut send, mut recv) = conn.open_bi().await.map_err(std::io::Error::other)?;
-                signaling::write_message(&mut send, &hello).await?;
-                send.flush().await?;
-                signaling::read_message(&mut recv, signaling::MAX_HANDSHAKE_SIZE).await
-            };
-            assert!(
-                with_timeout(handshake).await.is_err(),
-                "a rejected peer must not complete a handshake"
-            );
-            // ...because the server closed the connection with the hook's reason.
-            let closed = with_timeout(conn.closed()).await.to_string();
-            assert!(
-                closed.contains(reason),
-                "close reason should say {reason:?}: {closed}"
-            );
-        }
-        Err(e) => {
-            // Rejected before `connect` resolved (the close raced the
-            // handshake) — equally a refusal, but only if the error carries
-            // the hook's reason. Anything else (refused socket, wrong
-            // address) is a test failure, not a rejection. Walk the source
-            // chain: the close reason may sit below the top-level error.
-            let mut chain = e.to_string();
-            let mut source = std::error::Error::source(&e);
-            while let Some(s) = source {
-                chain.push_str(": ");
-                chain.push_str(&s.to_string());
-                source = s.source();
-            }
-            assert!(
-                chain.contains(reason),
-                "connect failed without the hook's reason {reason:?}: {chain}"
-            );
-        }
-    }
+    (send, recv, resp)
 }
 
 /// Open a tunnel stream to `127.0.0.1:port` through `conn` and assert the echo
@@ -398,23 +394,13 @@ fn loopback_provider(lookup: MemoryLookup) -> (EndpointProvider, Built) {
     let built: Built = Default::default();
     let provider: EndpointProvider = {
         let built = built.clone();
-        Arc::new(move |cfg: &DestinationConfig| {
-            // A quick destination's endpoint must present its session identity.
-            let secret = match &cfg.auth {
-                ClientAuth::Quick(secret) => Some((**secret).clone()),
-                ClientAuth::Key(_) => None,
-            };
+        Arc::new(move |_cfg: &DestinationConfig| {
             let (lookup, built) = (lookup.clone(), built.clone());
             let build = move || {
-                let (lookup, built, secret) = (lookup.clone(), built.clone(), secret.clone());
+                let (lookup, built) = (lookup.clone(), built.clone());
                 async move {
-                    let endpoint = loopback_endpoint_full(
-                        secret.unwrap_or_else(SecretKey::generate),
-                        false,
-                        lookup,
-                        HashSet::new(),
-                    )
-                    .await;
+                    let endpoint =
+                        loopback_endpoint_full(SecretKey::generate(), false, lookup).await;
                     built.lock().unwrap().push(endpoint.clone());
                     endpoint
                 }
@@ -434,13 +420,15 @@ fn loopback_provider(lookup: MemoryLookup) -> (EndpointProvider, Built) {
     (provider, built)
 }
 
-/// A destination called `name` for the server `server_id`, authenticating
-/// with [`test_client_key`] and routing nothing beyond its loopback name.
+/// A destination called `name` for the server `server_id`, pinning
+/// [`test_server_key`], authenticating with [`test_client_key`] and routing
+/// nothing beyond its loopback name.
 fn destination(name: &str, server_id: EndpointId) -> DestinationConfig {
     DestinationConfig {
         name: name.to_string(),
         server_id,
-        auth: ClientAuth::Key(Box::new(test_client_key().clone())),
+        server_fingerprint: test_server_fingerprint(),
+        client_key: Arc::new(test_client_key().clone()),
         relay: RelayConfig::default(),
         routed_domains: Vec::new(),
         routed_cidrs: Vec::new(),
@@ -1386,15 +1374,11 @@ async fn a_rejected_key_fails_fast_and_spares_the_other_destination() {
     let (ep2, addr2) = server_endpoint(SecretKey::generate()).await;
     let (id1, id2) = (ep1.id(), ep2.id());
     // Server 1 authorizes somebody else's key.
-    let stranger = crate::auth::ClientKey::generate().unwrap();
+    let stranger = ClientKey::generate().unwrap();
     spawn_server_params(
         ep1,
         ProxyServerParams {
-            authorized_keys: flexaccess_keys::parse_authorized_key_entries(
-                &[stranger.public_str()],
-                "e2e_tests",
-            )
-            .unwrap(),
+            authorized_clients: authorizing(&stranger),
             ..base_params(id1, temp_blocklist("rejected-1"))
         },
     );
@@ -1546,14 +1530,17 @@ async fn a_servers_routes_are_fetched_in_one_connection() {
         SecretKey::generate(),
         false,
         MemoryLookup::from_endpoint_info(vec![server_addr]),
-        HashSet::new(),
     )
     .await;
     let relay = RelayConfig::default();
+    let pinned = test_server_fingerprint();
 
-    let auth = ClientAuth::Key(Box::new(test_client_key().clone()));
     let routes = with_timeout(server_routes::fetch_over(
-        &endpoint, server_id, &relay, &auth,
+        &endpoint,
+        server_id,
+        &pinned,
+        test_client_key(),
+        &relay,
     ))
     .await
     .expect("an authorized key is answered");
@@ -1569,17 +1556,80 @@ async fn a_servers_routes_are_fetched_in_one_connection() {
     })
     .await;
 
-    let stranger = ClientAuth::Key(Box::new(crate::auth::ClientKey::generate().unwrap()));
+    let stranger = ClientKey::generate().unwrap();
     let err = with_timeout(server_routes::fetch_over(
-        &endpoint, server_id, &relay, &stranger,
+        &endpoint, server_id, &pinned, &stranger, &relay,
     ))
     .await
     .expect_err("an unauthorized key is refused");
     assert!(matches!(err, ProxyError::AuthenticationFailed(_)), "{err}");
+
+    // Nor is a server asked that proves another key than the one pinned.
+    let other_pin = ClientKey::generate().unwrap().public_key().fingerprint();
+    let err = with_timeout(server_routes::fetch_over(
+        &endpoint,
+        server_id,
+        &other_pin,
+        test_client_key(),
+        &relay,
+    ))
+    .await
+    .expect_err("a server proving another key is refused");
+    assert!(matches!(err, ProxyError::AuthenticationFailed(_)), "{err}");
     endpoint.close().await;
 }
 
-/// A peer that takes the connection but grants no stream to say `Hello` on
+/// Asking a server for its routes with the key of a live tunnel leaves that
+/// tunnel alone. A duplicate client is two live connections from one endpoint
+/// id; the fetch has an endpoint of its own, and two endpoints proving one
+/// key are one client asking twice.
+#[tokio::test]
+async fn a_routes_fetch_with_a_live_tunnels_key_leaves_the_tunnel_alone() {
+    let blocklist = temp_blocklist("routes-fetch-live");
+    let (server_ep, server_addr) = server_endpoint(SecretKey::generate()).await;
+    let server_id = server_ep.id();
+    let server = spawn_server_handle(server_ep, base_params(server_id, blocklist.clone()));
+
+    // The live tunnel, authenticated with the key the fetch uses.
+    let tunnel_ep = loopback_endpoint(SecretKey::generate(), false).await;
+    let (tunnel, _send, _recv, response) =
+        client_handshake(&tunnel_ep, server_addr.clone(), 1, false).await;
+    assert!(response.accepted, "the tunnel's client is accepted");
+
+    let fetch_ep = loopback_endpoint_full(
+        SecretKey::generate(),
+        false,
+        MemoryLookup::from_endpoint_info(vec![server_addr]),
+    )
+    .await;
+    with_timeout(server_routes::fetch_over(
+        &fetch_ep,
+        server_id,
+        &test_server_fingerprint(),
+        test_client_key(),
+        &RelayConfig::default(),
+    ))
+    .await
+    .expect("the key of a live tunnel is answered");
+
+    // The tunnel is still there and still served: a stream opened on it now
+    // is answered, and nobody was taken for a duplicate.
+    assert!(tunnel.close_reason().is_none(), "the tunnel was closed");
+    let page = fetch_status(&tunnel, "/", None).await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page:.40}");
+    assert_eq!(
+        server.connected_client_keys(),
+        [test_client_key().public_str()]
+    );
+    let recorded = BlockList::load(blocklist.clone()).map(|bl| bl.blocked_client_count());
+    assert_eq!(recorded.unwrap_or(0), 0, "a client was blocklisted");
+
+    fetch_ep.close().await;
+    tunnel_ep.close().await;
+    let _ = std::fs::remove_file(&blocklist);
+}
+
+/// A peer that takes the connection but grants no stream to authenticate on
 /// holds the handshake for its timeout and no longer: opening the stream waits
 /// on the peer, and has no bound of its own.
 #[tokio::test]
@@ -1590,7 +1640,6 @@ async fn a_peer_granting_no_stream_times_the_handshake_out() {
     let server = server_setup(
         loopback_base(Side::Server, MemoryLookup::new()).transport_config(no_streams),
         SecretKey::generate(),
-        HashSet::new(),
     )
     .bind()
     .await
@@ -1615,10 +1664,15 @@ async fn a_peer_granting_no_stream_times_the_handshake_out() {
     // a paused clock from running ahead.
     let handshake_timeout = crate::proxy::client::HANDSHAKE_TIMEOUT;
     let started = Instant::now();
-    let auth = ClientAuth::Key(Box::new(test_client_key().clone()));
     let result = tokio::time::timeout(
         handshake_timeout + Duration::from_secs(10),
-        crate::proxy::destination::exchange_hello(&connection, &auth, client.id(), 1, false),
+        crate::proxy::destination::exchange_hello(
+            &connection,
+            test_client_key(),
+            &test_server_fingerprint(),
+            1,
+            false,
+        ),
     )
     .await
     .expect("the handshake gives up by itself");
@@ -1892,8 +1946,8 @@ async fn prepared_server_serves_an_authorized_client() {
     let (_, routed_cidrs) = loopback_cidr_set();
     let prepared = crate::server::prepare(crate::server::ServerOptions {
         secret_key: secret.clone(),
-        authorized_keys: test_authorized_keys(),
-        quick_client: None,
+        auth_key: test_server_key().clone(),
+        authorized_clients: test_authorized_clients(),
         first_client: None,
         relay_urls: Vec::new(),
         relay_auth_token: None,
@@ -1905,6 +1959,7 @@ async fn prepared_server_serves_an_authorized_client() {
     })
     .unwrap();
     assert_eq!(prepared.own_id(), secret.public());
+    assert_eq!(prepared.fingerprint(), test_server_fingerprint());
 
     let running = Arc::new(
         prepared
@@ -2074,9 +2129,10 @@ async fn server_self_blocks_on_duplicate_advisory() {
 }
 
 /// A server that has blocked itself stops whether or not its answer can be
-/// written: a client that grants the reply's stream a few bytes of credit and
-/// reads none of it leaves the write waiting, and the server stops all the
-/// same once the answer's deadline has passed.
+/// written: a client that grants the auth stream a few bytes of credit at a
+/// time, and reads none of the answer once it has read the server's proof,
+/// leaves the write waiting, and the server stops all the same once the
+/// answer's deadline has passed.
 #[tokio::test]
 async fn server_self_block_does_not_wait_on_the_clients_credit() {
     let bl_path = temp_blocklist("selfblock-no-credit");
@@ -2095,8 +2151,11 @@ async fn server_self_block_does_not_wait_on_the_clients_credit() {
     let conn = with_timeout(client_ep.connect(server_addr, ALPN))
         .await
         .unwrap();
-    let (mut send, _recv) = with_timeout(conn.open_bi()).await.unwrap();
-    let mut hello = Hello::new(Some(test_auth_payload(&client_ep)), 9);
+    // The proof arrives through that window all the same: reading it is what
+    // grants the server more.
+    let (mut send, _recv) = open_auth_stream(&conn).await;
+    let signature = crate::auth::sign_client_proof(test_client_key(), &conn).unwrap();
+    let mut hello = Hello::new(test_client_key().public_str(), signature, 9);
     hello.duplicate_server_observed = true;
     signaling::write_message(&mut send, &signaling::encode_hello(&hello).unwrap())
         .await
@@ -2405,60 +2464,60 @@ async fn fetch_status(conn: &Connection, path: &str, accept: Option<&str>) -> St
     String::from_utf8(bytes).unwrap()
 }
 
-/// Quick mode end to end: a client whose endpoint id is on the server's quick
-/// allowlist connects over the quick ALPN with **no keypair** (the server runs
-/// with an empty authorized-keys set, like a quick server), is served exactly
-/// like a keypair client (tunnel streams pipe), and its heartbeat refreshes
-/// liveness through the same accepted path.
+/// Quick mode end to end: a server that admits one client key by its
+/// fingerprint, with no authorized-keys document at all, serves the client
+/// that proves that key exactly like any other (tunnel streams pipe), and
+/// turns away a client proving another.
 #[tokio::test]
-async fn quick_client_authenticates_by_endpoint_id() {
+async fn quick_server_admits_the_client_key_with_the_entered_fingerprint() {
     let echo_port = spawn_echo().await;
     let (routed_set, cidrs) = loopback_cidr_set();
 
-    // The client's identity is fixed up front — its id is what the quick
-    // server allowlists (the user enters it at the server prompt).
-    let client_secret = SecretKey::generate();
-    let client_id = client_secret.public();
+    // The client's key is made up front — its fingerprint is what the user
+    // enters at the quick server's prompt.
+    let client_key = ClientKey::generate().unwrap();
 
-    let server_ep = loopback_endpoint_full(
-        SecretKey::generate(),
-        true,
-        MemoryLookup::new(),
-        HashSet::from([client_id]),
-    )
-    .await;
+    let server_ep = loopback_endpoint(SecretKey::generate(), true).await;
     let server_addr = EndpointAddr::new(server_ep.id()).with_ip_addr(server_ep.bound_sockets()[0]);
     let mut params = base_params(server_ep.id(), temp_blocklist("quickok"));
-    params.authorized_keys = Default::default(); // a quick server has no client keys at all
+    params.authorized_clients =
+        AuthorizedClients::Fingerprint(client_key.public_key().fingerprint());
     params.routed_set = routed_set;
     params.routed_cidrs = cidrs;
     spawn_server_params(server_ep, params);
 
-    let client_ep = loopback_endpoint(client_secret, false).await;
+    let client_ep = loopback_endpoint(SecretKey::generate(), false).await;
     let (conn, _cs, _cr, resp) =
-        handshake_on_alpn(&client_ep, server_addr, QUICK_ALPN, 1, false).await;
+        handshake_with_key(&client_ep, server_addr.clone(), &client_key, 1, false).await;
     assert!(
         resp.accepted,
-        "allowlisted quick client must be accepted: {:?}",
+        "the client key with the entered fingerprint must be accepted: {:?}",
         resp.reject_reason
     );
     assert_echo_roundtrip(&conn, echo_port).await;
+
+    // Any other key is a stranger's, [`test_client_key`] included: a quick
+    // server has no authorized keys.
+    let stranger_ep = loopback_endpoint(SecretKey::generate(), false).await;
+    let (_conn, _cs, _cr, resp) = client_handshake(&stranger_ep, server_addr, 2, false).await;
+    assert!(!resp.accepted, "another key must be rejected");
 }
 
-/// [`crate::server::ServerOptions::quick_client`] reaches the endpoint's
-/// allowlist through the shared startup path: on a server prepared with it,
-/// and with no client keys at all, the entered client id is served over the
-/// quick ALPN and any other id is rejected at the handshake.
+/// A quick server's one client key reaches the handshake through the shared
+/// startup path ([`crate::server::prepare`]): on a server prepared with its
+/// fingerprint, and a server key of its own, the client that pins that server
+/// key and proves the entered client key is served, and another key is
+/// rejected.
 #[tokio::test]
 async fn prepared_quick_server_admits_only_the_entered_client() {
     let bl_path = temp_blocklist("prepared-quick");
     let echo_port = spawn_echo().await;
-    let client_secret = SecretKey::generate();
+    let client_key = ClientKey::generate().unwrap();
     let (_, routed_cidrs) = loopback_cidr_set();
     let prepared = crate::server::prepare(crate::server::ServerOptions {
         secret_key: SecretKey::generate(),
-        authorized_keys: Default::default(),
-        quick_client: Some(client_secret.public()),
+        auth_key: test_server_key().clone(),
+        authorized_clients: AuthorizedClients::Fingerprint(client_key.public_key().fingerprint()),
         first_client: None,
         relay_urls: Vec::new(),
         relay_auth_token: None,
@@ -2481,9 +2540,9 @@ async fn prepared_quick_server_admits_only_the_entered_client() {
         async move { running.serve().await }
     });
 
-    let client_ep = loopback_endpoint(client_secret, false).await;
+    let client_ep = loopback_endpoint(SecretKey::generate(), false).await;
     let (conn, _cs, _cr, resp) =
-        handshake_on_alpn(&client_ep, server_addr.clone(), QUICK_ALPN, 1, false).await;
+        handshake_with_key(&client_ep, server_addr.clone(), &client_key, 1, false).await;
     assert!(
         resp.accepted,
         "the entered client must be accepted: {:?}",
@@ -2492,7 +2551,8 @@ async fn prepared_quick_server_admits_only_the_entered_client() {
     assert_echo_roundtrip(&conn, echo_port).await;
 
     let stranger = loopback_endpoint(SecretKey::generate(), false).await;
-    assert_quick_client_rejected(&stranger, server_addr, "allowlist").await;
+    let (_conn, _cs, _cr, resp) = client_handshake(&stranger, server_addr, 2, false).await;
+    assert!(!resp.accepted, "another key must be rejected");
 
     served.abort();
     let _ = served.await;
@@ -2500,113 +2560,88 @@ async fn prepared_quick_server_admits_only_the_entered_client() {
     let _ = std::fs::remove_file(bl_path);
 }
 
-/// Quick-mode gating, enforced natively by the endpoint's allowlist hook: a
-/// non-allowlisted client id is rejected at the TLS handshake, and an empty
-/// quick allowlist (every normal server) rejects the quick ALPN entirely. A
-/// keypair credential is no substitute: case 1's dialer presents a validly
-/// signed credential the server's authorized-keys set does accept (on the
-/// client ALPN), yet is still rejected — the hook closes the connection
-/// before the `Hello` is ever read.
+/// Every broken credential is an auth failure: a key that is no key, an
+/// unauthorized (though validly proving) key, a proof made on another
+/// connection (a captured `Hello` replayed), a proof by another key, and the
+/// server's own proof handed back. Only the intact [`test_client_key`]
+/// credential is accepted (covered by the other tests via
+/// [`client_handshake`]).
 #[tokio::test]
-async fn quick_client_rejected_by_native_allowlist() {
-    // Case 1: quick allowlist names someone else. The server's ProxyServer
-    // authorizes [`test_client_key`] (base_params), and the dialer's Hello
-    // carries a valid signed credential — proving an authorized keypair cannot
-    // bypass the allowlist on the quick ALPN.
-    let ep1 = loopback_endpoint_full(
-        SecretKey::generate(),
-        true,
-        MemoryLookup::new(),
-        HashSet::from([SecretKey::generate().public()]),
-    )
-    .await;
-    let addr1 = EndpointAddr::new(ep1.id()).with_ip_addr(ep1.bound_sockets()[0]);
-    let p1 = base_params(ep1.id(), temp_blocklist("quickrej1"));
-    spawn_server_params(ep1, p1);
-    let dialer = loopback_endpoint(SecretKey::generate(), false).await;
-    let hello_with_valid_credential =
-        signaling::encode_hello(&Hello::new(Some(test_auth_payload(&dialer)), 1)).unwrap();
-    assert_rejected_by_allowlist(&dialer, addr1, hello_with_valid_credential, "allowlist").await;
-
-    // Case 2: quick mode not enabled (empty allowlist — every normal server).
-    let ep2 = loopback_endpoint(SecretKey::generate(), true).await;
-    let addr2 = EndpointAddr::new(ep2.id()).with_ip_addr(ep2.bound_sockets()[0]);
-    let p2 = base_params(ep2.id(), temp_blocklist("quickrej2"));
-    spawn_server_params(ep2, p2);
-    let dialer2 = loopback_endpoint(SecretKey::generate(), false).await;
-    assert_quick_client_rejected(&dialer2, addr2, "not enabled").await;
-}
-
-/// Send `hello` on the client ALPN and return the server's response.
-async fn send_hello_expect_response(
-    client_ep: &Endpoint,
-    server_addr: EndpointAddr,
-    hello: Hello,
-) -> HelloResponse {
-    let conn = with_timeout(client_ep.connect(server_addr, ALPN))
-        .await
-        .unwrap();
-    let (mut send, mut recv) = with_timeout(conn.open_bi()).await.unwrap();
-    signaling::write_message(&mut send, &signaling::encode_hello(&hello).unwrap())
-        .await
-        .unwrap();
-    send.flush().await.unwrap();
-    let data = with_timeout(signaling::read_message(
-        &mut recv,
-        signaling::MAX_HANDSHAKE_SIZE,
-    ))
-    .await
-    .unwrap();
-    signaling::decode_hello_response(&data).unwrap()
-}
-
-/// Every broken credential on the regular client ALPN is an auth failure: a
-/// missing payload, an unauthorized (though validly signing) key, a claimed
-/// endpoint id that differs from the connection's TLS-authenticated one
-/// (replaying a captured credential from another endpoint), and a corrupted
-/// signature. Only the intact [`test_client_key`] credential is accepted
-/// (covered by the other tests via [`client_handshake`]).
-#[tokio::test]
-async fn broken_credentials_on_client_alpn_are_rejected() {
+async fn broken_credentials_are_rejected() {
     let server_ep = loopback_endpoint(SecretKey::generate(), true).await;
     let server_addr = EndpointAddr::new(server_ep.id()).with_ip_addr(server_ep.bound_sockets()[0]);
     spawn_server(server_ep, temp_blocklist("badcreds"));
 
     let client_ep = loopback_endpoint(SecretKey::generate(), false).await;
+    // A connection of the same client to the same server, for a proof that is
+    // valid there and nowhere else.
+    let other_conn = with_timeout(client_ep.connect(server_addr.clone(), ALPN))
+        .await
+        .unwrap();
+    let stranger = ClientKey::generate().unwrap();
+    let key = test_client_key();
 
-    // No credential at all.
-    let cases: Vec<(&str, Option<signaling::ClientAuthPayload>)> = vec![
-        ("missing credential", None),
-        ("unauthorized key", {
-            let stranger = crate::auth::ClientKey::generate().unwrap();
-            Some(signaling::ClientAuthPayload {
-                public_key: stranger.public_str(),
-                endpoint_id: client_ep.id().to_string(),
-                signature: crate::auth::sign_endpoint_id(&stranger, &client_ep.id()),
-            })
-        }),
-        ("mismatched claimed endpoint id", {
-            // Validly signed by the authorized key, but binding a *different*
-            // endpoint id — a replay from another endpoint.
-            let other_id = SecretKey::generate().public();
-            Some(signaling::ClientAuthPayload {
-                public_key: test_client_key().public_str(),
-                endpoint_id: other_id.to_string(),
-                signature: crate::auth::sign_endpoint_id(test_client_key(), &other_id),
-            })
-        }),
-        ("bad signature", {
-            let mut auth = test_auth_payload(&client_ep);
-            auth.signature = crate::auth::sign_endpoint_id(
-                &crate::auth::ClientKey::generate().unwrap(),
-                &client_ep.id(),
-            );
-            Some(auth)
-        }),
+    type Credential<'a> = Box<dyn Fn(&Connection) -> (String, String) + 'a>;
+    let cases: Vec<(&str, Credential<'_>)> = vec![
+        (
+            "malformed key",
+            Box::new(|conn| {
+                (
+                    "mldsa87-pub:!!!".to_string(),
+                    crate::auth::sign_client_proof(key, conn).unwrap(),
+                )
+            }),
+        ),
+        (
+            "unauthorized key",
+            Box::new(|conn| {
+                (
+                    stranger.public_str(),
+                    crate::auth::sign_client_proof(&stranger, conn).unwrap(),
+                )
+            }),
+        ),
+        (
+            "proof of another connection",
+            Box::new(|_conn| {
+                (
+                    key.public_str(),
+                    crate::auth::sign_client_proof(key, &other_conn).unwrap(),
+                )
+            }),
+        ),
+        (
+            "proof by another key",
+            Box::new(|conn| {
+                (
+                    key.public_str(),
+                    crate::auth::sign_client_proof(&stranger, conn).unwrap(),
+                )
+            }),
+        ),
+        (
+            "a server proof",
+            Box::new(|conn| {
+                (
+                    key.public_str(),
+                    crate::auth::sign_server_proof(&ServerKey::from(client_private_key()), conn)
+                        .unwrap(),
+                )
+            }),
+        ),
+        (
+            "empty signature",
+            Box::new(|_conn| (key.public_str(), String::new())),
+        ),
     ];
-    for (what, auth) in cases {
-        let resp =
-            send_hello_expect_response(&client_ep, server_addr.clone(), Hello::new(auth, 5)).await;
+    for (what, credential) in cases {
+        let conn = with_timeout(client_ep.connect(server_addr.clone(), ALPN))
+            .await
+            .unwrap();
+        let (send, recv) = open_auth_stream(&conn).await;
+        let (public_key, signature) = credential(&conn);
+        let (_send, _recv, resp) =
+            send_hello(send, recv, &Hello::new(public_key, signature, 5)).await;
         assert!(!resp.accepted, "{what} must be rejected");
         assert!(
             resp.reject_reason
@@ -2617,6 +2652,129 @@ async fn broken_credentials_on_client_alpn_are_rejected() {
             resp.reject_reason
         );
     }
+    other_conn.close(0u32.into(), b"done");
+}
+
+/// A client turns away a server that does not prove the key it pinned, before
+/// it says anything about itself: the impostor here holds the server's
+/// endpoint identity and proves a key of its own, and all it ever reads on the
+/// auth stream is the client's `AuthInit` — no key, no proof, no nonce — until
+/// the client closes the connection on it.
+#[tokio::test]
+async fn a_client_tells_a_server_that_proves_another_key_nothing() {
+    let impostor_key: ServerKey = flexaccess_keys::PrivateKey::generate().unwrap().into();
+    let server = loopback_endpoint(SecretKey::generate(), true).await;
+    let server_addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+    // What the impostor read after its proof — every byte, not whole messages
+    // — and the close it was sent.
+    let impostor = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let init = signaling::read_message(&mut recv, signaling::MAX_HANDSHAKE_SIZE)
+                .await
+                .unwrap();
+            signaling::decode_auth_init(&init).unwrap();
+            // A genuine proof of this very connection, by the wrong key.
+            let proof = signaling::ServerProof::new(
+                impostor_key.public_str(),
+                crate::auth::sign_server_proof(&impostor_key, &conn).unwrap(),
+            );
+            signaling::write_message(&mut send, &signaling::encode_server_proof(&proof).unwrap())
+                .await
+                .unwrap();
+            send.flush().await.unwrap();
+            // Raw bytes: a message reader reports a `Hello` the close cut
+            // short as an error, the same as none sent at all.
+            let mut after_proof = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(Some(n)) = recv.read(&mut buf).await {
+                after_proof.extend_from_slice(&buf[..n]);
+            }
+            (after_proof, conn.closed().await)
+        }
+    });
+
+    let client = loopback_endpoint(SecretKey::generate(), false).await;
+    let connection = with_timeout(client.connect(server_addr, ALPN))
+        .await
+        .unwrap();
+    let result = with_timeout(crate::proxy::destination::exchange_hello(
+        &connection,
+        test_client_key(),
+        &test_server_fingerprint(),
+        1,
+        false,
+    ))
+    .await;
+    match result {
+        Err(ProxyError::AuthenticationFailed(reason)) => {
+            assert!(reason.contains("did not prove"), "{reason}")
+        }
+        Err(other) => panic!("expected an authentication failure: {other}"),
+        Ok(_) => panic!("a server proving another key was trusted"),
+    }
+
+    let (after_proof, closed) = with_timeout(impostor).await.unwrap();
+    assert!(
+        after_proof.is_empty(),
+        "the client sent {} byte(s) after the proof",
+        after_proof.len()
+    );
+    let closed = closed.to_string();
+    assert!(
+        closed.contains("server key not proven"),
+        "the client closes with its reason: {closed}"
+    );
+    client.close().await;
+    server.close().await;
+}
+
+/// A destination whose server proves another key than the one it pins fails
+/// like one whose key the server refuses: at once, with the reason, and
+/// without the other destination noticing.
+#[tokio::test]
+async fn a_wrong_server_fingerprint_fails_fast_and_spares_the_other_destination() {
+    let echo_port = spawn_echo().await;
+    let (ep1, addr1) = server_endpoint(SecretKey::generate()).await;
+    let (ep2, addr2) = server_endpoint(SecretKey::generate()).await;
+    let (id1, id2) = (ep1.id(), ep2.id());
+    let server1 = spawn_server_handle(ep1, base_params(id1, temp_blocklist("wrong-pin-1")));
+    spawn_server_params(ep2, base_params(id2, temp_blocklist("wrong-pin-2")));
+
+    // The first destination pins a key its server does not hold.
+    let mut wrong_pin = destination("m1", id1);
+    wrong_pin.server_fingerprint = ClientKey::generate().unwrap().public_key().fingerprint();
+    let client = start_client(
+        vec![wrong_pin, destination("m2", id2)],
+        None,
+        MemoryLookup::from_endpoint_info(vec![addr1, addr2]),
+    )
+    .await;
+
+    let started = Instant::now();
+    let (_app, rep) =
+        socks_connect(client.socks, "m1.localhost.flextunnel.internal", echo_port).await;
+    assert_eq!(rep, signaling::REP_NOT_ALLOWED);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "not held for the full window"
+    );
+    let status = client.status("m1");
+    assert_eq!(status.state, DestinationState::Failed);
+    let last_error = status.last_error.unwrap_or_default();
+    assert!(
+        last_error.contains("did not prove") && last_error.contains("server key fingerprint"),
+        "{last_error}"
+    );
+    assert!(
+        server1.connected_client_keys().is_empty(),
+        "the server never admitted the client"
+    );
+
+    let _app = socks_echo(client.socks, "m2.localhost.flextunnel.internal", echo_port).await;
+    assert_eq!(client.state("m2"), DestinationState::Connected);
 }
 
 /// The startup guard: a server whose own id is already recorded as conflicted

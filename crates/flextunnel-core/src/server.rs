@@ -1,8 +1,9 @@
 //! Server startup shared by every front-end that runs a flextunnel server —
 //! the CLI's `server start` and the desktop app's built-in server — so both
 //! validate and bind identically. Inputs arrive in memory ([`ServerOptions`]):
-//! loading the identity key and the authorized-keys document from files is the
-//! CLI's business, the desktop keeps them in its own store.
+//! loading the identity key, the authentication key and the authorized-keys
+//! document from files is the CLI's business, the desktop keeps them in its
+//! own store.
 //!
 //! Startup is split in three so a GUI can react between the steps:
 //! [`prepare`] runs every check that needs no network (fails fast, binds
@@ -25,21 +26,22 @@ use crate::transport::endpoint::{
 use anyhow::{Context, Result};
 use iroh::endpoint::Builder as EndpointBuilder;
 use iroh::{Endpoint, EndpointId, SecretKey};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
 /// Everything a server needs, already loaded into memory.
 pub struct ServerOptions {
-    /// The server's persistent identity (or quick mode's ephemeral one).
+    /// The server's persistent identity (or quick mode's ephemeral one):
+    /// the endpoint id clients dial. It authenticates nothing.
     pub secret_key: SecretKey,
-    /// Authorized client public keys. Required (non-empty) unless
-    /// `quick_client` is set.
-    pub authorized_keys: crate::auth::AuthorizedKeys,
-    /// Quick mode: the single client endpoint id allowed over the quick ALPN —
-    /// its whole credential (no client keys).
-    pub quick_client: Option<EndpointId>,
+    /// The server's authentication key (or quick mode's ephemeral one), which
+    /// it proves to every client. Clients pin its fingerprint.
+    pub auth_key: crate::auth::ServerKey,
+    /// The client keys admitted: a non-empty authorized-keys document, or in
+    /// quick mode the one key whose fingerprint was entered.
+    pub authorized_clients: crate::auth::AuthorizedClients,
     /// Fired on the first client connection (quick mode's idle-exit timer).
     pub first_client: Option<Arc<Notify>>,
     pub relay_urls: Vec<String>,
@@ -101,11 +103,9 @@ pub fn acquire_server_lock(own_id: &EndpointId) -> Result<InstanceLock> {
 pub struct PreparedServer {
     own_id: EndpointId,
     secret_key: SecretKey,
+    fingerprint: crate::auth::Fingerprint,
     server: Arc<ProxyServer>,
     relay_config: RelayConfig,
-    /// Quick mode: the one entered client id, enforced natively at the TLS
-    /// handshake. Empty otherwise — the quick ALPN is then disabled.
-    quick_clients: HashSet<EndpointId>,
 }
 
 /// Validate `opts` and build the server — everything short of binding the
@@ -113,8 +113,8 @@ pub struct PreparedServer {
 pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
     let ServerOptions {
         secret_key,
-        authorized_keys,
-        quick_client,
+        auth_key,
+        authorized_clients,
         first_client,
         relay_urls,
         relay_auth_token,
@@ -125,23 +125,24 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         blocklist_file,
     } = opts;
 
-    // A quick server runs without client keys: its single allowlisted client
-    // id is the whole credential set (enforced natively by the endpoint's hook).
-    if authorized_keys.is_empty() && quick_client.is_none() {
+    if authorized_clients.is_empty() {
         anyhow::bail!(
             "The server requires at least one authorized client public key.\n\
              Each client generates a keypair with: flexaccess-keys generate-auth-key -o <FILE>\n\
-             Put each key's authorized-key entry (one `ed25519-pub:...` per line, from \
+             Put each key's authorized-key entry (one `mldsa87-pub:...` per line, from \
              `flexaccess-keys show-auth-key --private-key-file <FILE>`) in the server's \
              authorized keys."
         );
     }
-    match &quick_client {
-        Some(id) => log::info!(
-            "Quick mode: client {id} allowlisted (endpoint-id credential; no client keys)"
-        ),
-        None => log::info!("Loaded {} authorized client key(s)", authorized_keys.len()),
+    match &authorized_clients {
+        crate::auth::AuthorizedClients::Keys(keys) => {
+            log::info!("Loaded {} authorized client key(s)", keys.len())
+        }
+        crate::auth::AuthorizedClients::Fingerprint(fingerprint) => {
+            log::info!("Quick mode: the one client key admitted is {fingerprint}")
+        }
     }
+    let fingerprint = auth_key.fingerprint();
 
     let own_id = secret_to_endpoint_id(&secret_key);
 
@@ -178,7 +179,8 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
     );
     let server = ProxyServer::new(ProxyServerParams {
         own_id,
-        authorized_keys,
+        server_key: auth_key,
+        authorized_clients,
         host_aliases,
         routed_set,
         routed_domains,
@@ -189,9 +191,9 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
     Ok(PreparedServer {
         own_id,
         secret_key,
+        fingerprint,
         server,
         relay_config,
-        quick_clients: quick_client.into_iter().collect(),
     })
 }
 
@@ -201,11 +203,17 @@ impl PreparedServer {
         self.own_id
     }
 
-    /// This server's endpoint, built on `base`: its identity, the ALPNs and
-    /// the quick-client allowlist. The only place the prepared identity and
-    /// allowlist reach an endpoint, whichever way it is bound.
+    /// The fingerprint of the key this server proves to its clients: what
+    /// each of them pins for it.
+    pub fn fingerprint(&self) -> crate::auth::Fingerprint {
+        self.fingerprint
+    }
+
+    /// This server's endpoint, built on `base`: its identity and the ALPN.
+    /// The only place the prepared identity reaches an endpoint, whichever
+    /// way it is bound.
     fn endpoint_on(&self, base: EndpointBuilder) -> EndpointBuilder {
-        server_setup(base, self.secret_key.clone(), self.quick_clients.clone())
+        server_setup(base, self.secret_key.clone())
     }
 
     /// Bind the iroh endpoint (with every configured relay; the startup probe
@@ -223,6 +231,7 @@ impl PreparedServer {
                 .await
                 .context("Failed to create iroh endpoint")?;
         log::info!("flextunnel server Node ID: {}", endpoint.id());
+        log::info!("flextunnel server key fingerprint: {}", self.fingerprint);
         Ok(RunningServer {
             endpoint,
             server: self.server,
@@ -283,8 +292,8 @@ impl RunningServer {
     /// off, clients dial by relay hint), and if that relay is lost for a minute
     /// without iroh re-homing on its own, the failover moves the endpoint onto
     /// another configured relay in place (a single custom relay has none to
-    /// move to). Nothing is torn down: the identity, the quick-client
-    /// allowlist, the direct paths and the established connections all stay.
+    /// move to). Nothing is torn down: the identity, the direct paths and the
+    /// established connections all stay.
     /// Relays the startup probe could not connect (taken out of the relay map)
     /// are put back by the same failover once they are. With the default
     /// relays the failover future is pending forever.
@@ -326,17 +335,18 @@ impl RunningServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::{AuthorizedClients, ClientKey};
+    use flexaccess_iroh::flexaccess_keys::{self, PrivateKey};
 
     fn options(dir: &std::path::Path) -> ServerOptions {
-        let client = crate::auth::ClientKey::generate().unwrap();
+        let client = ClientKey::generate().unwrap();
         ServerOptions {
             secret_key: SecretKey::generate(),
-            authorized_keys: flexaccess_keys::parse_authorized_key_entries(
-                &[client.public_str()],
-                "test",
-            )
-            .unwrap(),
-            quick_client: None,
+            auth_key: PrivateKey::generate().unwrap().into(),
+            authorized_clients: AuthorizedClients::Keys(
+                flexaccess_keys::parse_authorized_key_entries(&[client.public_str()], "test")
+                    .unwrap(),
+            ),
             first_client: None,
             relay_urls: Vec::new(),
             relay_auth_token: None,
@@ -353,15 +363,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let opts = options(dir.path());
         let expected = secret_to_endpoint_id(&opts.secret_key);
+        let fingerprint = opts.auth_key.fingerprint();
         let prepared = prepare(opts).unwrap();
         assert_eq!(prepared.own_id(), expected);
+        assert_eq!(prepared.fingerprint(), fingerprint);
     }
 
     #[test]
     fn prepare_requires_client_keys_unless_quick() {
         let dir = tempfile::tempdir().unwrap();
         let mut opts = options(dir.path());
-        opts.authorized_keys = Default::default();
+        opts.authorized_clients = AuthorizedClients::Keys(Default::default());
         let err = prepare(opts).err().expect("no client keys");
         assert!(
             err.to_string().contains("authorized client public key"),
@@ -369,9 +381,13 @@ mod tests {
         );
 
         let mut quick = options(dir.path());
-        quick.authorized_keys = Default::default();
-        quick.quick_client = Some(SecretKey::generate().public());
-        assert!(prepare(quick).is_ok(), "quick mode needs no client keys");
+        quick.authorized_clients = AuthorizedClients::Fingerprint(
+            ClientKey::generate().unwrap().public_key().fingerprint(),
+        );
+        assert!(
+            prepare(quick).is_ok(),
+            "quick mode needs no authorized-keys document"
+        );
     }
 
     #[test]

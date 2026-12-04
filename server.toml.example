@@ -6,11 +6,21 @@
 # CLI flags override these values. Unknown keys are rejected.
 
 # Server identity key — always a file (generate with `flextunnel
-# generate-iroh-key -o server.key`); there is no inline variant.
+# generate-iroh-key -o server.key`); there is no inline variant. It gives the
+# server its EndpointId (`flextunnel show-iroh-id`), which is where clients
+# dial. It authenticates nothing.
 secret_file = "./server.key"
 
+# Server authentication key — always a file (generate with `flexaccess-keys
+# generate-auth-key -o server-auth.key`). The server proves this key to every
+# client before the client sends it anything, and each client pins its
+# fingerprint as the destination's server_fingerprint. The server logs the
+# fingerprint at startup; `flexaccess-keys show-auth-key --fingerprint
+# --private-key-file server-auth.key` prints it too.
+auth_key_file = "./server-auth.key"
+
 # Authorized client public keys — always a file (ssh authorized_keys style).
-# One `ed25519-pub:...` per line, optional trailing comment; `#` lines
+# One `mldsa87-pub:...` per line, optional trailing comment; `#` lines
 # ignored. Clients generate a keypair with `flexaccess-keys generate-auth-key`
 # and you paste its public entry (`flexaccess-keys show-auth-key
 # --private-key-file client.key`) here — the secret never leaves the client.

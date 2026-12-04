@@ -119,6 +119,7 @@ pub(crate) struct ServerHandle {
 /// of what the CLI loads from `server.toml` and its key files.
 fn options(server: &ServerConfig) -> anyhow::Result<ServerOptions> {
     let secret_key = flextunnel_core::secret::load_secret_from_string(server.secret.trim())?;
+    let auth_key = flextunnel_core::auth::server_key_from_secret_str(&server.auth_secret)?;
     // The client's name rides along as the authorized-keys comment, so the
     // server's own logs and status page name it too.
     let entries: Vec<String> = server
@@ -138,8 +139,8 @@ fn options(server: &ServerConfig) -> anyhow::Result<ServerOptions> {
     })?;
     Ok(ServerOptions {
         secret_key,
-        authorized_keys,
-        quick_client: None,
+        auth_key,
+        authorized_clients: flextunnel_core::auth::AuthorizedClients::Keys(authorized_keys),
         first_client: None,
         relay_urls: server.relay_urls.clone(),
         relay_auth_token: server.relay_auth_token.clone(),
@@ -329,9 +330,12 @@ mod tests {
     fn config() -> ServerConfig {
         let secret = flextunnel_core::iroh::SecretKey::generate();
         let client = flextunnel_core::auth::ClientKey::generate().unwrap();
+        let auth_key = flextunnel_core::flexaccess_keys::PrivateKey::generate().unwrap();
         ServerConfig {
             endpoint_id: secret.public().to_string(),
             secret: base64_secret(&secret),
+            fingerprint: auth_key.public_key().fingerprint().to_string(),
+            auth_secret: auth_key.to_token(),
             authorized_clients: vec![AuthorizedClient {
                 name: "laptop".into(),
                 public_key: client.public_str(),
@@ -355,11 +359,14 @@ mod tests {
         let server = config();
         let opts = options(&server).unwrap();
         assert_eq!(opts.secret_key.public().to_string(), server.endpoint_id);
-        assert_eq!(opts.authorized_keys.len(), 1);
+        assert_eq!(opts.auth_key.fingerprint().to_string(), server.fingerprint);
         let public = server.authorized_clients[0].public_key.parse().unwrap();
-        assert_eq!(opts.authorized_keys.comment(&public), Some("laptop"));
+        let flextunnel_core::auth::AuthorizedClients::Keys(keys) = &opts.authorized_clients else {
+            panic!("a desktop server admits its authorized clients' keys");
+        };
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys.comment(&public), Some("laptop"));
         assert_eq!(opts.routed_domains, server.routed_domains);
-        assert!(opts.quick_client.is_none());
         // On is the core's default, so only off is passed on as a setting.
         assert_eq!(opts.relay_quic_addr_discovery, None);
         let mut discovery_off = server;
@@ -375,8 +382,12 @@ mod tests {
         bad_secret.secret = "not base64!".into();
         assert!(options(&bad_secret).is_err());
 
+        let mut bad_auth_key = config();
+        bad_auth_key.auth_secret = String::new();
+        assert!(options(&bad_auth_key).is_err());
+
         let mut bad_keys = config();
-        bad_keys.authorized_clients[0].public_key = "ed25519-pub:nope".into();
+        bad_keys.authorized_clients[0].public_key = "mldsa87-pub:nope".into();
         assert!(options(&bad_keys).is_err());
     }
 }

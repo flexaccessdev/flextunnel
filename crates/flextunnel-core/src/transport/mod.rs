@@ -204,21 +204,8 @@ pub const LIVENESS_WINDOW: Duration = liveness_window(HEARTBEAT_INTERVAL_IDLE);
 /// A plain protocol-negotiation label, sent unencrypted in the TLS/QUIC
 /// handshake — it is not a secret and provides no access control. Both peers
 /// must offer the same ALPN or negotiation fails; access control is enforced by
-/// the keypair auth handshake, not by this value.
+/// the auth handshake ([`crate::auth`]), not by this value.
 pub const ALPN: &[u8] = b"flextunnel/1";
-
-/// QUIC ALPN protocol identifier for **quick-mode** client connections
-/// (`client start --quick` ↔ `server start --quick`).
-///
-/// The ALPN carries the peer's *role* (quick client vs keypair client) so the
-/// two paths can be told apart at the transport layer; like [`ALPN`] it is not
-/// a credential. The credential is the server's endpoint-id allowlist (the
-/// single client id entered on the quick server), enforced natively at the TLS
-/// handshake by [`endpoint::AllowlistHook`]. No auth keypair is involved —
-/// iroh's handshake authenticates the endpoint id, so it needs no further
-/// proof. After the handshake a quick client is served exactly like a keypair
-/// client.
-pub const QUICK_ALPN: &[u8] = b"flextunnel-quick/1";
 
 /// Build a QUIC transport config with the idle timeout, a larger initial MTU,
 /// the flow-control windows and the reordering thresholds — and **no transport

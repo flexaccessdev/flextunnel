@@ -6,8 +6,8 @@
 
 use crate::app::{
     App, ClientForm, DestinationForm, DestinationLive, ForwardForm, IdentityChoice, KeyChoice,
-    KeyForm, LogFilter, Message, ProxyForm, RoutesFetch, Selection, ServerForm, StoreReset,
-    format_duration,
+    KeyForm, LogFilter, Message, ProxyForm, RoutesFetch, Selection, ServerForm, ServerKeyChoice,
+    StoreReset, format_duration,
 };
 use crate::config::{self, AuthKey, AuthorizedClient, Destination, ServerConfig};
 use crate::server_session::ServerPhase;
@@ -270,8 +270,8 @@ fn modal<'a>(
 /// The store reset warning (see [`App::store_reset`]): what could not be
 /// read and why, then quit with it left on disk, or start fresh without it.
 fn store_reset_modal(reset: &StoreReset) -> Element<'_, Message> {
-    const SECRETS: &str = "The auth-key secrets, the server identity key and the relay auth \
-                           tokens will all be empty and must be re-entered.";
+    const SECRETS: &str = "The auth-key secrets, the server's identity and authentication keys \
+                           and the relay auth tokens will all be empty and must be re-entered.";
     let (title, why, keep, lost) = match reset {
         StoreReset::Version(version) => {
             let sealed_by = match version {
@@ -1259,8 +1259,9 @@ fn destination_detail<'a>(app: &'a App, destination: &'a Destination) -> Element
                     Some("The last attempt failed — retrying while something is waiting for it.")
                 }
                 DestinationState::Failed => Some(
-                    "The server refused this client: it must authorize the auth key's public \
-                     half below. It is tried again when something next needs it.",
+                    "Authentication failed. The server must authorize the auth key's public \
+                     half below, and must prove the key with the fingerprint below. It is \
+                     tried again when something next needs it.",
                 ),
                 DestinationState::Connecting | DestinationState::Connected => None,
             };
@@ -1282,6 +1283,21 @@ fn destination_detail<'a>(app: &'a App, destination: &'a Destination) -> Element
         // The full id never fits (and iced has no ellipsis overflow); both
         // ends stay visible for eyeballing, Copy carries the whole thing.
         info_row("Server node id", truncate_middle(&node_id, 22), copy_node),
+        // The fingerprint of the key the server has to prove, as its
+        // operator gave it.
+        if destination.server_fingerprint.is_empty() {
+            info_row(
+                "Server key",
+                "no fingerprint entered — edit to enter it".into(),
+                None,
+            )
+        } else {
+            info_row(
+                "Server key",
+                truncate_middle(&destination.server_fingerprint, 30),
+                Some(destination.server_fingerprint.clone()),
+            )
+        },
     ]
     .spacing(8);
     // The key's public half is not a secret — always shown unmasked so it can
@@ -1511,6 +1527,14 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
                 "the server's endpoint id",
                 &form.server_node_id,
                 Message::ServerNodeIdChanged
+            ),
+        ),
+        form_row(
+            "Server key",
+            input(
+                "SHA384:… — the key fingerprint the server shows",
+                &form.server_fingerprint,
+                Message::ServerFingerprintChanged
             ),
         ),
         form_row(
@@ -1881,6 +1905,16 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
             .style(style::card),
     );
 
+    // The other half of what clients need: the fingerprint of the key this
+    // server proves to them.
+    col = col.push(section_label("KEY FINGERPRINT"));
+    col = col.push(
+        container(server_key_card(app, server))
+            .padding([12, 14])
+            .width(Fill)
+            .style(style::card),
+    );
+
     col = col.push(
         row![
             section_label(if server.authorized_clients.is_empty() {
@@ -2085,7 +2119,7 @@ fn client_form_view<'a>(
         form_row(
             "Public key",
             input(
-                "ed25519-pub:…",
+                "mldsa87-pub:…",
                 &form.public_key,
                 Message::ClientPublicKeyChanged
             ),
@@ -2239,22 +2273,221 @@ fn endpoint_card<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
     col.into()
 }
 
+/// The fingerprint of the server's authentication key in full, then the key
+/// behind it: the secret, never shown, which can be copied out (two clicks)
+/// to move the server, or replaced — a new fingerprint, so clients must be
+/// told — through [`server_key_form_view`], opened in place.
+fn server_key_card<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Message> {
+    let mut col = column![].spacing(10);
+    if !server.fingerprint.is_empty() {
+        col = col.push(fingerprint_field(&server.fingerprint));
+        col = col.push(
+            text(
+                "Share this with your clients too: they enter it as the server key when \
+                 adding a connection, and connect only to a server that proves the key \
+                 behind it. It is public — the key is sealed in profiles.json like the \
+                 identity key, and never shown.",
+            )
+            .size(11)
+            .style(style::faint_text),
+        );
+    }
+    if let Some(key) = &app.server_key_form {
+        col = col.push(space().height(2));
+        col = col.push(server_key_form_view(server, key));
+        return col.into();
+    }
+    // No key: one never made for this server, or lost from the keychain.
+    // Import it (from an export, or the computer the server was moved from)
+    // to keep the fingerprint clients pinned, or make a new one.
+    if server.auth_secret.is_empty() {
+        let lost = !server.fingerprint.is_empty();
+        col = col.push(
+            container(
+                column![
+                    text(if lost {
+                        "The authentication key is missing from the keychain"
+                    } else {
+                        "This server has no authentication key"
+                    })
+                    .size(12)
+                    .font(semibold()),
+                    text(if lost {
+                        "Import it, if you exported it, to keep this fingerprint. Otherwise \
+                         generate a new key: every client must then enter the new \
+                         fingerprint."
+                    } else {
+                        "Generate one, or import the key of a server moved here. Clients \
+                         enter its fingerprint next to the endpoint id."
+                    })
+                    .size(12),
+                    row![
+                        button(text("Import key…").size(12).font(semibold()))
+                            .padding([4, 12])
+                            .style(style::tinted)
+                            .on_press(Message::ReplaceServerKey(true)),
+                        button(text("Generate new key…").size(12))
+                            .padding([4, 12])
+                            .style(style::outlined)
+                            .on_press(Message::ReplaceServerKey(false)),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(8),
+            )
+            .padding([10, 12])
+            .width(Fill)
+            .style(style::banner(AMBER)),
+        );
+        return col.into();
+    }
+    let exporting = app.confirm_export_server_auth_secret;
+    col = col.push(
+        row![
+            button(text("Replace key…").size(12))
+                .padding([4, 12])
+                .style(style::outlined)
+                .on_press(Message::ReplaceServerKey(false)),
+            button(
+                text(if exporting {
+                    "Click again to copy the key"
+                } else {
+                    "Export key…"
+                })
+                .size(12)
+            )
+            .padding([4, 12])
+            .style(style::outlined)
+            .on_press(Message::ExportServerAuthSecret),
+        ]
+        .spacing(8),
+    );
+    col.into()
+}
+
+/// The authentication key form: a generated key (only its fingerprint shown,
+/// with Regenerate to roll another) or a pasted one.
+fn server_key_form_view<'a>(
+    server: &'a ServerConfig,
+    key: &'a ServerKeyChoice,
+) -> Element<'a, Message> {
+    let resolved = key.resolve();
+    let mut col = column![
+        text(
+            match (server.auth_secret.is_empty(), key.import.is_some()) {
+                (true, true) => "Import the authentication key",
+                (true, false) => "A new authentication key",
+                (false, _) => "Replace the authentication key",
+            }
+        )
+        .size(13)
+        .font(semibold()),
+        form_row(
+            "Key",
+            segmented(
+                ("New key", Message::ServerKeyImportToggled(false)),
+                ("Import existing key", Message::ServerKeyImportToggled(true)),
+                key.import.is_some(),
+            ),
+        ),
+    ]
+    .spacing(10);
+    if let Some(secret) = &key.import {
+        col = col.push(form_row(
+            "Authentication key",
+            input("mldsa87-sec:…", secret, Message::ServerKeySecretChanged)
+                .secure(true)
+                .width(280),
+        ));
+    }
+    match &resolved {
+        Ok((_, fingerprint)) => {
+            // Its own full-width line, so the whole fingerprint fits;
+            // Regenerate goes under it, not beside it, for the same reason.
+            let mut field = column![
+                text("Key fingerprint").size(12).style(style::dim_text),
+                fingerprint_field(fingerprint)
+            ]
+            .spacing(6);
+            if key.import.is_none() {
+                field = field.push(
+                    button(text("Regenerate").size(12))
+                        .padding([5, 14])
+                        .style(style::outlined)
+                        .on_press(Message::ServerKeyRegenerate),
+                );
+            }
+            col = col.push(field);
+            if *fingerprint == server.fingerprint {
+                col = col.push(
+                    text("Same fingerprint as now — clients need no change.")
+                        .size(12)
+                        .color(GREEN),
+                );
+            } else if !server.fingerprint.is_empty() {
+                col = col.push(
+                    container(
+                        text(
+                            "This changes the key fingerprint. Clients connect only to a \
+                             server that proves the key they pinned, so every client must \
+                             enter the new fingerprint; until then they refuse this server.",
+                        )
+                        .size(12),
+                    )
+                    .padding([9, 12])
+                    .width(Fill)
+                    .style(style::banner(AMBER)),
+                );
+            }
+        }
+        Err(message) => {
+            if key.import.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                col = col.push(text(message.clone()).size(12).color(AMBER));
+            }
+        }
+    }
+    col = col.push(
+        row![
+            button(text("Save key").size(13).font(semibold()))
+                .padding([6, 16])
+                .style(style::primary)
+                .on_press_maybe(resolved.is_ok().then_some(Message::ServerKeyFormSave)),
+            button(text("Cancel").size(13))
+                .padding([6, 16])
+                .style(style::outlined)
+                .on_press(Message::ServerKeyFormCancel),
+        ]
+        .spacing(8),
+    );
+    col.into()
+}
+
 /// An endpoint id in full, in a read-only field — iced text can't be
 /// selected, so this is what lets it be selected and copied by hand — with a
 /// Copy button.
 fn endpoint_field<'a>(endpoint_id: &str) -> Element<'a, Message> {
+    copy_field(endpoint_id, 12)
+}
+
+/// A key fingerprint in full, as [`endpoint_field`] shows an endpoint id: it
+/// is seven characters longer, so set a size smaller to fit the same card.
+fn fingerprint_field<'a>(fingerprint: &str) -> Element<'a, Message> {
+    copy_field(fingerprint, 11)
+}
+
+fn copy_field<'a>(value: &str, size: u32) -> Element<'a, Message> {
     row![
-        text_input("", endpoint_id)
+        text_input("", value)
             .on_input(|_| Message::ReadOnlyEdited)
             .font(Font::MONOSPACE)
-            .size(12)
+            .size(size)
             .padding([6, 10])
             .style(style::input)
             .width(Fill),
         button(text("Copy").size(12).font(semibold()))
             .padding([5, 14])
             .style(style::tinted)
-            .on_press(Message::CopyText(endpoint_id.to_owned())),
+            .on_press(Message::CopyText(value.to_owned())),
     ]
     .spacing(10)
     .align_y(Center)
@@ -2449,10 +2682,13 @@ fn server_setup_card<'a>(app: &'a App, identity: &'a IdentityChoice) -> Element<
         text(if identity.import.is_some() {
             "Moving a server here: paste the identity key exported from the other \
              computer (or the secret line of a `flextunnel generate-iroh-key` file), so \
-             its clients keep their endpoint id. Then stop the old server."
+             its clients keep their endpoint id. Then stop the old server, and import \
+             its authentication key under Key fingerprint, so its clients keep that \
+             too."
         } else {
-            "A new identity for this computer. Its key is sealed in profiles.json under \
-             a master key kept in the system keychain."
+            "A new identity for this computer, with a new authentication key to prove \
+             to its clients. Both are sealed in profiles.json under a master key kept \
+             in the system keychain."
         })
         .size(11)
         .style(style::faint_text),
@@ -2703,7 +2939,7 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
     // and is always shown unmasked (it's what goes on the server's
     // authorized-keys file).
     let secret = row![
-        input("ed25519-sec:…", &form.secret, Message::KeySecretChanged)
+        input("mldsa87-sec:…", &form.secret, Message::KeySecretChanged)
             .secure(true)
             .width(240),
         button(text("Generate").size(12))
@@ -3238,6 +3474,7 @@ mod tests {
             id: host.into(),
             name: host.into(),
             server_node_id: format!("node-{host}"),
+            server_fingerprint: crate::config::TEST_FINGERPRINT.into(),
             routed_domains: domains.iter().map(|d| d.to_string()).collect(),
             routed_cidrs: Vec::new(),
             auth_key_id: String::new(),

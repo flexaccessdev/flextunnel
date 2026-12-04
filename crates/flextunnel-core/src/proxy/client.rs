@@ -1667,7 +1667,6 @@ pub(crate) async fn open_tunnel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::destination::ClientAuth;
     use crate::transport::endpoint::RelayConfig;
     use iroh::SecretKey;
     use tokio::io::AsyncReadExt;
@@ -1676,17 +1675,20 @@ mod tests {
     use tokio::net::UnixStream;
 
     /// A destination called `name` whose server id derives from `seed`,
-    /// routing the given rules. Its key is throwaway: these tests never connect.
+    /// routing the given rules. Its keys are throwaway: these tests never
+    /// connect.
     fn test_destination(
         name: &str,
         seed: u8,
         domains: &[&str],
         cidrs: &[&str],
     ) -> DestinationConfig {
+        let client_key = crate::auth::ClientKey::generate().unwrap();
         DestinationConfig {
             name: name.to_string(),
             server_id: SecretKey::from_bytes(&[seed; 32]).public(),
-            auth: ClientAuth::Key(Box::new(crate::auth::ClientKey::generate().unwrap())),
+            server_fingerprint: client_key.public_key().fingerprint(),
+            client_key: Arc::new(client_key),
             relay: RelayConfig::default(),
             routed_domains: domains.iter().map(|s| s.to_string()).collect(),
             routed_cidrs: cidrs.iter().map(|s| s.to_string()).collect(),

@@ -152,6 +152,7 @@ pub enum Message {
     // Destination form
     DestinationNameChanged(String),
     ServerNodeIdChanged(String),
+    ServerFingerprintChanged(String),
     DestinationRoutedDomainsChanged(String),
     DestinationRoutedCidrsChanged(String),
     /// Ask the form's server what it routes, to fill the two routed fields.
@@ -248,6 +249,19 @@ pub enum Message {
     IdentityRegenerate,
     IdentityFormSave,
     IdentityFormCancel,
+    // Server authentication key
+    /// Copy the authentication key's secret to the clipboard (two-click), to
+    /// move the server to another computer.
+    ExportServerAuthSecret,
+    /// Open the authentication key form: a new key, or (`true`) an imported
+    /// one — how a lost key is restored, a moved server's brought along, or
+    /// the key replaced.
+    ReplaceServerKey(bool),
+    ServerKeyImportToggled(bool),
+    ServerKeySecretChanged(String),
+    ServerKeyRegenerate,
+    ServerKeyFormSave,
+    ServerKeyFormCancel,
     // Logs
     LogFilterChanged(LogFilter),
     OpenLogFolder,
@@ -387,6 +401,15 @@ fn merge_imported(
         let named = |e: String| format!("destination \"{}\": {e}", destination.name);
         destination.server_node_id =
             parse_server_node_id(&destination.server_node_id).map_err(named)?;
+        // A file may leave the fingerprint out (a hand-written one): the
+        // destination then waits for it, like one without a key. One that is
+        // there is stored in its canonical form, like one typed into the form.
+        if !destination.server_fingerprint.trim().is_empty() {
+            destination.server_fingerprint =
+                parse_server_fingerprint(&destination.server_fingerprint).map_err(named)?;
+        } else {
+            destination.server_fingerprint = String::new();
+        }
         // An import carries no token, so its relays stand on their own.
         check_relays(
             &destination.relay_urls,
@@ -471,6 +494,14 @@ fn merge_imported(
     Ok((merged, summary))
 }
 
+/// A server key fingerprint as the session will parse it, in its canonical
+/// spelling.
+fn parse_server_fingerprint(input: &str) -> Result<String, String> {
+    config::parse_fingerprint(input).map_err(|e| {
+        format!("Invalid server key fingerprint ({e}): enter the SHA384:… the server shows")
+    })
+}
+
 /// A server node id as the session will parse it, in the parser's own
 /// spelling: an id that is stored is one the client can dial, and one server
 /// is one id however it was typed.
@@ -535,6 +566,9 @@ pub struct DestinationForm {
     /// loopback.
     pub name: String,
     pub server_node_id: String,
+    /// The fingerprint of the server's authentication key, as the server
+    /// shows it.
+    pub server_fingerprint: String,
     /// Comma-separated further domains sent through the server.
     pub routed_domains: String,
     /// Comma-separated further networks sent through the server.
@@ -562,6 +596,7 @@ impl Default for DestinationForm {
             editing_id: None,
             name: String::new(),
             server_node_id: String::new(),
+            server_fingerprint: String::new(),
             routed_domains: String::new(),
             routed_cidrs: String::new(),
             auth_key_id: String::new(),
@@ -592,6 +627,7 @@ impl DestinationForm {
     }
 
     /// What it takes to ask the form's server for its routes — the server, the
+    /// fingerprint of its key, the
     /// picked key and the relays, as the form has them now — or what is still
     /// missing. The name and the routed fields play no part: asking is how the
     /// latter get filled.
@@ -601,6 +637,8 @@ impl DestinationForm {
             .trim()
             .parse()
             .map_err(|_| "Enter the server node id first".to_string())?;
+        let server_fingerprint = flextunnel_core::auth::parse_fingerprint(&self.server_fingerprint)
+            .map_err(|_| "Enter the server key fingerprint first".to_string())?;
         let key = config::find_key(keys, &self.auth_key_id)
             .filter(|key| !key.secret.is_empty())
             .ok_or("Pick an auth key the server authorizes first")?;
@@ -618,6 +656,7 @@ impl DestinationForm {
         .map_err(|e| format!("{e:#}"))?;
         Ok(RoutesQuery {
             server_id,
+            server_fingerprint,
             key,
             relay,
         })
@@ -685,7 +724,7 @@ impl DestinationForm {
         }
     }
 
-    /// The server, key or relays changed: a fetch in flight was for what they
+    /// The server, its fingerprint, the key or the relays changed: a fetch in flight was for what they
     /// were, and its outcome no longer describes the form.
     fn server_changed(&mut self) {
         self.routes_fetch = RoutesFetch::Idle;
@@ -696,6 +735,7 @@ impl DestinationForm {
             editing_id: Some(destination.id.clone()),
             name: destination.name.clone(),
             server_node_id: destination.server_node_id.clone(),
+            server_fingerprint: destination.server_fingerprint.clone(),
             routed_domains: destination.routed_domains.join(", "),
             routed_cidrs: destination.routed_cidrs.join(", "),
             auth_key_id: destination.auth_key_id.clone(),
@@ -811,6 +851,12 @@ impl DestinationForm {
                 other.name
             ));
         }
+        if self.server_fingerprint.trim().is_empty() {
+            return Err(
+                "Server key fingerprint is required — the SHA384:… the server shows".into(),
+            );
+        }
+        let server_fingerprint = parse_server_fingerprint(&self.server_fingerprint)?;
         let (name, _) = self.routing(destinations)?;
         let routed_domains = split_list(&self.routed_domains);
         let routed_cidrs = split_list(&self.routed_cidrs);
@@ -830,6 +876,7 @@ impl DestinationForm {
             id: self.editing_id.clone().unwrap_or_else(Destination::new_id),
             name,
             server_node_id,
+            server_fingerprint,
             routed_domains,
             routed_cidrs,
             auth_key_id: self.auth_key_id.clone(),
@@ -929,7 +976,7 @@ impl KeyForm {
         let secret = self.secret.trim();
         if secret.is_empty() {
             return Err(
-                "Secret key is required (generate one, or paste an ed25519-sec: key)".into(),
+                "Secret key is required (generate one, or paste an mldsa87-sec: key)".into(),
             );
         }
         let client_key = flextunnel_core::auth::ClientKey::from_secret_str(secret)
@@ -1038,6 +1085,62 @@ impl IdentityChoice {
     }
 }
 
+/// A fresh server authentication key: its secret token (`mldsa87-sec:...`,
+/// the token of a `flexaccess-keys generate-auth-key` file) and the
+/// fingerprint clients pin.
+pub fn generate_server_auth_key() -> (String, String) {
+    let key =
+        flextunnel_core::flexaccess_keys::PrivateKey::generate().expect("system RNG unavailable");
+    (key.to_token(), key.public_key().fingerprint().to_string())
+}
+
+/// A server authentication key being chosen, to replace the current one or
+/// stand in for a lost one: a freshly generated key unless the user imports
+/// an existing one. The secret is never shown; the fingerprint it gives is.
+pub struct ServerKeyChoice {
+    /// The generated key's secret and fingerprint.
+    generated: (String, String),
+    /// `Some` while importing instead: the pasted secret.
+    pub import: Option<String>,
+}
+
+impl ServerKeyChoice {
+    fn new() -> Self {
+        Self {
+            generated: generate_server_auth_key(),
+            import: None,
+        }
+    }
+
+    fn importing() -> Self {
+        Self {
+            import: Some(String::new()),
+            ..Self::new()
+        }
+    }
+
+    /// Roll a different generated key (and so fingerprint).
+    fn regenerate(&mut self) {
+        self.generated = generate_server_auth_key();
+    }
+
+    /// The `(secret, fingerprint)` this choice gives the server — the
+    /// fingerprint is what clients enter as the server key fingerprint.
+    pub fn resolve(&self) -> Result<(String, String), String> {
+        let Some(secret) = self.import.as_deref().map(str::trim) else {
+            return Ok(self.generated.clone());
+        };
+        if secret.is_empty() {
+            return Err("Paste the authentication key to import".into());
+        }
+        let fingerprint = flextunnel_core::auth::server_key_from_secret_str(secret)
+            .map_err(|e| format!("Invalid authentication key: {e:#}"))?
+            .fingerprint()
+            .to_string();
+        Ok((secret.into(), fingerprint))
+    }
+}
+
 /// Editable buffers for the server's setup form and its settings form. The
 /// identity is chosen at setup only (afterwards it is replaced through its own
 /// form, see [`IdentityChoice`]), and the authorized clients are managed on
@@ -1048,6 +1151,10 @@ pub struct ServerForm {
     /// `Some` when setting up (choosing the identity); `None` when editing the
     /// settings.
     pub identity: Option<IdentityChoice>,
+    /// The authentication key setup makes for the new server, as
+    /// [`generate_server_auth_key`] gives it; empty when editing the
+    /// settings. Replaced, or a moved server's imported, on the server pane.
+    new_auth_key: (String, String),
     pub routed_domains: String,
     pub routed_cidrs: String,
     pub relay_urls: String,
@@ -1063,6 +1170,7 @@ impl Default for ServerForm {
     fn default() -> Self {
         Self {
             identity: None,
+            new_auth_key: Default::default(),
             routed_domains: String::new(),
             routed_cidrs: String::new(),
             relay_urls: String::new(),
@@ -1076,6 +1184,7 @@ impl ServerForm {
     fn add() -> Self {
         Self {
             identity: Some(IdentityChoice::new()),
+            new_auth_key: generate_server_auth_key(),
             ..Self::default()
         }
     }
@@ -1083,6 +1192,7 @@ impl ServerForm {
     fn edit(server: &ServerConfig) -> Self {
         Self {
             identity: None,
+            new_auth_key: Default::default(),
             routed_domains: server.routed_domains.join(", "),
             routed_cidrs: server.routed_cidrs.join(", "),
             relay_urls: server.relay_urls.join(", "),
@@ -1094,20 +1204,28 @@ impl ServerForm {
     /// The server this form describes: a new one (no clients yet) when
     /// setting up, else `current` with the form's settings.
     pub fn validate(&self, current: Option<&ServerConfig>) -> Result<ServerConfig, String> {
-        let (secret, endpoint_id, authorized_clients, enabled) = match (&self.identity, current) {
-            // A new server is enabled: it starts once it has a client.
-            (Some(identity), _) => {
-                let (secret, endpoint_id) = identity.resolve()?;
-                (secret, endpoint_id, Vec::new(), true)
-            }
-            (None, Some(current)) => (
-                current.secret.clone(),
-                current.endpoint_id.clone(),
-                current.authorized_clients.clone(),
-                current.enabled,
-            ),
-            (None, None) => return Err("The server was deleted".into()),
-        };
+        let (secret, endpoint_id, (auth_secret, fingerprint), authorized_clients, enabled) =
+            match (&self.identity, current) {
+                // A new server is enabled: it starts once it has a client.
+                (Some(identity), _) => {
+                    let (secret, endpoint_id) = identity.resolve()?;
+                    (
+                        secret,
+                        endpoint_id,
+                        self.new_auth_key.clone(),
+                        Vec::new(),
+                        true,
+                    )
+                }
+                (None, Some(current)) => (
+                    current.secret.clone(),
+                    current.endpoint_id.clone(),
+                    (current.auth_secret.clone(), current.fingerprint.clone()),
+                    current.authorized_clients.clone(),
+                    current.enabled,
+                ),
+                (None, None) => return Err("The server was deleted".into()),
+            };
         let routed_domains = split_list(&self.routed_domains);
         let routed_cidrs = split_list(&self.routed_cidrs);
         flextunnel_core::proxy::RoutedSet::new(&routed_domains, &routed_cidrs)
@@ -1132,6 +1250,8 @@ impl ServerForm {
         Ok(ServerConfig {
             endpoint_id,
             secret,
+            fingerprint,
+            auth_secret,
             authorized_clients,
             routed_domains,
             routed_cidrs,
@@ -1153,7 +1273,7 @@ pub struct ClientForm {
 
 impl ClientForm {
     /// Take the public key field's new value. A whole authorized-key entry
-    /// (`ed25519-pub:... alice laptop`, as `flexaccess-keys show-auth-key`
+    /// (`mldsa87-pub:... alice laptop`, as `flexaccess-keys show-auth-key`
     /// prints it) is split: the key stays in the field, and its comment names
     /// the client unless a name was typed already.
     fn set_public_key(&mut self, value: String) {
@@ -1180,7 +1300,7 @@ impl ClientForm {
             return Err(format!("Another client is already named \"{name}\""));
         }
         if self.public_key.trim().is_empty() {
-            return Err("Paste the client's public key (ed25519-pub:…)".into());
+            return Err("Paste the client's public key (mldsa87-pub:…)".into());
         }
         let public_key = config::parse_client_public_key(&self.public_key)?;
         if let Some(other) = clients.iter().find(|c| c.public_key == public_key) {
@@ -1346,10 +1466,14 @@ pub struct App {
     pub client_form: Option<ClientForm>,
     /// The server pane's open "replace identity" form.
     pub identity_form: Option<IdentityChoice>,
+    /// The server pane's open "replace authentication key" form.
+    pub server_key_form: Option<ServerKeyChoice>,
     /// Two-click removal guard for an authorized client, by public key.
     pub confirm_remove_client: Option<String>,
     /// Two-click guard for copying the server's identity secret.
     pub confirm_export_server_secret: bool,
+    /// Two-click guard for copying the server's authentication key secret.
+    pub confirm_export_server_auth_secret: bool,
     /// The client pane's open forward form.
     pub forward_form: Option<ForwardForm>,
     /// Two-click delete guard: the destination whose Delete was clicked once.
@@ -1455,8 +1579,10 @@ impl App {
             server_form: None,
             client_form: None,
             identity_form: None,
+            server_key_form: None,
             confirm_remove_client: None,
             confirm_export_server_secret: false,
+            confirm_export_server_auth_secret: false,
             forward_form: None,
             confirm_delete: None,
             confirm_delete_key: None,
@@ -1765,6 +1891,13 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ServerFingerprintChanged(value) => {
+                if let Some(form) = &mut self.destination_form {
+                    form.server_fingerprint = value;
+                    form.server_changed();
+                }
+                Task::none()
+            }
             Message::DestinationRoutedDomainsChanged(value) => {
                 if let Some(form) = &mut self.destination_form {
                     form.routed_domains = value;
@@ -2062,6 +2195,7 @@ impl App {
             Message::AuthorizeClient => {
                 self.client_form = Some(ClientForm::default());
                 self.identity_form = None;
+                self.server_key_form = None;
                 self.confirm_remove_client = None;
                 self.notice = None;
                 Task::none()
@@ -2109,8 +2243,10 @@ impl App {
                 } else {
                     IdentityChoice::new()
                 });
+                self.server_key_form = None;
                 self.client_form = None;
                 self.confirm_export_server_secret = false;
+                self.confirm_export_server_auth_secret = false;
                 self.notice = None;
                 Task::none()
             }
@@ -2138,6 +2274,53 @@ impl App {
             }
             Message::IdentityFormCancel => {
                 self.identity_form = None;
+                Task::none()
+            }
+            Message::ExportServerAuthSecret => {
+                self.export_server_auth_secret();
+                Task::none()
+            }
+            Message::ReplaceServerKey(import) => {
+                self.server_key_form = Some(if import {
+                    ServerKeyChoice::importing()
+                } else {
+                    ServerKeyChoice::new()
+                });
+                self.identity_form = None;
+                self.client_form = None;
+                self.confirm_export_server_secret = false;
+                self.confirm_export_server_auth_secret = false;
+                self.notice = None;
+                Task::none()
+            }
+            Message::ServerKeyImportToggled(import) => {
+                if let Some(key) = &mut self.server_key_form {
+                    key.import = import.then(String::new);
+                }
+                Task::none()
+            }
+            Message::ServerKeyRegenerate => {
+                if let Some(key) = &mut self.server_key_form {
+                    key.regenerate();
+                }
+                Task::none()
+            }
+            Message::ServerKeySecretChanged(value) => {
+                if let Some(secret) = self
+                    .server_key_form
+                    .as_mut()
+                    .and_then(|k| k.import.as_mut())
+                {
+                    *secret = value;
+                }
+                Task::none()
+            }
+            Message::ServerKeyFormSave => {
+                self.save_server_key_form();
+                Task::none()
+            }
+            Message::ServerKeyFormCancel => {
+                self.server_key_form = None;
                 Task::none()
             }
             Message::LogFilterChanged(filter) => {
@@ -2333,6 +2516,7 @@ impl App {
         self.server_form = None;
         self.client_form = None;
         self.identity_form = None;
+        self.server_key_form = None;
         self.forward_form = None;
         self.confirm_delete = None;
         self.confirm_delete_key = None;
@@ -2340,6 +2524,7 @@ impl App {
         self.confirm_export_key = None;
         self.confirm_remove_client = None;
         self.confirm_export_server_secret = false;
+        self.confirm_export_server_auth_secret = false;
         self.notice = None;
     }
 
@@ -2401,12 +2586,12 @@ impl App {
             self.apply_server();
             return Task::none();
         }
-        // Show what is missing: the identity secret was lost from the
-        // keychain (the pane offers importing it or a new identity), or no
-        // client is authorized yet (its form open).
+        // Show what is missing: the identity secret or the authentication key
+        // is not in the keychain (the pane offers importing it or a new one),
+        // or no client is authorized yet (its form open).
         self.selection = Selection::Server;
         self.close_forms();
-        if !server.secret.is_empty() {
+        if !server.secret.is_empty() && !server.auth_secret.is_empty() {
             self.client_form = Some(ClientForm::default());
         }
         self.notice = server.start_blocker().map(String::from);
@@ -2528,6 +2713,7 @@ impl App {
 
     fn remove_client(&mut self, public_key: String) {
         self.confirm_export_server_secret = false;
+        self.confirm_export_server_auth_secret = false;
         if self.confirm_remove_client.as_deref() != Some(public_key.as_str()) {
             self.confirm_remove_client = Some(public_key);
             return;
@@ -2555,6 +2741,7 @@ impl App {
     /// never lands in a file or on screen.
     fn export_server_secret(&mut self) {
         self.confirm_remove_client = None;
+        self.confirm_export_server_auth_secret = false;
         if !self.confirm_export_server_secret {
             self.confirm_export_server_secret = true;
             return;
@@ -2573,6 +2760,66 @@ impl App {
         } else {
             "Clipboard unavailable — the identity key was not copied.".into()
         });
+    }
+
+    /// Two-click export of the authentication key's secret, as
+    /// [`Self::export_server_secret`] is of the identity's: a server moved to
+    /// another computer (or to a CLI server's `auth_key_file`) takes both.
+    fn export_server_auth_secret(&mut self) {
+        self.confirm_remove_client = None;
+        self.confirm_export_server_secret = false;
+        if !self.confirm_export_server_auth_secret {
+            self.confirm_export_server_auth_secret = true;
+            return;
+        }
+        self.confirm_export_server_auth_secret = false;
+        let Some(secret) = self.server.as_ref().map(|s| s.auth_secret.clone()) else {
+            return;
+        };
+        if secret.is_empty() {
+            return;
+        }
+        self.notice = Some(if self.copy_text(secret) {
+            "Authentication key copied — import it on the other computer, with the \
+             identity key, so clients keep the fingerprint they pinned."
+                .into()
+        } else {
+            "Clipboard unavailable — the authentication key was not copied.".into()
+        });
+    }
+
+    fn save_server_key_form(&mut self) {
+        let (Some(key), Some(server)) = (&self.server_key_form, &mut self.server) else {
+            return;
+        };
+        let Ok((auth_secret, fingerprint)) = key.resolve() else {
+            return;
+        };
+        let changed = fingerprint != server.fingerprint;
+        let previous = server.clone();
+        server.auth_secret = auth_secret;
+        server.fingerprint = fingerprint;
+        self.notice = None;
+        // Not on disk, not applied: a server proving a key the next launch
+        // forgets would have its clients pin a fingerprint that goes away.
+        // The form stays open, under the failure's notice.
+        if !self.persist_store() {
+            self.server = Some(previous);
+            return;
+        }
+        self.server_key_form = None;
+        if self.notice.is_none() {
+            self.notice = Some(if changed {
+                "New authentication key saved — every client must enter the new key \
+                 fingerprint."
+                    .into()
+            } else {
+                "Authentication key restored.".into()
+            });
+        }
+        // An imported key makes a stopped server startable again; a new one
+        // restarts a running server to prove it.
+        self.apply_server();
     }
 
     fn save_identity_form(&mut self) {
@@ -2623,6 +2870,18 @@ impl App {
             tray::MENU_COPY_SERVER_ID => {
                 if let Some(endpoint_id) = self.server.as_ref().map(|s| s.endpoint_id.clone()) {
                     self.copy_text(endpoint_id);
+                }
+                Task::none()
+            }
+            tray::MENU_COPY_SERVER_FINGERPRINT => {
+                // Nothing to copy from a server that has no key yet.
+                if let Some(fingerprint) = self
+                    .server
+                    .as_ref()
+                    .map(|s| s.fingerprint.clone())
+                    .filter(|fingerprint| !fingerprint.is_empty())
+                {
+                    self.copy_text(fingerprint);
                 }
                 Task::none()
             }
@@ -3076,8 +3335,8 @@ mod tests {
         vec![AuthKey {
             id: "k1".into(),
             name: "work laptop".into(),
-            public_key: "ed25519-pub:abc".into(),
-            secret: "ed25519-sec:xyz".into(),
+            public_key: "mldsa87-pub:abc".into(),
+            secret: "mldsa87-sec:xyz".into(),
         }]
     }
 
@@ -3098,6 +3357,7 @@ mod tests {
             editing_id: None,
             name: " Prod ".into(),
             server_node_id: format!(" {} ", node_id("form")),
+            server_fingerprint: crate::config::TEST_FINGERPRINT.into(),
             routed_domains: " *.corp.example ,, db.internal ".into(),
             routed_cidrs: " 10.0.0.0/8 ".into(),
             auth_key_id: "k1".into(),
@@ -3138,6 +3398,7 @@ mod tests {
             id: id.into(),
             name: id.to_string(),
             server_node_id: node_id(id),
+            server_fingerprint: crate::config::TEST_FINGERPRINT.into(),
             routed_domains: Vec::new(),
             routed_cidrs: Vec::new(),
             auth_key_id: "k1".into(),
@@ -3569,12 +3830,34 @@ mod tests {
         form.server_node_id = "  ".into();
         assert!(form.validate(&[], &keys).is_err());
         // Anything the session could not dial is refused here, not at start.
-        for bad in ["!", "node-id", "ed25519-pub:abc", &node_id("form")[1..]] {
+        for bad in ["!", "node-id", "mldsa87-pub:abc", &node_id("form")[1..]] {
             let mut form = valid_form();
             form.server_node_id = bad.into();
             let err = form.validate(&[], &keys).unwrap_err();
             assert!(err.contains("not an endpoint id"), "{bad:?}: {err}");
         }
+
+        // The fingerprint of the server's key is required, and must be one.
+        let mut form = valid_form();
+        form.server_fingerprint = "  ".into();
+        let err = form.validate(&[], &keys).unwrap_err();
+        assert!(err.contains("fingerprint is required"), "{err}");
+        for bad in ["SHA256:abc", "nope", &node_id("form")] {
+            let mut form = valid_form();
+            form.server_fingerprint = bad.into();
+            let err = form.validate(&[], &keys).unwrap_err();
+            assert!(
+                err.contains("Invalid server key fingerprint"),
+                "{bad:?}: {err}"
+            );
+        }
+        // Stored in its canonical spelling, however it was pasted.
+        let mut form = valid_form();
+        form.server_fingerprint = format!("  {}\n", config::TEST_FINGERPRINT);
+        assert_eq!(
+            form.validate(&[], &keys).unwrap().server_fingerprint,
+            config::TEST_FINGERPRINT
+        );
 
         // The name is required and must be one DNS label; the routes must
         // parse and stay out of the reserved namespace.
@@ -3649,6 +3932,10 @@ mod tests {
 
         let query = form().routes_query(&keys).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(query.server_id.to_string(), node_id("form"));
+        assert_eq!(
+            query.server_fingerprint.to_string(),
+            config::TEST_FINGERPRINT
+        );
         assert_eq!(query.relay.custom_urls().len(), 2);
         assert_eq!(query.relay.quic_addr_discovery(), Some(true));
         // The server is asked over the relays as the form describes them.
@@ -3668,6 +3955,9 @@ mod tests {
         let mut no_server = form();
         no_server.server_node_id = "nope".into();
         assert!(missing(no_server, &keys).contains("server node id"));
+        let mut no_fingerprint = form();
+        no_fingerprint.server_fingerprint = String::new();
+        assert!(missing(no_fingerprint, &keys).contains("server key fingerprint"));
         let mut no_key = form();
         no_key.auth_key_id = "gone".into();
         assert!(missing(no_key, &keys).contains("auth key"));
@@ -3692,6 +3982,7 @@ mod tests {
             id: "nas".into(),
             name: "nas".into(),
             server_node_id: "node-nas".into(),
+            server_fingerprint: crate::config::TEST_FINGERPRINT.into(),
             routed_domains: vec!["*".into()],
             routed_cidrs: Vec::new(),
             auth_key_id: String::new(),
@@ -3983,6 +4274,16 @@ mod tests {
         let server = form.validate(None).expect("valid");
         let (secret, endpoint_id) = form.identity.as_ref().unwrap().resolve().unwrap();
         assert_eq!((server.secret, server.endpoint_id), (secret, endpoint_id));
+        // Its authentication key comes with it: the secret, and the
+        // fingerprint of that very key for clients to pin.
+        let auth_key =
+            flextunnel_core::auth::server_key_from_secret_str(&server.auth_secret).unwrap();
+        assert_eq!(auth_key.fingerprint().to_string(), server.fingerprint);
+        assert_eq!(
+            form.validate(None).unwrap().fingerprint,
+            server.fingerprint,
+            "one form, one key"
+        );
         assert_eq!(server.routed_domains, ["*.internal", "example.com"]);
         assert_eq!(server.routed_cidrs, ["10.0.0.0/8"]);
         assert!(
@@ -3993,6 +4294,37 @@ mod tests {
             ServerForm::add().validate(None).unwrap().endpoint_id,
             ServerForm::add().validate(None).unwrap().endpoint_id,
             "every setup generates its own identity"
+        );
+        assert_ne!(
+            ServerForm::add().validate(None).unwrap().fingerprint,
+            ServerForm::add().validate(None).unwrap().fingerprint,
+            "and its own authentication key"
+        );
+    }
+
+    #[test]
+    fn a_server_key_is_generated_or_imported() {
+        let mut key = ServerKeyChoice::new();
+        let (secret, before) = key.resolve().unwrap();
+        assert_eq!(key.resolve().unwrap().1, before, "stable until rolled");
+        key.regenerate();
+        assert_ne!(
+            key.resolve().unwrap().1,
+            before,
+            "a new key, a new fingerprint"
+        );
+
+        // An imported key gives the fingerprint it had where it came from.
+        let mut importing = ServerKeyChoice::importing();
+        assert!(importing.resolve().is_err(), "nothing pasted yet");
+        importing.import = Some(format!(" {secret}\n"));
+        assert_eq!(importing.resolve().unwrap(), (secret, before));
+        importing.import = Some("not a key".into());
+        assert!(
+            importing
+                .resolve()
+                .unwrap_err()
+                .contains("Invalid authentication key")
         );
     }
 
@@ -4039,6 +4371,10 @@ mod tests {
             .expect("an empty tunnel set is fine");
         assert!(edited.routed_domains.is_empty() && edited.routed_cidrs.is_empty());
         assert_eq!(edited.secret, current.secret);
+        assert_eq!(
+            (&edited.auth_secret, &edited.fingerprint),
+            (&current.auth_secret, &current.fingerprint)
+        );
         assert_eq!(edited.authorized_clients, current.authorized_clients);
         assert!(form.validate(None).is_err(), "server deleted meanwhile");
     }
@@ -4106,7 +4442,7 @@ mod tests {
         assert!(no_key.validate(&[]).is_err());
         let bad_key = ClientForm {
             name: "phone".into(),
-            public_key: "ed25519-pub:nope".into(),
+            public_key: "mldsa87-pub:nope".into(),
         };
         assert!(bad_key.validate(&[]).is_err());
 

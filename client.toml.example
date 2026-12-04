@@ -79,7 +79,17 @@ auth_key_file = "~/.config/flextunnel/client.key"
 #                   *server's own loopback*, with no server-side routing
 #                   config. The name alone is not a host: everything the client
 #                   answers by itself stays under `flextunnel.internal`.
-#   server_node_id  The server's EndpointId (from `flextunnel show-iroh-id`).
+#   server_node_id  The server's EndpointId (from `flextunnel show-iroh-id`):
+#                   where to dial.
+#   server_fingerprint
+#                   The fingerprint of the server's authentication key
+#                   (`SHA384:...`; the server logs it at startup, and
+#                   `flexaccess-keys show-auth-key --fingerprint
+#                   --private-key-file <the server's auth key file>` prints
+#                   it). The server has to prove that key on every connection
+#                   before this client sends it anything, its own key
+#                   included: get the fingerprint from the server's operator,
+#                   not from the connection.
 #   routed_domains  Optional further names sent through this server: an exact
 #                   name, a `*.suffix` wildcard (subdomains only), or `*` for
 #                   every hostname. Names only — an IP address goes under
@@ -104,6 +114,7 @@ auth_key_file = "~/.config/flextunnel/client.key"
 [[destinations]]
 name = "machine1"
 server_node_id = "<server endpoint id>"
+server_fingerprint = "<server key fingerprint>"
 # routed_domains = ["*.corp.example", "db.internal"]
 # routed_cidrs = ["10.0.0.0/8"]
 
@@ -113,6 +124,7 @@ server_node_id = "<server endpoint id>"
 # [[destinations]]
 # name = "machine2"
 # server_node_id = "<another server endpoint id>"
+# server_fingerprint = "<another server key fingerprint>"
 # auth_key_file = "~/.config/flextunnel/machine2.key"
 # relay_urls = ["https://relay-c.example", "https://relay-d.example"]
 # relay_auth_token = "machine2-relay-secret"

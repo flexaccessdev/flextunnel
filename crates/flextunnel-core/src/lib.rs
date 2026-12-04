@@ -6,7 +6,9 @@
 //! a reliable QUIC bi-stream to its destination's server — connected on first
 //! use, closed when idle — which resolves DNS and connects from its own
 //! network. Uses a fixed ALPN for
-//! protocol selection, client keypairs (ed25519) for access control, and TLS 1.3/QUIC for
+//! protocol selection, ML-DSA-87 keypairs for authentication in both
+//! directions (a server key each client pins, client keys the server
+//! authorizes), and TLS 1.3/QUIC with an ML-KEM-1024 key exchange for
 //! encryption. Neither side needs admin/root (no TUN device).
 //!
 //! This is the reusable core library, consumed by the `flextunnel` CLI binary
@@ -18,12 +20,14 @@
 // a version skew against the one the core is built with.
 pub use iroh;
 
-// Same for the shared FlexAccess key crate (`ed25519-sec:` / `ed25519-pub:`
-// tokens, key files, authorized-keys parsing) that `auth` builds on, and the
-// shared iroh transport crate (relay config and probe, endpoint building,
-// the server's in-place home-relay failover) that `transport` builds on.
+// Same for the shared iroh transport crate (relay config and probe, endpoint
+// building, the server's in-place home-relay failover, the ML-KEM-1024 TLS
+// provider) that `transport` builds on, and the shared FlexAccess key crate
+// (`mldsa87-sec:` / `mldsa87-pub:` tokens, `SHA384:` fingerprints, key files,
+// authorized-keys parsing) that `auth` builds on: the version the transport
+// crate signs and verifies with, through its re-export.
 pub use flexaccess_iroh;
-pub use flexaccess_keys;
+pub use flexaccess_iroh::flexaccess_keys;
 
 pub mod app;
 pub mod auth;

@@ -5,9 +5,8 @@
 # writes. Run it on Linux and on macvm, the nearest host to the app's
 # aarch64-apple-ios.
 #
-# Isolation is off for the real clock (a new key's timestamp, the session's
-# runtime). Miri builds go to target/miri, so the RUSTFLAGS below never touch
-# normal builds.
+# Miri builds go to target/miri, so the RUSTFLAGS below never touch normal
+# builds.
 #
 #   scripts/miri.sh            # MIRI_TOOLCHAIN overrides the pinned nightly
 set -euo pipefail
@@ -15,7 +14,6 @@ cd "$(dirname "$0")/.."
 
 toolchain="${MIRI_TOOLCHAIN:-nightly-2026-10-31}"
 rustup toolchain install "$toolchain" --profile minimal --component miri,rust-src >/dev/null
-export MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
 # sha2 picks the CPU's SHA instructions at runtime, whose intrinsics Miri does
 # not implement on aarch64; its portable backend computes the same digests.
 export RUSTFLAGS="${RUSTFLAGS:-} --cfg sha2_backend=\"soft\""
