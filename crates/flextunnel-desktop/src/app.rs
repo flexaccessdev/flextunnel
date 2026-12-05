@@ -3313,9 +3313,9 @@ fn tray_events() -> impl Stream<Item = Message> {
 
         let (tx, mut rx) = mpsc::unbounded();
         let menu_tx = tx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
             let _ = menu_tx.unbounded_send(Message::TrayMenu(event.id().as_ref().to_owned()));
-        }));
+        })));
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             let _ = tx.unbounded_send(Message::TrayIcon(event));
         }));
