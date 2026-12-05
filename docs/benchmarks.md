@@ -392,10 +392,10 @@ the other a client whose config forwards a local port to it. The client needs
 a key the server authorizes: generate one with
 `flexaccess-keys generate-auth-key "bench" -o client.key`, and add the public
 entry that `flexaccess-keys show-auth-key --private-key-file client.key`
-prints to the server's authorized-keys file (the CLI guide's
-[server](https://flexaccess.dev/flextunnel/cli#start-server) and
-[client](https://flexaccess.dev/flextunnel/cli#start-client) steps have both
-configs in full).
+prints to the server's authorized-keys file (the
+[server guide](https://flexaccess.dev/flextunnel/server#config) and the CLI
+guide's [client](https://flexaccess.dev/flextunnel/cli#start-client) step have
+both configs in full).
 
 ```toml
 auth_key_file = "./client.key"

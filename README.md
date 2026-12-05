@@ -135,16 +135,20 @@ desktop app's install steps are in its
 
 User guides live on flexaccess.dev:
 
-- [Get started with the CLI](https://flexaccess.dev/flextunnel/cli) — install,
-  keys, a server and a client with destinations, `--quick`, the status pages,
-  `client control`, and running a client under systemd.
+- [Get started with the CLI](https://flexaccess.dev/flextunnel/cli) — the
+  client on Linux, macOS and Windows: install, its key, destinations,
+  `--quick`, the status pages, `client control`, and running a client under
+  systemd.
+- [Set up a server on Linux](https://flexaccess.dev/flextunnel/server) — keys,
+  authorized clients, the server config, systemd or a container, and relays.
+  On macOS and Windows, the desktop app runs the server.
 - [Configuration and routing](https://flexaccess.dev/flextunnel/config) — every
   command, flag and config key; routing, host aliases, port forwards, relays,
   the connection lifecycle, and the Linux UDP buffer limit.
 - [Use the proxy from your apps](https://flexaccess.dev/flextunnel/proxy) —
   `curl`, `git`, `kubectl`, browsers, HTTP-proxy-only tools, `ssh`, `socat`
   adapters and custom bind addresses.
-- [The macOS and Windows app](https://flexaccess.dev/flextunnel/desktop),
+- [The macOS and Windows app (client and server)](https://flexaccess.dev/flextunnel/desktop),
   [the iOS app](https://flexaccess.dev/flextunnel/ios) and
   [the Android app](https://flexaccess.dev/flextunnel/android).
 
