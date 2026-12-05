@@ -220,11 +220,20 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
 
 ## How it relates to ezvpn
 
-flextunnel and **ezvpn** share the iroh transport. Each has its own wire
-protocol and authentication. ezvpn creates a TUN device, which its CLI needs root for, and sends
-IP packets in unreliable QUIC datagrams. flextunnel exposes SOCKS5/HTTP proxy
-listeners, runs with ordinary user privileges, and carries TCP connections in
-reliable QUIC streams.
+flextunnel and [**ezvpn**](https://github.com/flexaccessdev/ezvpn) are two
+layers of one platform: ezvpn the network layer, flextunnel the app layer, and
+they run side by side. They share the transport and the authentication, both
+from [flexaccess-iroh](https://github.com/flexaccessdev/flexaccess-iroh): the
+same iroh transport with its relays, relay failover and address lookup, and the
+same mutual, session-bound ML-DSA-87 handshake over [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys)
+keys, each with its own domain-separation context and ALPN.
+
+They differ in what they carry. ezvpn creates a TUN device, which its CLI needs
+root for, and sends IP packets in unreliable QUIC datagrams, so a whole subnet
+is reachable from every app. flextunnel exposes SOCKS5/HTTP proxy listeners and
+port forwards, runs with ordinary user privileges, and carries TCP connections
+in reliable QUIC streams. It isn't a VPN, so it runs next to ezvpn or another
+VPN. See [flexaccess.dev](https://flexaccess.dev/) for how the two combine.
 
 ## License
 
