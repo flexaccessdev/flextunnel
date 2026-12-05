@@ -26,7 +26,7 @@ base64 = { workspace = true }
 # Storage" keychain master key (see config.rs).
 aes-gcm = "0.11"
 iced = { version = "0.14", features = ["tokio"] }
-tray-icon = "0.26"
+tray-icon = "0.28"
 keyring-core = "1"
 arboard = "3"
 # Native save/open dialogs for the destinations' export/import.
