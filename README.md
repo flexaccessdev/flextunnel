@@ -21,6 +21,10 @@ connection until one is used.
 Transport, NAT traversal, relay fallback, and TLS 1.3 encryption are provided by
 [iroh](https://www.iroh.computer/): the client dials each server by its
 `EndpointId`, so a server needs no public inbound port or port forwarding.
+Connections are **post-quantum resistant**: an ML-KEM-1024 key exchange protects
+the traffic end to end, direct or relayed, and both ends authenticate with
+ML-DSA-87 keys (see [Security model](#security-model) and
+[what post-quantum covers](https://flexaccess.dev/post-quantum)).
 
 ```
 local app ──SOCKS5/HTTP──► flextunnel client (optional listeners, e.g. 127.0.0.1:1080 / :8081)
