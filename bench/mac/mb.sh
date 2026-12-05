@@ -45,7 +45,7 @@ fi
 pkill -x "flextunnel-$V" 2>/dev/null
 : > "$B/client.log"
 RUST_LOG='info,iroh=warn,tracing=warn,flextunnel_core::transport::paths=debug' \
-  "$B/flextunnel-$V" client start -c "$B/client.toml" >> "$B/client.log" 2>&1 &
+  "$B/flextunnel-$V" client start -c "$B/client-$V.toml" >> "$B/client.log" 2>&1 &
 pid=$!
 stop_client() {
   # SIGTERM, and again if the client is still there after 5 s (noted in term-retries.log), then SIGKILL.

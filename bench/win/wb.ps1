@@ -36,7 +36,7 @@ if ($Version -eq 'none') {
   Get-Process | Where-Object { $_.Name -like 'flextunnel-*' } | Stop-Process -Force
   Remove-Item "$B\client.log", "$B\client.out" -ErrorAction SilentlyContinue
   $env:RUST_LOG = 'info,iroh=warn,tracing=warn,flextunnel_core::transport::paths=debug'
-  $p = Start-Process -FilePath "$B\flextunnel-$Version.exe" -ArgumentList 'client', 'start', '-c', "$B\client.toml" `
+  $p = Start-Process -FilePath "$B\flextunnel-$Version.exe" -ArgumentList 'client', 'start', '-c', "$B\client-$Version.toml" `
     -RedirectStandardError "$B\client.log" -RedirectStandardOutput "$B\client.out" -PassThru -WindowStyle Hidden
   try {
     $deadline = (Get-Date).AddSeconds(20)

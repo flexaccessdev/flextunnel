@@ -54,13 +54,13 @@ case "$1" in
     ;;
   server)
     stop server || exit 1
-    launch server "$B/server.log" "$2" server start -c "$B/server.toml" || exit 1
+    launch server "$B/server.log" "$2" server start -c "$B/server-$2.toml" || exit 1
     waitlog "$B/server.log" "Node ID" 200 || { echo "ERR server not up"; tail -5 "$B/server.log"; exit 1; }
     grep -m1 -o 'flextunnel-cli v[0-9.]*' "$B/server.log"
     ;;
   client)
     stop client || exit 1
-    launch client "$B/client.log" "$2" client start -c "$B/client.toml" || exit 1
+    launch client "$B/client.log" "$2" client start -c "$B/client-$2.toml" || exit 1
     waitlog "$B/client.log" "listening on 127.0.0.1:5301" 200 || { echo "ERR client not up"; tail -5 "$B/client.log"; exit 1; }
     # Connect the destination without sending bulk: read sshd's banner through a second forward.
     timeout 15 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5322; head -c 4 <&3 >/dev/null' || { echo "ERR warm-up connect"; tail -5 "$B/client.log"; exit 1; }
