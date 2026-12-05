@@ -306,15 +306,19 @@ def remote(plat, rounds):
     """The client on macOS or Windows; the server and its settings as installed."""
     settings(DEFAULT_BUF, "off", False)
     baselines = ["none"] + (["tailscale"] if plat == "mac" and S["tailscale4"] else [])
-    if "tailscale" in baselines:
-        # Normally stopped on the Mac: up for this column's rounds only.
-        log(f"tailscale up on {MAC}: {ssh(MAC, f'{MAC_TS} up 2>&1; sleep 5; {MAC_TS} status | head -1').strip()}")
     try:
         remote_rounds(plat, rounds, baselines)
     finally:
         if "tailscale" in baselines:
-            log(f"tailscale down on {MAC}: {ssh(MAC, f'{MAC_TS} down 2>&1; {MAC_TS} status | head -1').strip()}")
+            mac_tailscale("down")
         ssh(SRV, f"{F} stop")
+
+
+def mac_tailscale(state):
+    """Tailscale on the Mac is normally stopped, and is up for its own rows only: while it is up,
+    most of a tunnel's connections there begin on the tailnet address and would be left out."""
+    wait = "sleep 5; " if state == "up" else ""
+    log(f"tailscale {state} on {MAC}: {ssh(MAC, f'{MAC_TS} {state} 2>&1; {wait}{MAC_TS} status | head -1').strip()}")
 
 
 def remote_rounds(plat, rounds, baselines):
@@ -322,12 +326,16 @@ def remote_rounds(plat, rounds, baselines):
         probe(plat, rnd)
         ssh(SRV, f"{F} stop")
         for variant in baselines:
+            if variant == "tailscale":
+                mac_tailscale("up")
             for n in (1, 4):
                 for d in ("down", "up"):
                     gate(20)
                     r = client_run(plat, variant, d, n)
                     emit(plat, {"round": rnd, **r})
                     log(f"{plat} r{rnd} {variant} {d} x{n} {r.get('mbps', r)} retr {r.get('retr')} {r.get('path_after', '')}")
+            if variant == "tailscale":
+                mac_tailscale("down")
         for v in (VERSIONS if rnd % 2 else VERSIONS[::-1]):
             for n in (1, 4):
                 for d in (("down", "up") if rnd % 2 else ("up", "down")):
