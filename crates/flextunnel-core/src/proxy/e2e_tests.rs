@@ -30,7 +30,7 @@ use crate::proxy::{
     ForwardManager, ForwardSpec, HeldDestination, LocalListeners, ProxyClient, ProxyServer,
     ProxyServerParams, RoutedSet, ServerRoutes, server_routes,
 };
-use crate::transport::endpoint::{ClientEndpoint, RelayConfig, server_setup};
+use crate::transport::endpoint::{ClientEndpoint, DirectPaths, RelayConfig, server_setup};
 use crate::transport::{ALPN, build_quic_transport_config};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
@@ -430,6 +430,7 @@ fn destination(name: &str, server_id: EndpointId) -> DestinationConfig {
         server_fingerprint: test_server_fingerprint(),
         client_key: Arc::new(test_client_key().clone()),
         relay: RelayConfig::default(),
+        direct_paths: DirectPaths::default(),
         routed_domains: Vec::new(),
         routed_cidrs: Vec::new(),
         keep_connected: false,
@@ -1952,6 +1953,7 @@ async fn prepared_server_serves_an_authorized_client() {
         relay_urls: Vec::new(),
         relay_auth_token: None,
         relay_quic_addr_discovery: None,
+        direct_paths: DirectPaths::default(),
         host_aliases: HashMap::new(),
         routed_domains: Vec::new(),
         routed_cidrs,
@@ -2522,6 +2524,7 @@ async fn prepared_quick_server_admits_only_the_entered_client() {
         relay_urls: Vec::new(),
         relay_auth_token: None,
         relay_quic_addr_discovery: None,
+        direct_paths: DirectPaths::default(),
         host_aliases: HashMap::new(),
         routed_domains: Vec::new(),
         routed_cidrs,

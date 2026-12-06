@@ -398,6 +398,7 @@ mod tests {
             relay_urls: Vec::new(),
             relay_auth_token: None,
             relay_quic_addr_discovery: true,
+            direct_paths: Default::default(),
             enabled,
         }
     }

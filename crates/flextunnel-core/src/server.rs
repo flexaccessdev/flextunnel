@@ -21,7 +21,7 @@ use crate::lock::InstanceLock;
 use crate::proxy::{ProxyServer, ProxyServerParams, RoutedSet};
 use crate::secret::secret_to_endpoint_id;
 use crate::transport::endpoint::{
-    PendingCloses, RelayConfig, create_server_endpoint, server_setup,
+    DirectPaths, PendingCloses, RelayConfig, create_server_endpoint, server_setup,
 };
 use anyhow::{Context, Result};
 use iroh::endpoint::Builder as EndpointBuilder;
@@ -51,6 +51,8 @@ pub struct ServerOptions {
     /// Whether the custom relays serve QUIC address discovery (custom relays
     /// only); `None` keeps the default, on.
     pub relay_quic_addr_discovery: Option<bool>,
+    /// The direct paths the server's endpoint keeps off.
+    pub direct_paths: DirectPaths,
     /// Server-side host aliases, keys lowercased.
     pub host_aliases: HashMap<String, String>,
     /// The tunnel set; may be empty (the server's own loopback and status
@@ -107,6 +109,7 @@ pub struct PreparedServer {
     fingerprint: crate::auth::Fingerprint,
     server: Arc<ProxyServer>,
     relay_config: RelayConfig,
+    direct_paths: DirectPaths,
 }
 
 /// Validate `opts` and build the server — everything short of binding the
@@ -120,6 +123,7 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         relay_urls,
         relay_auth_token,
         relay_quic_addr_discovery,
+        direct_paths,
         host_aliases,
         routed_domains,
         routed_cidrs,
@@ -179,6 +183,7 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         routed_domains.len(),
         routed_cidrs.len()
     );
+    log::info!("Connections: {direct_paths}");
     let server = ProxyServer::new(ProxyServerParams {
         own_id,
         server_key: auth_key,
@@ -196,6 +201,7 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         fingerprint,
         server,
         relay_config,
+        direct_paths,
     })
 }
 
@@ -229,9 +235,11 @@ impl PreparedServer {
     /// On success the server keeps it, and [`RunningServer::close`] drains it.
     pub async fn bind(self, closes: PendingCloses) -> Result<RunningServer> {
         let CreatedEndpoint { endpoint, relays } =
-            create_server_endpoint(&self.relay_config, &closes, |base| self.endpoint_on(base))
-                .await
-                .context("Failed to create iroh endpoint")?;
+            create_server_endpoint(&self.relay_config, &self.direct_paths, &closes, |base| {
+                self.endpoint_on(base)
+            })
+            .await
+            .context("Failed to create iroh endpoint")?;
         log::info!("flextunnel server Node ID: {}", endpoint.id());
         log::info!("flextunnel server key fingerprint: {}", self.fingerprint);
         Ok(RunningServer {
@@ -353,6 +361,7 @@ mod tests {
             relay_urls: Vec::new(),
             relay_auth_token: None,
             relay_quic_addr_discovery: None,
+            direct_paths: DirectPaths::default(),
             host_aliases: HashMap::new(),
             routed_domains: vec!["*".into()],
             routed_cidrs: Vec::new(),

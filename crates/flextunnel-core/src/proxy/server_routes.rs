@@ -18,7 +18,7 @@ use super::routed_set::{Coverage, RoutedSet, Rule};
 use super::status_page::{CONTENT_TYPE_JSON, STATUS_JSON_PATH, StatusFormat};
 use crate::auth::{ClientKey, Fingerprint};
 use crate::error::{ProxyError, ProxyResult};
-use crate::transport::endpoint::{PendingCloses, RelayConfig, create_client_endpoint};
+use crate::transport::endpoint::{DirectPaths, PendingCloses, RelayConfig, create_client_endpoint};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointId};
 use rand::RngExt;
@@ -89,10 +89,11 @@ pub fn fetch_server_routes(
     server_fingerprint: Fingerprint,
     key: ClientKey,
     relay: RelayConfig,
+    direct_paths: DirectPaths,
 ) -> oneshot::Receiver<ProxyResult<ServerRoutes>> {
     on_own_thread(thread_name, move |answer| async move {
         let closes = PendingCloses::new();
-        let endpoint = create_client_endpoint(&relay, &closes).await;
+        let endpoint = create_client_endpoint(&relay, &direct_paths, &closes).await;
         let routes = match &endpoint {
             Ok(endpoint) => {
                 fetch_over(

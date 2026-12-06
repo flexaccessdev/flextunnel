@@ -11,6 +11,7 @@
 //! dots come from it.
 
 use crate::config::ServerConfig;
+use anyhow::Context as _;
 use flextunnel_core::server::{self, ServerOptions};
 use flextunnel_core::transport::endpoint::PendingCloses;
 use std::collections::HashMap;
@@ -147,6 +148,10 @@ fn options(server: &ServerConfig) -> anyhow::Result<ServerOptions> {
         relay_quic_addr_discovery: crate::config::relay_quic_addr_discovery_setting(
             server.relay_quic_addr_discovery,
         ),
+        direct_paths: server
+            .direct_paths
+            .resolve()
+            .context("Invalid excluded networks")?,
         host_aliases: HashMap::new(),
         routed_domains: server.routed_domains.clone(),
         routed_cidrs: server.routed_cidrs.clone(),
@@ -345,6 +350,7 @@ mod tests {
             relay_urls: Vec::new(),
             relay_auth_token: None,
             relay_quic_addr_discovery: true,
+            direct_paths: Default::default(),
             enabled: true,
         }
     }
@@ -374,6 +380,17 @@ mod tests {
         discovery_off.relay_quic_addr_discovery = false;
         let opts = options(&discovery_off).unwrap();
         assert_eq!(opts.relay_quic_addr_discovery, Some(false));
+        // The direct paths kept off are the server's own, and a network that
+        // does not parse (a hand-edited file) stops the start.
+        assert_eq!(opts.direct_paths, Default::default());
+        let mut vpn_allowed = discovery_off;
+        vpn_allowed.direct_paths.exclude_vpn_paths = false;
+        vpn_allowed.direct_paths.exclude_direct_paths = vec!["10.147.0.0/16".into()];
+        let opts = options(&vpn_allowed).unwrap();
+        assert!(!opts.direct_paths.excludes_vpn());
+        assert_eq!(opts.direct_paths.excluded_networks().len(), 1);
+        vpn_allowed.direct_paths.exclude_direct_paths = vec!["zt0".into()];
+        assert!(options(&vpn_allowed).is_err());
     }
 
     #[test]

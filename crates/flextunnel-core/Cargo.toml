@@ -18,6 +18,7 @@ dirs.workspace = true
 env_logger.workspace = true
 flexaccess-iroh.workspace = true
 futures.workspace = true
+ipnet.workspace = true
 ipnetwork.workspace = true
 iroh.workspace = true
 log.workspace = true

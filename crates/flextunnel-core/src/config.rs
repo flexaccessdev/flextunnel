@@ -45,6 +45,16 @@ pub struct ServerConfig {
     /// start can wait out its 3 s probe timeout. Only valid with custom
     /// `relay_urls`.
     pub relay_quic_addr_discovery: Option<bool>,
+    /// Keep the tunnel off direct paths that run through another VPN this
+    /// machine is on (default: on). Such a path is detected by its interface:
+    /// a tunnel interface (WireGuard, Tailscale, OpenVPN in tun mode, IPsec),
+    /// other than the one the default route goes through. `false` allows
+    /// them, for a peer that is only reachable through the VPN.
+    pub exclude_vpn_paths: Option<bool>,
+    /// Networks (CIDR, or a bare IP) whose direct paths the tunnel is kept
+    /// off, for what `exclude_vpn_paths` cannot detect: a VPN with an
+    /// Ethernet-like interface, such as ZeroTier or OpenVPN in tap mode.
+    pub exclude_direct_paths: Option<Vec<String>>,
     /// Hostname aliases resolved on the server side: a requested host that
     /// matches a key is rewritten to its value (an IP or another hostname on the
     /// server's network) before connecting. Keeps the requested port. Lets a
@@ -185,6 +195,16 @@ pub struct ClientConfig {
     /// start can wait out its 3 s probe timeout. Only valid with custom
     /// `relay_urls`.
     pub relay_quic_addr_discovery: Option<bool>,
+    /// Keep the tunnel off direct paths that run through another VPN this
+    /// machine is on (default: on). Such a path is detected by its interface:
+    /// a tunnel interface (WireGuard, Tailscale, OpenVPN in tun mode, IPsec),
+    /// other than the one the default route goes through. `false` allows
+    /// them, for a peer that is only reachable through the VPN.
+    pub exclude_vpn_paths: Option<bool>,
+    /// Networks (CIDR, or a bare IP) whose direct paths the tunnel is kept
+    /// off, whichever destination it is for, for what `exclude_vpn_paths` cannot detect: a VPN with an
+    /// Ethernet-like interface, such as ZeroTier or OpenVPN in tap mode.
+    pub exclude_direct_paths: Option<Vec<String>>,
     /// Close a destination's connection after this many seconds with no
     /// stream open on it (default [`DEFAULT_IDLE_TIMEOUT`]); `0` never closes
     /// one for idleness. Connections are opened on first use either way.
@@ -209,6 +229,12 @@ pub struct ResolvedServer {
     /// Whether the custom relays serve QUIC address discovery (custom relays
     /// only); `None` keeps the default, on.
     pub relay_quic_addr_discovery: Option<bool>,
+    /// Whether direct paths through another VPN are kept off; `None` keeps
+    /// the default, on.
+    pub exclude_vpn_paths: Option<bool>,
+    /// Networks whose direct paths are kept off (parsed into a
+    /// [`DirectPaths`](crate::transport::endpoint::DirectPaths) at startup).
+    pub exclude_direct_paths: Vec<String>,
     /// Server-side host aliases, keys lowercased for case-insensitive matching.
     pub host_aliases: HashMap<String, String>,
     /// Raw routed-set entries (parsed into a `RoutedSet` at startup).
@@ -238,6 +264,12 @@ pub struct ResolvedClient {
     /// keeps the default, on. Like the token it goes with the default relays
     /// only: a destination that names its own `relay_urls` has its own.
     pub relay_quic_addr_discovery: Option<bool>,
+    /// Whether direct paths through another VPN are kept off; `None` keeps
+    /// the default, on.
+    pub exclude_vpn_paths: Option<bool>,
+    /// Networks whose direct paths are kept off (parsed into a
+    /// [`DirectPaths`](crate::transport::endpoint::DirectPaths) at startup).
+    pub exclude_direct_paths: Vec<String>,
     /// `None`: never close a connection for idleness.
     pub idle_timeout: Option<Duration>,
     /// Declared destinations, in config order (validated by
@@ -258,7 +290,7 @@ impl ResolvedClient {
     /// client is built from the result.
     pub fn proxy_config(&self) -> Result<crate::proxy::ClientConfig> {
         use crate::proxy::DestinationConfig;
-        use crate::transport::endpoint::RelayConfig;
+        use crate::transport::endpoint::{DirectPaths, RelayConfig};
 
         if self.destinations.is_empty() {
             anyhow::bail!(
@@ -279,6 +311,9 @@ impl ResolvedClient {
             self.relay_quic_addr_discovery,
         )
         .context("Invalid top-level relay settings")?;
+        let direct_paths =
+            DirectPaths::from_settings(self.exclude_vpn_paths, &self.exclude_direct_paths)
+                .context("Invalid exclude_direct_paths")?;
         // The default credential is loaded once, and only if some destination
         // actually falls back to it.
         let mut default_key: Option<Arc<crate::auth::ClientKey>> = None;
@@ -348,6 +383,7 @@ impl ResolvedClient {
                 server_fingerprint,
                 client_key: key,
                 relay,
+                direct_paths: direct_paths.clone(),
                 routed_domains: entry.routed_domains.clone(),
                 routed_cidrs: entry.routed_cidrs.clone(),
                 keep_connected: false,
@@ -519,6 +555,11 @@ pub fn resolve_server(cli: ServerConfig, file: Option<ServerConfig>) -> Result<R
         relay_quic_addr_discovery: cli
             .relay_quic_addr_discovery
             .or(file.relay_quic_addr_discovery),
+        exclude_vpn_paths: cli.exclude_vpn_paths.or(file.exclude_vpn_paths),
+        exclude_direct_paths: cli
+            .exclude_direct_paths
+            .or(file.exclude_direct_paths)
+            .unwrap_or_default(),
         host_aliases,
         routed_domains: cli
             .routed_domains
@@ -608,6 +649,11 @@ pub fn resolve_client(cli: ClientConfig, file: Option<ClientConfig>) -> Resolved
         relay_quic_addr_discovery: cli
             .relay_quic_addr_discovery
             .or(file.relay_quic_addr_discovery),
+        exclude_vpn_paths: cli.exclude_vpn_paths.or(file.exclude_vpn_paths),
+        exclude_direct_paths: cli
+            .exclude_direct_paths
+            .or(file.exclude_direct_paths)
+            .unwrap_or_default(),
         idle_timeout,
         destinations,
         forwards: cli.forwards.or(file.forwards).unwrap_or_default(),
@@ -727,6 +773,8 @@ mod tests {
             relay_urls: Vec::new(),
             relay_auth_token: None,
             relay_quic_addr_discovery: None,
+            exclude_vpn_paths: None,
+            exclude_direct_paths: Vec::new(),
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             destinations,
             forwards: Vec::new(),
@@ -836,6 +884,51 @@ mod tests {
             panic!("expected an error");
         };
         assert!(format!("{err:#}").contains("relay_urls"), "{err:#}");
+    }
+
+    /// Both roles' files take the two direct-path keys, which reach every
+    /// destination of a client; left out, VPN paths are excluded and no
+    /// network is. A malformed entry fails the client's config.
+    #[test]
+    fn direct_path_exclusions_are_parsed_and_reach_every_destination() {
+        let toml = r#"
+            exclude_vpn_paths = false
+            exclude_direct_paths = ["10.147.0.0/16", "fd7a::1"]
+        "#;
+        let server: ServerConfig = toml::from_str(toml).unwrap();
+        let server = resolve_server(ServerConfig::default(), Some(server)).unwrap();
+        assert_eq!(server.exclude_vpn_paths, Some(false));
+        assert_eq!(server.exclude_direct_paths, ["10.147.0.0/16", "fd7a::1"]);
+
+        let client: ClientConfig = toml::from_str(toml).unwrap();
+        let file = resolve_client(ClientConfig::default(), Some(client));
+        let mut resolved = resolved_with(vec![entry("m1", 1), entry("m2", 2)]);
+        resolved.exclude_vpn_paths = file.exclude_vpn_paths;
+        resolved.exclude_direct_paths = file.exclude_direct_paths;
+        let config = resolved.proxy_config().unwrap();
+        for destination in &config.destinations {
+            assert!(!destination.direct_paths.excludes_vpn());
+            let networks: Vec<String> = destination
+                .direct_paths
+                .excluded_networks()
+                .iter()
+                .map(|net| net.to_string())
+                .collect();
+            assert_eq!(networks, ["10.147.0.0/16", "fd7a::1/128"]);
+        }
+
+        let unset = resolved_with(vec![entry("m1", 1)]).proxy_config().unwrap();
+        assert_eq!(unset.destinations[0].direct_paths, Default::default());
+
+        let mut malformed = resolved_with(vec![entry("m1", 1)]);
+        malformed.exclude_direct_paths = vec!["wg0".to_string()];
+        let Err(err) = malformed.proxy_config() else {
+            panic!("expected an error");
+        };
+        assert!(
+            format!("{err:#}").contains("exclude_direct_paths"),
+            "{err:#}"
+        );
     }
 
     /// The top-level relay settings are checked even when no destination

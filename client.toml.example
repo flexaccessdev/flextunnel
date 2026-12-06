@@ -61,6 +61,24 @@ auth_key_file = "~/.config/flextunnel/client.key"
 # setting). Local to this client: it need not match the server's.
 # relay_quic_addr_discovery = false
 
+# Keep the tunnel off direct paths that run through another VPN this machine
+# is on (default: true). With this client and a server on the same WireGuard or
+# Tailscale network, the path through it works and often looks the fastest, so
+# the tunnel would otherwise run inside that VPN. Kept off it, the connection
+# takes another direct path, or the relay when there is none. A VPN path is
+# one through a tunnel interface (WireGuard, Tailscale, OpenVPN in tun mode,
+# IPsec); the interface the default route goes through is never kept off, so a
+# full-tunnel VPN changes nothing. Set false when a server is reachable
+# only through the VPN and a direct path through it is wanted. Local to this
+# client: each end keeps off its own VPN paths, whatever the other says.
+# exclude_vpn_paths = false
+
+# Networks (CIDR) or IP addresses whose direct paths are kept off as well, for
+# a VPN the detection above does not see: one with an Ethernet-like interface,
+# such as ZeroTier or OpenVPN in tap mode. A path is in a network when either
+# of its two addresses is. Both settings go for every destination.
+# exclude_direct_paths = ["10.147.0.0/16"]
+
 # How long a destination's connection is kept with nothing using it, in
 # seconds. Default: 300, at most 31536000 (one year). `0` never closes an idle
 # connection (it is still only opened on first use). A connection with an open stream — an ssh session, a

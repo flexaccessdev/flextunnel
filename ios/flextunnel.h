@@ -100,7 +100,9 @@ int flextunnel_client_public_key(const char *secret_key, char *out_buf, size_t o
  * config_json : NUL-terminated UTF-8 JSON, e.g.
  *   {"auth_key":"mldsa87-sec:...","socks_port":0,
  *    "relay_urls":[],"relay_auth_token":null,
- *    "relay_quic_addr_discovery":null,"idle_timeout_secs":300,
+ *    "relay_quic_addr_discovery":null,
+ *    "exclude_vpn_paths":null,"exclude_direct_paths":[],
+ *    "idle_timeout_secs":300,
  *    "destinations":[
  *      {"name":"machine1","server_node_id":"<id>",
  *       "server_fingerprint":"SHA384:...",
@@ -119,6 +121,13 @@ int flextunnel_client_public_key(const char *secret_key, char *out_buf, size_t o
  *   do; false is for relays behind a Cloudflare Tunnel or another HTTP-only
  *   front, which otherwise delay each start by up to 3 s. It is only valid
  *   with custom relay_urls.
+ *   exclude_vpn_paths is optional: whether every destination's connection is
+ *   kept off direct paths through the device's other VPNs (tunnel interfaces
+ *   other than the one the default route goes through). Omitted or null means
+ *   it is; false allows them, for a server reachable only through a VPN.
+ *   exclude_direct_paths is optional: networks (CIDR) or IP addresses whose
+ *   direct paths are kept off as well, for a VPN the detection misses. A
+ *   connection kept off its only direct path uses the relay.
  *   idle_timeout_secs is optional: how long a destination's connection is kept
  *   with no stream open on it. Omitted means 300; 0 means never close one for
  *   idleness.
@@ -160,8 +169,10 @@ FlextunnelHandle *flextunnel_start(const char *config_json, char *out_buf, size_
  *   {"auth_key":"mldsa87-sec:...","server_node_id":"<id>",
  *    "server_fingerprint":"SHA384:...",
  *    "relay_urls":[],"relay_auth_token":null,
- *    "relay_quic_addr_discovery":null}
- *   relay_urls, relay_auth_token and relay_quic_addr_discovery are optional,
+ *    "relay_quic_addr_discovery":null,
+ *    "exclude_vpn_paths":null,"exclude_direct_paths":[]}
+ *   relay_urls, relay_auth_token, relay_quic_addr_discovery,
+ *   exclude_vpn_paths and exclude_direct_paths are optional,
  *   with the rules they have in flextunnel_start. The server must prove the
  *   key with that fingerprint, as for a destination, and must already
  *   authorize the client key's public half.

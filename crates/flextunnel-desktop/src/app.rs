@@ -17,7 +17,7 @@
 use crate::autostart;
 use crate::config::{
     self, AuthKey, AuthorizedClient, ClientSettings, DEFAULT_HTTP_PORT, DEFAULT_SOCKS_PORT,
-    Destination, Portable, ServerConfig,
+    Destination, DirectPathSettings, Portable, ServerConfig,
 };
 use crate::icon;
 use crate::logging;
@@ -141,6 +141,12 @@ pub enum Message {
     HttpPortChanged(String),
     ProxyFormSave,
     ProxyFormCancel,
+    /// Open the client pane's direct-paths form.
+    EditDirectPaths,
+    ExcludeVpnPathsToggled(bool),
+    ExcludeDirectPathsChanged(String),
+    DirectPathsFormSave,
+    DirectPathsFormCancel,
     ExportClient,
     ImportClient,
     ExportPicked(Option<std::path::PathBuf>),
@@ -219,6 +225,8 @@ pub enum Message {
     ServerRelayUrlsChanged(String),
     ServerRelayAuthTokenChanged(String),
     ServerRelayQuicAddrDiscoveryToggled(bool),
+    ServerExcludeVpnPathsToggled(bool),
+    ServerExcludeDirectPathsChanged(String),
     ServerFormSave,
     ServerFormCancel,
     // Authorized clients (the server pane)
@@ -628,7 +636,11 @@ impl DestinationForm {
     /// picked key and the relays, as the form has them now — or what is still
     /// missing. The name and the routed fields play no part: asking is how the
     /// latter get filled.
-    pub fn routes_query(&self, keys: &[AuthKey]) -> Result<RoutesQuery, String> {
+    pub fn routes_query(
+        &self,
+        keys: &[AuthKey],
+        direct_paths: &DirectPathSettings,
+    ) -> Result<RoutesQuery, String> {
         let server_id = self
             .server_node_id
             .trim()
@@ -651,11 +663,15 @@ impl DestinationForm {
             )),
         )
         .map_err(|e| format!("{e:#}"))?;
+        let direct_paths = direct_paths
+            .resolve()
+            .map_err(|e| format!("Invalid excluded networks: {e:#}"))?;
         Ok(RoutesQuery {
             server_id,
             server_fingerprint,
             key,
             relay,
+            direct_paths,
         })
     }
 
@@ -931,6 +947,36 @@ impl ProxyForm {
     }
 }
 
+/// Editable buffers for a role's direct-path exclusions: the client pane's
+/// inline form, and part of the server's settings form.
+pub struct DirectPathsForm {
+    pub exclude_vpn_paths: bool,
+    /// The excluded networks, comma-separated.
+    pub exclude_direct_paths: String,
+}
+
+impl DirectPathsForm {
+    fn edit(settings: &DirectPathSettings) -> Self {
+        Self {
+            exclude_vpn_paths: settings.exclude_vpn_paths,
+            exclude_direct_paths: settings.exclude_direct_paths.join(", "),
+        }
+    }
+
+    /// The settings this form gives, each network checked as the core will
+    /// read it.
+    pub fn validate(&self) -> Result<DirectPathSettings, String> {
+        let settings = DirectPathSettings {
+            exclude_vpn_paths: self.exclude_vpn_paths,
+            exclude_direct_paths: split_list(&self.exclude_direct_paths),
+        };
+        settings
+            .resolve()
+            .map_err(|e| format!("Excluded networks: {e:#}"))?;
+        Ok(settings)
+    }
+}
+
 /// Editable buffers for one shared auth key (the Keys pane's add/edit form).
 /// `editing_id` is `None` when adding.
 #[derive(Default)]
@@ -1158,10 +1204,12 @@ pub struct ServerForm {
     /// Whether the custom relays serve QUIC address discovery, as
     /// [`DestinationForm::relay_quic_addr_discovery`].
     pub relay_quic_addr_discovery: bool,
+    /// The direct paths the server keeps off.
+    pub direct_paths: DirectPathsForm,
 }
 
 /// An empty form: QUIC address discovery is on, as it is for relays that say
-/// nothing of it.
+/// nothing of it, and so is keeping off VPN paths.
 impl Default for ServerForm {
     fn default() -> Self {
         Self {
@@ -1172,6 +1220,7 @@ impl Default for ServerForm {
             relay_urls: String::new(),
             relay_auth_token: String::new(),
             relay_quic_addr_discovery: true,
+            direct_paths: DirectPathsForm::edit(&DirectPathSettings::default()),
         }
     }
 }
@@ -1194,6 +1243,7 @@ impl ServerForm {
             relay_urls: server.relay_urls.join(", "),
             relay_auth_token: server.relay_auth_token.clone().unwrap_or_default(),
             relay_quic_addr_discovery: server.relay_quic_addr_discovery,
+            direct_paths: DirectPathsForm::edit(&server.direct_paths),
         }
     }
 
@@ -1244,6 +1294,7 @@ impl ServerForm {
             relay_auth_token.clone(),
             relay_quic_addr_discovery,
         )?;
+        let direct_paths = self.direct_paths.validate()?;
         Ok(ServerConfig {
             endpoint_id,
             secret,
@@ -1255,6 +1306,7 @@ impl ServerForm {
             relay_urls,
             relay_auth_token,
             relay_quic_addr_discovery,
+            direct_paths,
             enabled,
         })
     }
@@ -1454,6 +1506,8 @@ pub struct App {
     routes_fetch_seq: u64,
     /// The client pane's open proxy-ports form.
     pub proxy_form: Option<ProxyForm>,
+    /// The client pane's open direct-paths form.
+    pub direct_paths_form: Option<DirectPathsForm>,
     /// The Keys pane's open add/edit form.
     pub key_form: Option<KeyForm>,
     /// The open server setup/settings form (replaces the detail pane, like
@@ -1572,6 +1626,7 @@ impl App {
             destination_form: None,
             routes_fetch_seq: 0,
             proxy_form: None,
+            direct_paths_form: None,
             key_form: None,
             server_form: None,
             client_form: None,
@@ -1779,6 +1834,7 @@ impl App {
             Message::SetClientEnabled(enabled) => self.set_client_enabled(enabled),
             Message::EditProxies => {
                 self.forward_form = None;
+                self.direct_paths_form = None;
                 self.notice = None;
                 self.proxy_form = Some(ProxyForm::edit(&self.client));
                 Task::none()
@@ -1813,6 +1869,33 @@ impl App {
             }
             Message::ProxyFormCancel => {
                 self.proxy_form = None;
+                Task::none()
+            }
+            Message::EditDirectPaths => {
+                self.forward_form = None;
+                self.proxy_form = None;
+                self.notice = None;
+                self.direct_paths_form = Some(DirectPathsForm::edit(&self.client.direct_paths));
+                Task::none()
+            }
+            Message::ExcludeVpnPathsToggled(value) => {
+                if let Some(form) = &mut self.direct_paths_form {
+                    form.exclude_vpn_paths = value;
+                }
+                Task::none()
+            }
+            Message::ExcludeDirectPathsChanged(value) => {
+                if let Some(form) = &mut self.direct_paths_form {
+                    form.exclude_direct_paths = value;
+                }
+                Task::none()
+            }
+            Message::DirectPathsFormSave => {
+                self.save_direct_paths_form();
+                Task::none()
+            }
+            Message::DirectPathsFormCancel => {
+                self.direct_paths_form = None;
                 Task::none()
             }
             Message::ExportClient => Task::perform(
@@ -2017,12 +2100,14 @@ impl App {
             }
             Message::AddForward => {
                 self.proxy_form = None;
+                self.direct_paths_form = None;
                 self.forward_form = Some(ForwardForm::add());
                 Task::none()
             }
             Message::EditForward(forward_id) => {
                 if let Some(forward) = self.client.forwards.iter().find(|f| f.id == forward_id) {
                     self.proxy_form = None;
+                    self.direct_paths_form = None;
                     self.forward_form = Some(ForwardForm::edit(forward));
                 }
                 Task::none()
@@ -2163,6 +2248,18 @@ impl App {
             Message::ServerRelayQuicAddrDiscoveryToggled(value) => {
                 if let Some(form) = &mut self.server_form {
                     form.relay_quic_addr_discovery = value;
+                }
+                Task::none()
+            }
+            Message::ServerExcludeVpnPathsToggled(value) => {
+                if let Some(form) = &mut self.server_form {
+                    form.direct_paths.exclude_vpn_paths = value;
+                }
+                Task::none()
+            }
+            Message::ServerExcludeDirectPathsChanged(value) => {
+                if let Some(form) = &mut self.server_form {
+                    form.direct_paths.exclude_direct_paths = value;
                 }
                 Task::none()
             }
@@ -2495,6 +2592,7 @@ impl App {
     fn close_forms(&mut self) {
         self.destination_form = None;
         self.proxy_form = None;
+        self.direct_paths_form = None;
         self.key_form = None;
         self.server_form = None;
         self.client_form = None;
@@ -2977,7 +3075,7 @@ impl App {
         }
         // The view disables the button until there is enough to ask with;
         // this is the backstop.
-        let query = match form.routes_query(&self.keys) {
+        let query = match form.routes_query(&self.keys, &self.client.direct_paths) {
             Ok(query) => query,
             Err(missing) => {
                 form.routes_fetch = RoutesFetch::Failed(missing);
@@ -2990,6 +3088,30 @@ impl App {
         Task::perform(tunnel::fetch_server_routes(query), move |fetched| {
             Message::ServerRoutesFetched(id, fetched)
         })
+    }
+
+    /// Save the client's direct-path exclusions. They are part of every
+    /// destination's connection, so a running client takes them by connecting
+    /// its destinations again.
+    fn save_direct_paths_form(&mut self) {
+        let Some(form) = &self.direct_paths_form else {
+            return;
+        };
+        let Ok(direct_paths) = form.validate() else {
+            return;
+        };
+        let previous = std::mem::replace(&mut self.client.direct_paths, direct_paths);
+        self.notice = None;
+        // Not on disk, not applied: the form stays open for another try.
+        if !self.persist_store() {
+            self.client.direct_paths = previous;
+            return;
+        }
+        self.direct_paths_form = None;
+        self.apply_client();
+        if self.notice.is_none() {
+            self.notice = Some("Saved.".into());
+        }
     }
 
     fn save_proxy_form(&mut self) {
@@ -3400,6 +3522,7 @@ mod tests {
             enabled: true,
             socks_port: Some(socks_port),
             http_port: None,
+            direct_paths: DirectPathSettings::default(),
             destinations: vec![existing_destination("p1")],
             forwards,
         }
@@ -3917,7 +4040,9 @@ mod tests {
             ..valid_form()
         };
 
-        let query = form().routes_query(&keys).unwrap_or_else(|e| panic!("{e}"));
+        let query = form()
+            .routes_query(&keys, &DirectPathSettings::default())
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(query.server_id.to_string(), node_id("form"));
         assert_eq!(
             query.server_fingerprint.to_string(),
@@ -3931,11 +4056,13 @@ mod tests {
             ..form()
         };
         let query = unticked
-            .routes_query(&keys)
+            .routes_query(&keys, &DirectPathSettings::default())
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(query.relay.quic_addr_discovery(), Some(false));
 
-        let missing = |form: DestinationForm, keys: &[AuthKey]| match form.routes_query(keys) {
+        let missing = |form: DestinationForm, keys: &[AuthKey]| match form
+            .routes_query(keys, &DirectPathSettings::default())
+        {
             Ok(_) => panic!("expected the query to be refused"),
             Err(missing) => missing,
         };
@@ -3957,7 +4084,14 @@ mod tests {
         assert!(missing(form(), &test_keys()).contains("not usable"));
         let mut bad_relay = form();
         bad_relay.relay_urls = "not a url".into();
-        assert!(form().routes_query(&keys).is_ok() && bad_relay.routes_query(&keys).is_err());
+        assert!(
+            form()
+                .routes_query(&keys, &DirectPathSettings::default())
+                .is_ok()
+                && bad_relay
+                    .routes_query(&keys, &DirectPathSettings::default())
+                    .is_err()
+        );
     }
 
     /// The form shows where its routes — typed, or filled from the server —
@@ -4401,6 +4535,55 @@ mod tests {
         assert!(!ServerForm::edit(&server).relay_quic_addr_discovery);
         form.relay_urls = String::new();
         assert!(form.validate(None).unwrap().relay_quic_addr_discovery);
+    }
+
+    /// The direct-paths form gives back what it was opened on, takes a list
+    /// of networks and addresses, and refuses what is neither.
+    #[test]
+    fn direct_paths_form_validates_its_networks() {
+        let fresh = DirectPathsForm::edit(&DirectPathSettings::default());
+        assert!(fresh.exclude_vpn_paths && fresh.exclude_direct_paths.is_empty());
+        assert_eq!(fresh.validate().unwrap(), DirectPathSettings::default());
+
+        let form = DirectPathsForm {
+            exclude_vpn_paths: false,
+            exclude_direct_paths: " 10.147.0.0/16 , fd7a::1,".into(),
+        };
+        let settings = form.validate().unwrap();
+        assert!(!settings.exclude_vpn_paths);
+        assert_eq!(settings.exclude_direct_paths, ["10.147.0.0/16", "fd7a::1"]);
+        assert_eq!(
+            DirectPathsForm::edit(&settings).exclude_direct_paths,
+            "10.147.0.0/16, fd7a::1"
+        );
+
+        let bad = DirectPathsForm {
+            exclude_vpn_paths: true,
+            exclude_direct_paths: "zt0".into(),
+        };
+        let message = bad.validate().unwrap_err();
+        assert!(message.contains("\"zt0\""), "{message}");
+    }
+
+    /// The server form stores its direct paths, and does not save a network
+    /// that is not one.
+    #[test]
+    fn server_form_stores_its_direct_paths() {
+        let mut form = valid_server_form();
+        assert_eq!(
+            form.validate(None).unwrap().direct_paths,
+            DirectPathSettings::default()
+        );
+        form.direct_paths.exclude_vpn_paths = false;
+        form.direct_paths.exclude_direct_paths = "10.147.0.0/16".into();
+        let server = form.validate(None).unwrap();
+        assert!(!server.direct_paths.exclude_vpn_paths);
+        assert_eq!(server.direct_paths.exclude_direct_paths, ["10.147.0.0/16"]);
+        let reopened = ServerForm::edit(&server);
+        assert!(!reopened.direct_paths.exclude_vpn_paths);
+        assert_eq!(reopened.direct_paths.exclude_direct_paths, "10.147.0.0/16");
+        form.direct_paths.exclude_direct_paths = "zt0".into();
+        assert!(form.validate(None).is_err());
     }
 
     #[test]

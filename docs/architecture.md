@@ -49,7 +49,7 @@ Core paths below are relative to `crates/flextunnel-core/src/`.
 | `auth.rs`, `secret.rs` | Flextunnel auth context, the two session proofs and identity-key commands; key parsing and the proof primitives come from `flexaccess-iroh` (which re-exports `flexaccess-keys`) |
 | `blocklist.rs`, `error.rs` | Persisted duplicate-id records and recoverable/permanent errors |
 | `transport/mod.rs` | Flextunnel ALPN, QUIC tuning and heartbeat timing |
-| `transport/endpoint.rs` | Server endpoint setup and rebuildable `ClientEndpoint`, using the shared endpoint builder |
+| `transport/endpoint.rs` | Server endpoint setup and rebuildable `ClientEndpoint`, using the shared endpoint builder; the direct paths kept off (`DirectPaths`) |
 | `transport/paths.rs` | Direct/relay path snapshots and on-demand relay health checks |
 | `proxy/signaling.rs` | Handshakes, control frames, stream-request codec and reply codes |
 | `proxy/client.rs` | Local proxy listeners, request routing, the `TunnelDialer` for forwards and `nc`, heartbeats |
@@ -447,6 +447,57 @@ path or a foreground transition resets the delay for an immediate attempt.
 Status displays read each destination's state, uptime, open streams, waiting
 requests, failed attempts, last error and next attempt time through
 `ProxyClient::status`, which never causes a connection.
+
+## Direct paths kept off
+
+An iroh endpoint offers every address of its machine as a direct-path
+candidate, the address of a VPN included. When a client and a server are on
+the same VPN (a WireGuard mesh, Tailscale), the path through it works and
+often has the lowest round trip, so the connection would run inside that VPN:
+its overhead and MTU, and its relay if it uses one. `DirectPaths` in
+`transport/endpoint.rs` keeps each endpoint off such paths. It carries the two
+settings, `exclude_vpn_paths` (on unless set to `false`) and
+`exclude_direct_paths` (networks named by hand), and every endpoint is built
+with it: the server's, each destination's, a rebuilt one, and the one-shot
+endpoint that reads a server's routes.
+
+The mechanism is in the forks, since it has to act before a path exists:
+
+- **netwatch** says which interfaces are layer-3 tunnels
+  (`Interface::is_tunnel`). Linux and Android: the point-to-point flag or a
+  tunnel or PPP link type, leaving out the mobile-data and CLAT interfaces.
+  Apple: the `utun`, `ipsec`, `ppp` and `tun` names. Windows: the tunnel, PPP
+  and vendor-virtual (Wintun) adapter types.
+- **iroh** (`socket/path_exclusion.rs`, set by `Builder::exclude_direct_paths`)
+  applies the exclusion in three places. An excluded local address is not among
+  the endpoint's direct addresses, so it is neither published nor offered for
+  hole punching. An excluded remote address is not sent to before a path
+  exists. An open path that is excluded is never selected, does not count as
+  the direct path a connection wants, and is closed by the client once the
+  connection has its selected path; the selected path is looked at again on a
+  network change and on the periodic check, so a VPN that comes up later is
+  left too.
+- **noq** leaves excluded remote addresses out of NAT traversal on both sides
+  (`EndpointConfig::nat_traversal_skip`): a client does not probe them, a
+  server does not probe them when a client reaches out, and a client does not
+  answer an off-path probe from one with a probe of its own.
+
+A path is through a tunnel interface when its local address is that
+interface's; for an address not yet sent to, it is the source address the OS
+would pick for it, which covers a remote behind a VPN's subnet route. One
+tunnel interface is always left alone: the one the default route goes through
+(asked of the OS the same way, every five seconds). With a full-tunnel VPN, or
+a PPPoE uplink, everything leaves through that interface, the relay connection
+included, and there is nothing to prefer.
+
+Each endpoint applies its own settings, and they need not match: either end
+keeping off a path is enough for it not to be selected by that end, and the
+relay is never excluded. A connection whose only direct path is excluded stays
+on the relay, which is what a peer reachable only through the VPN gets until
+`exclude_vpn_paths` is turned off for it. What the detection cannot see is a
+VPN with an Ethernet-like interface (ZeroTier, OpenVPN in tap mode), which is
+what `exclude_direct_paths` is for. The data path is not involved: nothing is
+checked per packet.
 
 ## Relay failover (server, custom relays)
 

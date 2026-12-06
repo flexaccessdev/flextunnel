@@ -76,6 +76,14 @@
 //! HTTP-only front, which otherwise delay each start by up to 3 s. Only valid
 //! with custom `relay_urls`.
 //!
+//! `exclude_vpn_paths` and `exclude_direct_paths` are the direct paths every
+//! destination's connection is kept off (see
+//! [`DirectPaths`](flextunnel_core::transport::endpoint::DirectPaths)). The
+//! first keeps it off the device's other VPNs, the one the default route goes
+//! through excepted: absent or `null` means on (the default), `false` allows
+//! them. The second names networks (CIDR) or addresses to keep off as well;
+//! absent means none.
+//!
 //! ```json
 //! {
 //!   "auth_key": "mldsa87-sec:...",
@@ -83,6 +91,8 @@
 //!   "relay_urls": ["https://relay-a.example/", "https://relay-b.example/"],
 //!   "relay_auth_token": null,
 //!   "relay_quic_addr_discovery": null,
+//!   "exclude_vpn_paths": null,
+//!   "exclude_direct_paths": [],
 //!   "idle_timeout_secs": 300,
 //!   "destinations": [
 //!     { "name": "machine1", "server_node_id": "<iroh endpoint id>",
@@ -119,7 +129,7 @@ use flextunnel_core::proxy::{
     ClientConfig, DestinationConfig, ForwardManager, ForwardSpec, ForwardState, LocalListeners,
     ProxyClient,
 };
-use flextunnel_core::transport::endpoint::{RelayConfig, tear_down_runtime};
+use flextunnel_core::transport::endpoint::{DirectPaths, RelayConfig, tear_down_runtime};
 use flextunnel_core::transport::paths::ConnPathKind;
 
 /// The thread a routes request runs on (see
@@ -179,6 +189,12 @@ struct FfiConfig {
     /// none. Absent: they do. Only valid with custom `relay_urls`.
     #[serde(default)]
     relay_quic_addr_discovery: Option<bool>,
+    /// Keep connections off the device's other VPNs. Absent: on.
+    #[serde(default)]
+    exclude_vpn_paths: Option<bool>,
+    /// Networks (CIDR) or addresses whose direct paths are kept off as well.
+    #[serde(default)]
+    exclude_direct_paths: Vec<String>,
     /// Seconds a destination's connection is kept with no stream open on it.
     /// Absent: the default; `0`: never closed for idleness.
     #[serde(default)]
@@ -203,8 +219,8 @@ struct FfiDestination {
     routed_cidrs: Vec<String>,
 }
 
-/// Input of [`flextunnel_fetch_server_routes`]: a server, and the key and
-/// relays a destination for it would use.
+/// Input of [`flextunnel_fetch_server_routes`]: a server, and the key, the
+/// relays and the direct-path exclusions a destination for it would use.
 #[derive(Deserialize)]
 struct FfiRoutesRequest {
     auth_key: String,
@@ -216,6 +232,12 @@ struct FfiRoutesRequest {
     relay_auth_token: Option<String>,
     #[serde(default)]
     relay_quic_addr_discovery: Option<bool>,
+    /// Keep connections off the device's other VPNs. Absent: on.
+    #[serde(default)]
+    exclude_vpn_paths: Option<bool>,
+    /// Networks (CIDR) or addresses whose direct paths are kept off as well.
+    #[serde(default)]
+    exclude_direct_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -448,6 +470,8 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
         cfg.relay_quic_addr_discovery,
     )
     .map_err(|e| format!("invalid relay configuration: {e}"))?;
+    let direct_paths = DirectPaths::from_settings(cfg.exclude_vpn_paths, &cfg.exclude_direct_paths)
+        .map_err(|e| format!("invalid exclude_direct_paths: {e}"))?;
     let client_key = Arc::new(
         flextunnel_core::auth::ClientKey::from_secret_str(cfg.auth_key.trim())
             .map_err(|e| format!("invalid auth key: {e:#}"))?,
@@ -480,6 +504,7 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
             server_fingerprint,
             client_key: client_key.clone(),
             relay: relay.clone(),
+            direct_paths: direct_paths.clone(),
             routed_domains: destination.routed_domains,
             routed_cidrs: destination.routed_cidrs,
             keep_connected: false,
@@ -533,10 +558,12 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
 /// { "auth_key": "mldsa87-sec:...", "server_node_id": "<iroh endpoint id>",
 ///   "server_fingerprint": "SHA384:...",
 ///   "relay_urls": [], "relay_auth_token": null,
-///   "relay_quic_addr_discovery": null }
+///   "relay_quic_addr_discovery": null,
+///   "exclude_vpn_paths": null, "exclude_direct_paths": [] }
 /// ```
 ///
-/// `relay_urls`, `relay_auth_token` and `relay_quic_addr_discovery` are
+/// `relay_urls`, `relay_auth_token`, `relay_quic_addr_discovery`,
+/// `exclude_vpn_paths` and `exclude_direct_paths` are
 /// optional, with the rules they have in a session's config. The server must
 /// prove the key with that fingerprint, as for a destination, and must
 /// already authorize the client key's public half. The server's answer is
@@ -601,6 +628,9 @@ fn fetch_server_routes_inner(json: &str) -> Result<String, String> {
         request.relay_quic_addr_discovery,
     )
     .map_err(|e| format!("invalid relay configuration: {e}"))?;
+    let direct_paths =
+        DirectPaths::from_settings(request.exclude_vpn_paths, &request.exclude_direct_paths)
+            .map_err(|e| format!("invalid exclude_direct_paths: {e}"))?;
     let key = flextunnel_core::auth::ClientKey::from_secret_str(request.auth_key.trim())
         .map_err(|e| format!("invalid auth key: {e:#}"))?;
     let server_id = request
@@ -619,6 +649,7 @@ fn fetch_server_routes_inner(json: &str) -> Result<String, String> {
         server_fingerprint,
         key,
         relay,
+        direct_paths,
     )
     .blocking_recv()
     .map_err(|_| "the routes request could not be started".to_string())?
@@ -1288,6 +1319,51 @@ mod tests {
             };
             assert!(message.contains("invalid relay configuration"), "{message}");
         }
+    }
+
+    /// `exclude_vpn_paths` and `exclude_direct_paths` are taken set or left
+    /// out, and an entry that is neither a network nor an address is refused,
+    /// by a start and by a routes request alike.
+    #[test]
+    fn start_takes_the_direct_path_exclusions() {
+        let key = flextunnel_core::auth::ClientKey::generate().unwrap();
+        let config = |exclude_vpn_paths: Option<bool>, networks: &[&str]| {
+            let mut json = serde_json::json!({
+                "auth_key": key.secret_str(),
+                "exclude_direct_paths": networks,
+                "destinations": [{ "name": "m1", "server_node_id": node_id(1), "server_fingerprint": fingerprint() }],
+            });
+            if let Some(exclude) = exclude_vpn_paths {
+                json["exclude_vpn_paths"] = exclude.into();
+            }
+            json.to_string()
+        };
+        for exclude_vpn_paths in [None, Some(true), Some(false)] {
+            let (handle, _) =
+                start_inner(&config(exclude_vpn_paths, &["10.147.0.0/16", "fd7a::1"]))
+                    .expect("starts");
+            stop_handle(handle);
+        }
+        let Err(message) = start_inner(&config(None, &["zt0"])) else {
+            panic!("an interface name is not a network");
+        };
+        assert!(
+            message.contains("invalid exclude_direct_paths"),
+            "{message}"
+        );
+
+        let request = serde_json::json!({
+            "auth_key": key.secret_str(),
+            "server_node_id": node_id(1),
+            "server_fingerprint": fingerprint(),
+            "exclude_direct_paths": ["zt0"],
+        })
+        .to_string();
+        let message = fetch_server_routes_inner(&request).expect_err("refused before any dial");
+        assert!(
+            message.contains("invalid exclude_direct_paths"),
+            "{message}"
+        );
     }
 
     /// One custom relay starts a session (reduced-redundancy mode).

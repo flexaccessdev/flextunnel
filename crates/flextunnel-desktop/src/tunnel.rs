@@ -20,7 +20,7 @@
 //! ([`crate::server_session`]) is routed through the same supervisor, so one
 //! controller owns both sessions and one shutdown stops them.
 
-use crate::config::{self, AuthKey, ClientSettings, Destination, ServerConfig};
+use crate::config::{self, AuthKey, ClientSettings, Destination, DirectPathSettings, ServerConfig};
 use crate::server_session::{self, ServerCmd, ServerHandle, ServerSnapshot, SharedServerSnapshot};
 use flextunnel_core::config::DEFAULT_IDLE_TIMEOUT;
 use flextunnel_core::error::ProxyError;
@@ -29,7 +29,7 @@ use flextunnel_core::proxy::{
     ClientConfig, DestinationConfig, DestinationStatus, HeldDestination, LocalListeners,
     ProxyClient, ServerRoutes,
 };
-use flextunnel_core::transport::endpoint::{RelayConfig, tear_down_runtime};
+use flextunnel_core::transport::endpoint::{DirectPaths, RelayConfig, tear_down_runtime};
 use flextunnel_core::transport::paths::ConnectionSnapshot;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,11 +99,13 @@ pub struct ClientSnapshot {
 }
 
 /// One destination as a session runs it: its settings plus the secret of the
-/// auth key it references.
+/// auth key it references and the client's direct-path exclusions, which are
+/// every destination's.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DestinationSpec {
     pub destination: Destination,
     pub auth_secret: String,
+    pub direct_paths: DirectPathSettings,
 }
 
 /// What a client session runs with: the proxy ports and the destinations.
@@ -138,6 +140,7 @@ impl ClientSpec {
                 Some(key) => destinations.push(DestinationSpec {
                     destination: destination.clone(),
                     auth_secret: key.secret.clone(),
+                    direct_paths: client.direct_paths.clone(),
                 }),
                 None => held.push(destination.clone()),
             }
@@ -350,6 +353,9 @@ pub struct RoutesQuery {
     pub server_fingerprint: flextunnel_core::auth::Fingerprint,
     pub key: flextunnel_core::auth::ClientKey,
     pub relay: RelayConfig,
+    /// The direct paths the client keeps off, which the question's one
+    /// connection keeps off too.
+    pub direct_paths: DirectPaths,
 }
 
 /// Ask a server what it routes (see
@@ -368,6 +374,7 @@ pub async fn fetch_server_routes(query: RoutesQuery) -> Result<ServerRoutes, Str
         query.server_fingerprint,
         query.key,
         query.relay,
+        query.direct_paths,
     );
     match answer.await {
         Ok(Ok(routes)) => Ok(routes),
@@ -912,6 +919,10 @@ fn destination_config(spec: &DestinationSpec) -> Result<DestinationConfig, Strin
         crate::config::relay_quic_addr_discovery_setting(destination.relay_quic_addr_discovery),
     )
     .map_err(|e| format!("Destination \"{name}\": invalid relay configuration: {e:#}"))?;
+    let direct_paths = spec
+        .direct_paths
+        .resolve()
+        .map_err(|e| format!("Invalid excluded networks: {e:#}"))?;
     let client_key = flextunnel_core::auth::ClientKey::from_secret_str(spec.auth_secret.trim())
         .map_err(|e| format!("Destination \"{name}\": invalid client auth key: {e:#}"))?;
     let server_id = destination
@@ -929,6 +940,7 @@ fn destination_config(spec: &DestinationSpec) -> Result<DestinationConfig, Strin
         server_fingerprint,
         client_key: Arc::new(client_key),
         relay,
+        direct_paths,
         routed_domains: destination.routed_domains.clone(),
         routed_cidrs: destination.routed_cidrs.clone(),
         keep_connected: false,
@@ -1269,6 +1281,9 @@ mod tests {
             .push("*.corp.example".into());
         assert!(ClientSpec::resolve(&routed, &keys) != spec);
         assert!(ClientSpec::resolve(&client, &[key("k1", "rotated")]) != spec);
+        let mut vpn_allowed = client.clone();
+        vpn_allowed.direct_paths.exclude_vpn_paths = false;
+        assert!(ClientSpec::resolve(&vpn_allowed, &keys) != spec);
         assert!(
             ClientSpec::resolve(&client, &[]) != spec,
             "held without its key"
@@ -1280,6 +1295,7 @@ mod tests {
         let spec = |destination: Destination, secret: &str| DestinationSpec {
             destination,
             auth_secret: secret.into(),
+            direct_paths: DirectPathSettings::default(),
         };
         let secret = flextunnel_core::auth::ClientKey::generate()
             .unwrap()
@@ -1321,8 +1337,21 @@ mod tests {
         assert_eq!(config.relay.quic_addr_discovery(), Some(false));
         discovery_off.relay_urls.clear();
         assert!(err(spec(discovery_off, &secret)).contains("invalid relay configuration"));
-        let mut bad_relay = good;
+        let mut bad_relay = good.clone();
         bad_relay.relay_urls = vec!["not a url".into()];
         assert!(err(spec(bad_relay, &secret)).contains("invalid relay configuration"));
+        // The client's direct paths are each destination's; a network that
+        // does not parse (a hand-edited file) cannot be used.
+        assert_eq!(config.direct_paths, DirectPaths::default());
+        let mut excluding = spec(good, &secret);
+        excluding.direct_paths = DirectPathSettings {
+            exclude_vpn_paths: false,
+            exclude_direct_paths: vec!["10.147.0.0/16".into()],
+        };
+        let config = destination_config(&excluding).expect("excluding");
+        assert!(!config.direct_paths.excludes_vpn());
+        assert_eq!(config.direct_paths.excluded_networks().len(), 1);
+        excluding.direct_paths.exclude_direct_paths = vec!["zt0".into()];
+        assert!(err(excluding).contains("Invalid excluded networks"));
     }
 }

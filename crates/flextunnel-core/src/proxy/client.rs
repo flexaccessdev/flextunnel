@@ -1667,7 +1667,7 @@ pub(crate) async fn open_tunnel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::endpoint::RelayConfig;
+    use crate::transport::endpoint::{DirectPaths, RelayConfig};
     use iroh::SecretKey;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpStream;
@@ -1690,6 +1690,7 @@ mod tests {
             server_fingerprint: client_key.public_key().fingerprint(),
             client_key: Arc::new(client_key),
             relay: RelayConfig::default(),
+            direct_paths: DirectPaths::default(),
             routed_domains: domains.iter().map(|s| s.to_string()).collect(),
             routed_cidrs: cidrs.iter().map(|s| s.to_string()).collect(),
             keep_connected: false,

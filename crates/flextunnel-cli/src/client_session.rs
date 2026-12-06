@@ -29,7 +29,7 @@ use flextunnel_core::proxy::{
     ClientConfig, ClientStatus, DestinationConfig, DestinationStatus, LocalListeners, ProxyClient,
     TunnelDialer, reserved,
 };
-use flextunnel_core::transport::endpoint::RelayConfig;
+use flextunnel_core::transport::endpoint::{DirectPaths, RelayConfig};
 use flextunnel_core::transport::paths::{ConnPath, ConnPathKind};
 use flextunnel_core::{app, config};
 
@@ -109,6 +109,10 @@ pub struct QuickSession {
     pub relay_urls: Vec<String>,
     pub relay_auth_token: Option<String>,
     pub relay_quic_addr_discovery: Option<bool>,
+    /// `--exclude-vpn-paths`; `None` keeps the default, on.
+    pub exclude_vpn_paths: Option<bool>,
+    /// The `--exclude-direct-path` entries.
+    pub exclude_direct_paths: Vec<String>,
 }
 
 /// The self-contained `flextunnel client start --quick` session: an ephemeral
@@ -135,6 +139,9 @@ pub async fn run_quick(quick: QuickSession, client_key: ClientKey) -> Result<()>
         quick.relay_quic_addr_discovery,
     )
     .context("Invalid relay configuration")?;
+    let direct_paths =
+        DirectPaths::from_settings(quick.exclude_vpn_paths, &quick.exclude_direct_paths)
+            .context("Invalid --exclude-direct-path")?;
     let client = Arc::new(
         ProxyClient::new(ClientConfig {
             destinations: vec![DestinationConfig {
@@ -143,6 +150,7 @@ pub async fn run_quick(quick: QuickSession, client_key: ClientKey) -> Result<()>
                 server_fingerprint: quick.server_fingerprint,
                 client_key: Arc::new(client_key),
                 relay,
+                direct_paths,
                 routed_domains: vec!["*".to_string()],
                 routed_cidrs: vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
                 keep_connected: true,
@@ -613,6 +621,7 @@ mod tests {
                 server_fingerprint: client_key.public_key().fingerprint(),
                 client_key: client_key.clone(),
                 relay: RelayConfig::default(),
+                direct_paths: DirectPaths::default(),
                 routed_domains: domains.iter().map(|s| s.to_string()).collect(),
                 routed_cidrs: cidrs.iter().map(|s| s.to_string()).collect(),
                 keep_connected: false,
@@ -743,6 +752,7 @@ mod tests {
                 server_fingerprint: client_key.public_key().fingerprint(),
                 client_key: Arc::new(client_key),
                 relay: RelayConfig::default(),
+                direct_paths: DirectPaths::default(),
                 routed_domains: vec!["*.corp.example".to_string()],
                 routed_cidrs: Vec::new(),
                 keep_connected: false,
