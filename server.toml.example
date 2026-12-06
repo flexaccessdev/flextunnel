@@ -24,6 +24,8 @@ auth_key_file = "./server-auth.key"
 # ignored. Clients generate a keypair with `flexaccess-keys generate-auth-key`
 # and you paste its public entry (`flexaccess-keys show-auth-key
 # --private-key-file client.key`) here — the secret never leaves the client.
+# An empty file (or none set) still starts the server, which then refuses
+# every client; restart it after adding keys.
 authorized_keys_file = "./authorized_keys"
 
 # Optional iroh tuning.

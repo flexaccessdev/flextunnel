@@ -639,11 +639,13 @@ fn server_row_status(app: &App, server: &ServerConfig) -> String {
     let snapshot = &app.server_snapshot;
     match snapshot.phase {
         ServerPhase::Stopped if !server.enabled => "disabled".into(),
+        ServerPhase::Running if server.authorized_clients.is_empty() => {
+            "running · needs a client".into()
+        }
         ServerPhase::Running => match snapshot.connected_clients.len() {
             0 => "running · no clients".into(),
             n => format!("running · {n} connected"),
         },
-        ServerPhase::Stopped if server.authorized_clients.is_empty() => "needs a client".into(),
         phase => server_phase_label(phase).into(),
     }
 }
@@ -1056,6 +1058,49 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
                 Message::FormRemoteHostChanged,
             ),
         ),
+    ]
+    .spacing(10);
+    // A destination's loopback name is long and easy to mistype: offer each
+    // destination by its name, the part that tells them apart, and fill the
+    // field above with its loopback name.
+    let choices: Vec<DestinationChoice> = app
+        .client
+        .destinations
+        .iter()
+        .map(|d| DestinationChoice::new(&d.name))
+        .collect();
+    if !choices.is_empty() {
+        let selected = choices
+            .iter()
+            .find(|c| {
+                reserved::loopback_host(&c.name).eq_ignore_ascii_case(form.remote_host.trim())
+            })
+            .cloned();
+        col = col.push(form_row(
+            "",
+            pick_list(choices, selected.clone(), |c: DestinationChoice| {
+                Message::FormRemoteHostChanged(reserved::loopback_host(&c.name))
+            })
+            .placeholder("or a destination's own loopback…")
+            .text_size(12)
+            .padding([3, 8])
+            .style(style::picker)
+            .menu_style(style::picker_menu),
+        ));
+        // A shortened entry can look like another: the picked one in full.
+        if let Some(picked) = selected.filter(|c| c.label != c.name) {
+            col = col.push(form_row(
+                "",
+                text(picked.name)
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .style(style::dim_text)
+                    .wrapping(iced::widget::text::Wrapping::Glyph)
+                    .width(Fill),
+            ));
+        }
+    }
+    col = col.extend([
         form_row(
             "Remote port",
             input("", &form.remote_port, Message::FormRemotePortChanged).width(90),
@@ -1066,8 +1111,7 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
                 .on_toggle(Message::FormEnabledToggled)
                 .style(style::check),
         ),
-    ]
-    .spacing(10);
+    ]);
 
     if let Err(message) = &validated {
         col = col.push(text(message.clone()).size(12).color(AMBER));
@@ -1091,6 +1135,30 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
         .width(Fill)
         .style(style::card)
         .into()
+}
+
+/// A forward form picker entry: a destination, its name shortened in the
+/// middle to fit the picker at the narrowest window, keeping both ends — a
+/// name can be 63 characters, about twice what fits.
+#[derive(Clone, PartialEq, Eq)]
+struct DestinationChoice {
+    name: String,
+    label: String,
+}
+
+impl DestinationChoice {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            label: truncate_middle(name, 36),
+        }
+    }
+}
+
+impl std::fmt::Display for DestinationChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
 }
 
 fn forward_card<'a>(app: &'a App, forward: &'a PortForward) -> Element<'a, Message> {
@@ -1564,38 +1632,16 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
             text(line).size(11).style(style::dim_text).width(Fill),
         ));
     }
-    if let Some(new_name) = &form.new_key_name {
-        // The "New key" prompt replaces the picker and public-key rows while
-        // open, so the form shows exactly one key flow at a time: name the
-        // key, then Create generates the keypair, adds it to the shared list,
-        // and selects it; Cancel returns to the picker.
-        let name_check = crate::app::validate_key_name(new_name, &app.keys, None);
-        card = card.push(form_row(
-            "New key name",
-            row![
-                input("e.g. work laptop", new_name, Message::NewKeyNameChanged).width(240),
-                button(text("Create").size(12).font(semibold()))
-                    .padding([4, 10])
-                    .style(style::primary)
-                    .on_press_maybe(name_check.is_ok().then_some(Message::NewKeyCreate)),
-                button(text("Cancel").size(12))
-                    .padding([4, 10])
-                    .style(style::outlined)
-                    .on_press(Message::NewKeyCancel),
-            ]
-            .spacing(8)
-            .align_y(Center),
-        ));
-        // Only nag once something was typed — an empty prompt just opened.
-        if let Err(message) = &name_check
-            && !new_name.is_empty()
-        {
-            card = card.push(text(message.clone()).size(12).color(AMBER));
-        }
+    if let Some(new_key) = &form.new_key {
+        // The Keys pane's add-key form replaces the picker and public-key rows
+        // while open, so the form shows exactly one key flow at a time: paste
+        // an existing key's secret, or generate one; Save adds it to the
+        // shared list and picks it, Cancel returns to the picker.
+        card = card.push(key_form_view(app, new_key));
     } else {
         // Keys are shared across destinations: pick one from the list
-        // (managed in the Keys pane), or mint a fresh one right here with
-        // "New key…".
+        // (managed in the Keys pane), or add one right here with "Add key…"
+        // — imported or generated, as in the Keys pane.
         let choices: Vec<KeyChoice> = app
             .keys
             .iter()
@@ -1616,10 +1662,10 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
                     })
                     .text_size(13)
                     .width(240),
-                button(text("New key…").size(12))
+                button(text("Add key…").size(12))
                     .padding([4, 10])
                     .style(style::outlined)
-                    .on_press(Message::NewKeyPrompt),
+                    .on_press(Message::DestinationAddKey),
             ]
             .spacing(8)
             .align_y(Center),
@@ -1672,7 +1718,12 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
         button(text("Save").size(13).font(semibold()))
             .padding([6, 16])
             .style(style::primary)
-            .on_press_maybe(validated.is_ok().then_some(Message::DestinationFormSave)),
+            // Not while the inline key form is open: its own Save comes first,
+            // or this one would close the form and drop the key being added.
+            .on_press_maybe(
+                (validated.is_ok() && form.new_key.is_none())
+                    .then_some(Message::DestinationFormSave),
+            ),
         button(text("Cancel").size(13))
             .padding([6, 16])
             .style(style::outlined)
@@ -1685,7 +1736,7 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
     }
     card = card.push(buttons);
 
-    column![
+    let col = column![
         section_label(if form.is_edit() {
             "EDIT DESTINATION"
         } else {
@@ -1708,8 +1759,12 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
         .size(11)
         .style(style::faint_text),
     ]
-    .spacing(10)
-    .into()
+    .spacing(10);
+    // Scrolls: with the inline key form open the form outgrows a small window.
+    scrollable(col.padding([0, 4]))
+        .height(Fill)
+        .spacing(4)
+        .into()
 }
 
 /// Under the routed fields: the button that fills them with what the server
@@ -1777,8 +1832,8 @@ fn server_welcome() -> Element<'static, Message> {
             "2",
             "Authorized clients",
             "Only the devices you authorize can connect: each has an auth key (in the \
-             flextunnel app: Keys), whose public half you add here. The server starts \
-             with the first one.",
+             flextunnel app: Keys), whose public half you add here. The server runs \
+             from the start and refuses everyone until then.",
         ),
         step(
             "3",
@@ -2965,6 +3020,21 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
         form_row("Secret key", secret),
     ]
     .spacing(10);
+    if !form.is_edit() {
+        // Importing is the common case: the key is usually one a server
+        // already authorizes.
+        col = col.push(form_row(
+            "",
+            text(
+                "Paste an existing key's secret (another flextunnel app's Export…, or a \
+                 `flexaccess-keys generate-auth-key` file's mldsa87-sec: line), or Generate \
+                 a new one.",
+            )
+            .size(11)
+            .style(style::faint_text)
+            .width(Fill),
+        ));
+    }
     // The validated key already carries the derived public half; deriving it
     // again is only needed when validation failed for another reason (e.g. a
     // name clash) but the secret itself parses.
@@ -2986,7 +3056,10 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
         ));
     }
 
-    if let Err(message) = &validated {
+    // Only nag once something was typed — a fresh form just opened.
+    if let Err(message) = &validated
+        && !(form.name.is_empty() && form.secret.is_empty())
+    {
         col = col.push(text(message.clone()).size(12).color(AMBER));
     }
     col = col.push(
@@ -3277,6 +3350,19 @@ fn semibold() -> Font {
 mod tests {
     use super::*;
     use crate::config::ClientSettings;
+
+    #[test]
+    fn destination_choices_keep_both_ends() {
+        // The longest names, alike but for the last character, stay apart.
+        let stem = "a".repeat(62);
+        let (one, two) = (
+            DestinationChoice::new(&format!("{stem}1")),
+            DestinationChoice::new(&format!("{stem}2")),
+        );
+        assert!(one.label.chars().count() <= 36);
+        assert_ne!(one.label, two.label);
+        assert_eq!(DestinationChoice::new("nas").label, "nas");
+    }
 
     #[test]
     fn middle_truncation() {

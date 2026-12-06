@@ -482,8 +482,8 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// Why the server cannot start, if it can't: its identity secret or its
     /// authentication key is missing (the keychain entry was lost — import it
-    /// again), or no client is authorized yet (the core refuses a server
-    /// nobody may use).
+    /// again). A server with no authorized client starts, and refuses every
+    /// client until one is authorized.
     pub fn start_blocker(&self) -> Option<&'static str> {
         if self.secret.is_empty() {
             Some(
@@ -495,8 +495,6 @@ impl ServerConfig {
                 "The server has no authentication key — import it, or generate a new one, \
                  under Key fingerprint.",
             )
-        } else if self.authorized_clients.is_empty() {
-            Some("Authorize at least one client to start the server.")
         } else {
             None
         }
@@ -1807,10 +1805,7 @@ mod tests {
         let mut ready = server();
         assert_eq!(ready.start_blocker(), None);
         ready.authorized_clients.clear();
-        assert!(
-            ready.start_blocker().unwrap().contains("Authorize"),
-            "no client"
-        );
+        assert_eq!(ready.start_blocker(), None, "no client yet still starts");
         let mut lost = server();
         lost.secret = String::new();
         assert!(

@@ -50,6 +50,9 @@ fn server_line(server: Option<(&ServerConfig, &ServerSnapshot)>) -> String {
     };
     match snapshot.phase {
         ServerPhase::Stopped if !server.enabled => "Server disabled".into(),
+        ServerPhase::Running if server.authorized_clients.is_empty() => {
+            "Server running · no clients authorized".into()
+        }
         ServerPhase::Running => format!(
             "Server running · {}",
             clients_connected(snapshot.connected_clients.len())
@@ -57,9 +60,6 @@ fn server_line(server: Option<(&ServerConfig, &ServerSnapshot)>) -> String {
         ServerPhase::Starting => "Server starting…".into(),
         ServerPhase::Stopping => "Server stopping…".into(),
         ServerPhase::Failed => "Server failed to start".into(),
-        ServerPhase::Stopped if server.authorized_clients.is_empty() => {
-            "Server stopped · no clients authorized".into()
-        }
         ServerPhase::Stopped => "Server stopped".into(),
     }
 }
@@ -530,12 +530,21 @@ mod tests {
         assert_eq!(server_line(None), "No server set up");
         let on = server(true);
         let stopped = snapshot(ServerPhase::Stopped, 0);
+        assert_eq!(server_line(Some((&on, &stopped))), "Server stopped");
+        // A server with no client authorized runs, refusing every client.
         assert_eq!(
-            server_line(Some((&on, &stopped))),
-            "Server stopped · no clients authorized"
+            server_line(Some((&on, &snapshot(ServerPhase::Running, 0)))),
+            "Server running · no clients authorized"
         );
+        let mut with_client = server(true);
+        with_client
+            .authorized_clients
+            .push(crate::config::AuthorizedClient {
+                name: "laptop".into(),
+                public_key: "mldsa87-pub:0".into(),
+            });
         assert_eq!(
-            server_line(Some((&on, &snapshot(ServerPhase::Running, 1)))),
+            server_line(Some((&with_client, &snapshot(ServerPhase::Running, 1)))),
             "Server running · 1 client connected"
         );
         assert_eq!(
