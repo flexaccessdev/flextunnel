@@ -1,6 +1,7 @@
 //! flextunnel's endpoints: what this program layers onto the shared
 //! [`flexaccess_iroh::endpoint`] builder — its ALPN, the client/server
-//! identity rules, and the client's rebuildable endpoint handle ([`ClientEndpoint`], the reconnect
+//! identity rules, the direct paths it keeps off ([`DirectPaths`]), and the
+//! client's rebuildable endpoint handle ([`ClientEndpoint`], the reconnect
 //! loop's escalation for a wedged endpoint). Relay configuration, the
 //! per-relay startup probe, the bind-and-come-online policy, and the server's
 //! in-place home-relay failover come from the shared crate; the server's
@@ -14,22 +15,151 @@ use flexaccess_iroh::endpoint::{
 pub use flexaccess_iroh::endpoint::{PendingCloses, tear_down_runtime};
 use flexaccess_iroh::relay::online_timeout;
 use futures::future::BoxFuture;
+use ipnet::{IpNet, Ipv4Net};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
-    endpoint::{Builder as EndpointBuilder, Side},
+    endpoint::{Builder as EndpointBuilder, DirectPathExclusion, Side},
 };
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::task::TaskTracker;
 
 pub use flexaccess_iroh::relay::{RELAY_CONNECT_TIMEOUT, RelayConfig};
 
-/// The shared base builder with flextunnel's QUIC transport tuning. Its TLS
+/// The direct paths an endpoint keeps off, so that a tunnel is not carried
+/// inside another VPN the client and the server both happen to be on: the
+/// `exclude_vpn_paths` and `exclude_direct_paths` settings.
+///
+/// An endpoint offers every address of its machine as a direct-path
+/// candidate, a VPN's included. With both ends on the same VPN (Tailscale, a
+/// WireGuard mesh) the path through it works and often has the lowest round
+/// trip, so without this the tunnel runs inside the VPN, with its overhead and
+/// its MTU, when the two could reach each other on a path of their own.
+///
+/// The default keeps off the paths through the machine's VPN interfaces,
+/// which the OS tells apart by interface type; the interface the default
+/// route goes through is left alone, since with a full-tunnel VPN everything
+/// leaves through it, the relay connection too. A VPN with an Ethernet-like
+/// interface (ZeroTier, OpenVPN in tap mode) is not recognized and is named
+/// by its network instead.
+///
+/// It is each endpoint's own: an excluded path's addresses are not offered or
+/// published, not dialed or probed, and never selected. A connection with no
+/// other direct path stays on the relay. The mechanism is the iroh fork's
+/// [`DirectPathExclusion`], which says where it is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectPaths {
+    /// Keep off the paths through VPN interfaces (`exclude_vpn_paths`).
+    exclude_vpn: bool,
+    /// Keep off the paths in these networks (`exclude_direct_paths`).
+    exclude_networks: Vec<IpNet>,
+}
+
+impl Default for DirectPaths {
+    /// VPN paths excluded, no network named: what a config that says nothing
+    /// gets.
+    fn default() -> Self {
+        Self {
+            exclude_vpn: true,
+            exclude_networks: Vec::new(),
+        }
+    }
+}
+
+/// An IPv4-mapped IPv6 network (`::ffff:10.147.0.0/112`) as the IPv4 network
+/// it is. A path's addresses are compared in canonical form, where a mapped
+/// address is an IPv4 one, so the network as written would match none.
+fn canonical_net(net: IpNet) -> IpNet {
+    if let IpNet::V6(v6) = net
+        && v6.prefix_len() >= 96
+        && let Some(v4) = v6.addr().to_ipv4_mapped()
+        && let Ok(v4) = Ipv4Net::new(v4, v6.prefix_len() - 96)
+    {
+        return v4.into();
+    }
+    net
+}
+
+impl DirectPaths {
+    /// From the two settings as a config or a flag gives them:
+    /// `exclude_vpn_paths` (unset means on) and the `exclude_direct_paths`
+    /// entries, each a network in CIDR form or a bare IP address.
+    pub fn from_settings(
+        exclude_vpn_paths: Option<bool>,
+        exclude_direct_paths: &[String],
+    ) -> Result<Self> {
+        let exclude_networks = exclude_direct_paths
+            .iter()
+            .map(|entry| {
+                let entry = entry.trim();
+                entry
+                    .parse::<IpNet>()
+                    .or_else(|_| entry.parse::<IpAddr>().map(IpNet::from))
+                    .map(|net| canonical_net(net).trunc())
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "{entry:?} is not a network such as 10.147.0.0/16, nor an IP address"
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            exclude_vpn: exclude_vpn_paths.unwrap_or(true),
+            exclude_networks,
+        })
+    }
+
+    /// Whether the paths through VPN interfaces are kept off.
+    pub fn excludes_vpn(&self) -> bool {
+        self.exclude_vpn
+    }
+
+    /// The networks whose paths are kept off.
+    pub fn excluded_networks(&self) -> &[IpNet] {
+        &self.exclude_networks
+    }
+
+    fn exclusion(&self) -> DirectPathExclusion {
+        DirectPathExclusion::new()
+            .tunnel_interfaces(self.exclude_vpn)
+            .networks(self.exclude_networks.iter().copied())
+    }
+}
+
+/// What is kept off, as a log line says it at start: it is why a connection
+/// that could be direct through a VPN shows as relayed.
+impl std::fmt::Display for DirectPaths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let networks = self
+            .exclude_networks
+            .iter()
+            .map(IpNet::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        match (self.exclude_vpn, networks.is_empty()) {
+            (true, true) => f.write_str("direct paths through other VPNs are kept off"),
+            (true, false) => write!(
+                f,
+                "direct paths through other VPNs and in {networks} are kept off"
+            ),
+            (false, false) => write!(f, "direct paths in {networks} are kept off"),
+            (false, true) => f.write_str("no direct path is kept off"),
+        }
+    }
+}
+
+/// The shared base builder with flextunnel's QUIC transport tuning and the
+/// direct paths it keeps off. Its TLS
 /// is the shared crate's crypto provider, which requires ML-KEM-1024 of every
 /// connection an endpoint accepts ([`flexaccess_iroh::crypto`]). mDNS
 /// local-network discovery is on (the shared crate's `mdns` feature; compiled
 /// out on iOS by the crate itself).
-fn base_builder(relay_config: &RelayConfig, side: Side) -> Result<EndpointBuilder> {
+fn base_builder(
+    relay_config: &RelayConfig,
+    direct_paths: &DirectPaths,
+    side: Side,
+) -> Result<EndpointBuilder> {
     Ok(endpoint_builder(
         relay_config,
         EndpointOptions {
@@ -37,7 +167,8 @@ fn base_builder(relay_config: &RelayConfig, side: Side) -> Result<EndpointBuilde
             publish_address: side == Side::Server,
             relay_only: false,
         },
-    ))
+    )
+    .exclude_direct_paths(direct_paths.exclusion()))
 }
 
 /// What makes an endpoint a flextunnel server's, whatever base it is built
@@ -67,12 +198,13 @@ pub(crate) fn server_setup(base: EndpointBuilder, secret: SecretKey) -> Endpoint
 /// ([`crate::server::RunningServer::close`]): its runtime ends with it.
 pub async fn create_server_endpoint(
     relay_config: &RelayConfig,
+    direct_paths: &DirectPaths,
     closes: &PendingCloses,
     setup: impl FnOnce(EndpointBuilder) -> EndpointBuilder,
 ) -> Result<CreatedEndpoint> {
     create_endpoint(
         relay_config,
-        setup(base_builder(relay_config, Side::Server)?),
+        setup(base_builder(relay_config, direct_paths, Side::Server)?),
         closes,
     )
     .await
@@ -90,6 +222,7 @@ pub async fn create_server_endpoint(
 /// them ([`PendingCloses::finished`]); one whose runtime lasts drops the set.
 pub async fn create_client_endpoint(
     relay_config: &RelayConfig,
+    direct_paths: &DirectPaths,
     closes: &PendingCloses,
 ) -> Result<ClientEndpoint> {
     // A relay that failed the startup probe stays out of this endpoint's relay
@@ -98,16 +231,18 @@ pub async fn create_client_endpoint(
     // endpoint (below) goes back to the full configured set instead.
     let CreatedEndpoint { endpoint, .. } = create_endpoint(
         relay_config,
-        base_builder(relay_config, Side::Client)?,
+        base_builder(relay_config, direct_paths, Side::Client)?,
         closes,
     )
     .await?;
     let factory: EndpointFactory = {
         let relay_config = relay_config.clone();
+        let direct_paths = direct_paths.clone();
         Arc::new(move || {
             let relay_config = relay_config.clone();
+            let direct_paths = direct_paths.clone();
             Box::pin(async move {
-                let builder = base_builder(&relay_config, Side::Client)?;
+                let builder = base_builder(&relay_config, &direct_paths, Side::Client)?;
                 rebuild_client_endpoint(&relay_config, builder).await
             })
         })
@@ -321,6 +456,98 @@ impl ClientEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A config that says nothing excludes VPN paths and names no network.
+    #[test]
+    fn direct_paths_default_excludes_vpn_paths_only() {
+        let unset = DirectPaths::from_settings(None, &[]).unwrap();
+        assert_eq!(unset, DirectPaths::default());
+        assert!(unset.excludes_vpn());
+        assert!(unset.excluded_networks().is_empty());
+        assert_eq!(
+            unset.exclusion(),
+            DirectPathExclusion::new().tunnel_interfaces(true)
+        );
+        assert_eq!(
+            unset.to_string(),
+            "direct paths through other VPNs are kept off"
+        );
+        // Off is nothing at all: the iroh fork's own default.
+        let off = DirectPaths::from_settings(Some(false), &[]).unwrap();
+        assert!(!off.excludes_vpn());
+        assert_eq!(off.exclusion(), DirectPathExclusion::default());
+        assert_eq!(off.to_string(), "no direct path is kept off");
+    }
+
+    /// An entry is a network or a bare address, of either family, and a
+    /// network written with host bits set means the network it is in.
+    #[test]
+    fn direct_paths_parses_networks_and_addresses() {
+        let entries = [
+            "10.147.0.0/16",
+            " 192.168.191.7/24 ",
+            "100.64.0.9",
+            "fd7a:115c:a1e0::/48",
+            "fd00::1",
+            // IPv4-mapped: the IPv4 address or network it stands for.
+            "::ffff:192.168.191.7",
+            "::ffff:10.147.3.0/112",
+        ]
+        .map(String::from);
+        let paths = DirectPaths::from_settings(Some(false), &entries).unwrap();
+        let networks: Vec<String> = paths
+            .excluded_networks()
+            .iter()
+            .map(|net| net.to_string())
+            .collect();
+        assert_eq!(
+            networks,
+            [
+                "10.147.0.0/16",
+                "192.168.191.0/24",
+                "100.64.0.9/32",
+                "fd7a:115c:a1e0::/48",
+                "fd00::1/128",
+                "192.168.191.7/32",
+                "10.147.0.0/16",
+            ]
+        );
+        assert_eq!(
+            paths.exclusion(),
+            DirectPathExclusion::new().networks(paths.excluded_networks().iter().copied())
+        );
+        let named = |vpn| {
+            DirectPaths::from_settings(Some(vpn), &["10.147.0.0/16".into(), "fd00::1".into()])
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            named(false),
+            "direct paths in 10.147.0.0/16, fd00::1/128 are kept off"
+        );
+        assert_eq!(
+            named(true),
+            "direct paths through other VPNs and in 10.147.0.0/16, fd00::1/128 are kept off"
+        );
+    }
+
+    /// Anything else is an error that names the entry.
+    #[test]
+    fn direct_paths_rejects_a_malformed_entry() {
+        for entry in [
+            "",
+            "tailscale0",
+            "10.0.0.0/33",
+            "10.0.0.0/8/8",
+            "example.com",
+        ] {
+            let error = DirectPaths::from_settings(None, &[entry.to_string()])
+                .expect_err(entry)
+                .to_string();
+            assert!(error.contains("is not a network"), "{error}");
+            assert!(error.contains(&format!("{entry:?}")), "{error}");
+        }
+    }
     use iroh::{RelayMode, endpoint::presets};
 
     // Hermetic: loopback-only endpoints, no relays, no discovery.

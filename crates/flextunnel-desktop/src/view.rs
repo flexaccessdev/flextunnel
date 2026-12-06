@@ -5,11 +5,13 @@
 //! comes from the design system in [`crate::style`].
 
 use crate::app::{
-    App, ClientForm, DestinationForm, DestinationLive, ForwardForm, IdentityChoice, KeyChoice,
-    KeyForm, LogFilter, Message, ProxyForm, RoutesFetch, Selection, ServerForm, ServerKeyChoice,
-    StoreReset, format_duration,
+    App, ClientForm, DestinationForm, DestinationLive, DirectPathsForm, ForwardForm,
+    IdentityChoice, KeyChoice, KeyForm, LogFilter, Message, ProxyForm, RoutesFetch, Selection,
+    ServerForm, ServerKeyChoice, StoreReset, format_duration,
 };
-use crate::config::{self, AuthKey, AuthorizedClient, Destination, ServerConfig};
+use crate::config::{
+    self, AuthKey, AuthorizedClient, Destination, DirectPathSettings, ServerConfig,
+};
 use crate::server_session::ServerPhase;
 use crate::style::{self, AMBER, GRAY, GREEN, RED};
 use crate::tray::clients_connected;
@@ -929,6 +931,29 @@ fn client_detail(app: &App) -> Element<'_, Message> {
         );
     }
 
+    // DIRECT PATHS card (or its form)
+    col = col.push(
+        row![
+            section_label("DIRECT PATHS"),
+            space().width(Fill),
+            button(text("Edit").size(12))
+                .padding([3, 10])
+                .style(style::ghost)
+                .on_press(Message::EditDirectPaths),
+        ]
+        .align_y(Center),
+    );
+    if let Some(form) = &app.direct_paths_form {
+        col = col.push(direct_paths_form_view(form));
+    } else {
+        col = col.push(
+            container(direct_paths_info(&client.direct_paths))
+                .padding([12, 14])
+                .width(Fill)
+                .style(style::card),
+        );
+    }
+
     // PORT FORWARDS
     col = col.push(
         row![
@@ -992,6 +1017,46 @@ fn client_detail(app: &App) -> Element<'_, Message> {
     scrollable(col.padding([0, 4]))
         .height(Fill)
         .spacing(4)
+        .into()
+}
+
+/// The client pane's direct-paths form.
+fn direct_paths_form_view(form: &DirectPathsForm) -> Element<'_, Message> {
+    let validated = form.validate();
+    let mut col = column![].spacing(10).extend(direct_paths_rows(
+        form,
+        Message::ExcludeVpnPathsToggled,
+        Message::ExcludeDirectPathsChanged,
+    ));
+    col = col.push(
+        text(
+            "A destination whose server is on the same VPN as this computer is otherwise \
+             reached through that VPN, tunnel inside tunnel. Kept off it, the connection \
+             takes another direct path, or the relay when there is none.",
+        )
+        .size(11)
+        .style(style::faint_text),
+    );
+    if let Err(message) = &validated {
+        col = col.push(text(message.clone()).size(12).color(AMBER));
+    }
+    col = col.push(
+        row![
+            button(text("Save").size(13).font(semibold()))
+                .padding([6, 16])
+                .style(style::primary)
+                .on_press_maybe(validated.is_ok().then_some(Message::DirectPathsFormSave)),
+            button(text("Cancel").size(13))
+                .padding([6, 16])
+                .style(style::outlined)
+                .on_press(Message::DirectPathsFormCancel),
+        ]
+        .spacing(8),
+    );
+    container(col)
+        .padding([12, 14])
+        .width(Fill)
+        .style(style::card)
         .into()
 }
 
@@ -1793,7 +1858,9 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
 /// lists, so its answer is what this destination can usefully send it.
 fn routes_fetch_row<'a>(app: &'a App, form: &'a DestinationForm) -> Element<'a, Message> {
     // What asking takes: the server's id and a key, with relays that parse.
-    let askable = form.routes_query(&app.keys).map(|_| ());
+    let askable = form
+        .routes_query(&app.keys, &app.client.direct_paths)
+        .map(|_| ());
     let fetching = matches!(form.routes_fetch, RoutesFetch::Fetching(_));
     let status = match (&form.routes_fetch, &askable) {
         (RoutesFetch::Fetching(_), _) => text("Asking the server…").style(style::dim_text),
@@ -2078,6 +2145,7 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
     let relays = relays_line(&server.relay_urls, server.relay_quic_addr_discovery);
     tunnel = tunnel.push(space().height(4));
     tunnel = tunnel.push(info_row("Relays", relays, None));
+    tunnel = tunnel.push(direct_paths_info(&server.direct_paths));
     col = col.push(
         container(tunnel)
             .padding([12, 14])
@@ -2840,6 +2908,11 @@ fn server_settings_card<'a>(app: &'a App, form: &'a ServerForm) -> Element<'a, M
             Message::ServerRelayQuicAddrDiscoveryToggled,
         ));
     }
+    card = card.extend(direct_paths_rows(
+        &form.direct_paths,
+        Message::ServerExcludeVpnPathsToggled,
+        Message::ServerExcludeDirectPathsChanged,
+    ));
     if let Err(message) = &validated {
         card = card.push(text(message.clone()).size(12).color(AMBER));
     }
@@ -3270,6 +3343,55 @@ fn relays_line(relay_urls: &[String], quic_addr_discovery: bool) -> String {
     } else {
         format!("{} (no QUIC address discovery)", relay_urls.join(", "))
     }
+}
+
+/// What a pane says of the direct paths its role keeps off.
+fn direct_paths_info(settings: &DirectPathSettings) -> Element<'static, Message> {
+    let vpn = if settings.exclude_vpn_paths {
+        "kept off"
+    } else {
+        "allowed"
+    };
+    let mut info = column![info_row("VPN paths", vpn.into(), None)].spacing(8);
+    if !settings.exclude_direct_paths.is_empty() {
+        info = info.push(info_row(
+            "Excluded",
+            settings.exclude_direct_paths.join(", "),
+            None,
+        ));
+    }
+    info.into()
+}
+
+/// A form's two rows for the direct paths to keep off: the VPN tick and the
+/// networks named on top of it.
+fn direct_paths_rows<'a>(
+    form: &'a DirectPathsForm,
+    on_toggle: fn(bool) -> Message,
+    on_networks: fn(String) -> Message,
+) -> [Element<'a, Message>; 2] {
+    [
+        form_row(
+            "VPN paths",
+            checkbox(form.exclude_vpn_paths)
+                .label(
+                    "keep connections off this computer's other VPNs (WireGuard, Tailscale \
+                     and the like) — untick when a peer is reachable only through one",
+                )
+                .text_size(13)
+                .width(Fill)
+                .on_toggle(on_toggle)
+                .style(style::check),
+        ),
+        form_row(
+            "Excluded",
+            input(
+                "optional networks to keep off too, e.g. 10.147.0.0/16 for ZeroTier",
+                &form.exclude_direct_paths,
+                on_networks,
+            ),
+        ),
+    ]
 }
 
 /// The relay forms' tick for whether the custom relays serve QUIC address

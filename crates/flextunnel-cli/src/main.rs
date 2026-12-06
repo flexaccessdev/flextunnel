@@ -33,7 +33,7 @@ mod tui;
 use flextunnel_core::app;
 use flextunnel_core::iroh::{EndpointId, SecretKey};
 use flextunnel_core::secret::secret_to_endpoint_id;
-use flextunnel_core::transport::endpoint::PendingCloses;
+use flextunnel_core::transport::endpoint::{DirectPaths, PendingCloses};
 use flextunnel_core::{auth, config, secret, server};
 
 #[derive(Parser)]
@@ -128,6 +128,18 @@ enum ServerAction {
         /// otherwise delay startup by up to 3 s.
         #[arg(long, value_name = "BOOL")]
         relay_quic_addr_discovery: Option<bool>,
+        /// Keep the tunnel off direct paths through another VPN this machine
+        /// is on (default: true): the paths of its tunnel interfaces
+        /// (WireGuard, Tailscale, OpenVPN tun, IPsec), other than the one the
+        /// default route goes through. Pass false to allow them, for clients that
+        /// reach this server only through the VPN.
+        #[arg(long, value_name = "BOOL")]
+        exclude_vpn_paths: Option<bool>,
+        /// Network (CIDR) or IP address whose direct paths the tunnel is kept
+        /// off (repeatable). For a VPN the detection misses: one with an
+        /// Ethernet-like interface, such as ZeroTier or OpenVPN in tap mode.
+        #[arg(long = "exclude-direct-path", value_name = "CIDR")]
+        exclude_direct_paths: Vec<String>,
         /// Ephemeral one-off server. Run `client start --quick` FIRST — it
         /// prints the fingerprint of the client's key for this session; enter
         /// it at this server's prompt to make that key the only one admitted.
@@ -193,6 +205,18 @@ enum ClientAction {
         /// setting in the config.
         #[arg(long, value_name = "BOOL")]
         relay_quic_addr_discovery: Option<bool>,
+        /// Keep the tunnel off direct paths through another VPN this machine
+        /// is on (default: true): the paths of its tunnel interfaces
+        /// (WireGuard, Tailscale, OpenVPN tun, IPsec), other than the one the
+        /// default route goes through. Pass false to allow them, for a server
+        /// this client reaches only through the VPN.
+        #[arg(long, value_name = "BOOL")]
+        exclude_vpn_paths: Option<bool>,
+        /// Network (CIDR) or IP address whose direct paths the tunnel is kept
+        /// off (repeatable). For a VPN the detection misses: one with an
+        /// Ethernet-like interface, such as ZeroTier or OpenVPN in tap mode.
+        #[arg(long = "exclude-direct-path", value_name = "CIDR")]
+        exclude_direct_paths: Vec<String>,
         /// Seconds a destination's connection is kept with nothing using it
         /// (default 300; 0 never closes an idle connection).
         #[arg(long, value_name = "SECS", conflicts_with = "quick")]
@@ -328,6 +352,8 @@ async fn run_async(command: Command) -> Result<()> {
                     relay_urls,
                     relay_auth_token,
                     relay_quic_addr_discovery,
+                    exclude_vpn_paths,
+                    exclude_direct_paths,
                     quick,
                 },
         } => {
@@ -357,8 +383,15 @@ async fn run_async(command: Command) -> Result<()> {
                     )
                 })
                 .await??;
-                let (cli, secret) =
-                    quick_server_config(relay_urls, relay_auth_token, relay_quic_addr_discovery);
+                let (cli, secret) = quick_server_config(config::ServerConfig {
+                    relay_urls: (!relay_urls.is_empty()).then_some(relay_urls),
+                    relay_auth_token,
+                    relay_quic_addr_discovery,
+                    exclude_vpn_paths,
+                    exclude_direct_paths: (!exclude_direct_paths.is_empty())
+                        .then_some(exclude_direct_paths),
+                    ..Default::default()
+                });
                 let auth_key = auth::generate_server_key()?;
                 print_quick_server_bootstrap(
                     &secret_to_endpoint_id(&secret),
@@ -381,6 +414,9 @@ async fn run_async(command: Command) -> Result<()> {
                 relay_urls: (!relay_urls.is_empty()).then_some(relay_urls),
                 relay_auth_token,
                 relay_quic_addr_discovery,
+                exclude_vpn_paths,
+                exclude_direct_paths: (!exclude_direct_paths.is_empty())
+                    .then_some(exclude_direct_paths),
                 host_aliases: None,   // config-file only; no CLI flag
                 routed_domains: None, // config-file only; no CLI flag
                 routed_cidrs: None,   // config-file only; no CLI flag
@@ -399,6 +435,8 @@ async fn run_async(command: Command) -> Result<()> {
                     relay_urls,
                     relay_auth_token,
                     relay_quic_addr_discovery,
+                    exclude_vpn_paths,
+                    exclude_direct_paths,
                     idle_timeout,
                     quick,
                 },
@@ -441,6 +479,8 @@ async fn run_async(command: Command) -> Result<()> {
                         relay_urls,
                         relay_auth_token,
                         relay_quic_addr_discovery,
+                        exclude_vpn_paths,
+                        exclude_direct_paths,
                     },
                     client_key,
                 )
@@ -455,6 +495,9 @@ async fn run_async(command: Command) -> Result<()> {
                 relay_urls: (!relay_urls.is_empty()).then_some(relay_urls),
                 relay_auth_token,
                 relay_quic_addr_discovery,
+                exclude_vpn_paths,
+                exclude_direct_paths: (!exclude_direct_paths.is_empty())
+                    .then_some(exclude_direct_paths),
                 idle_timeout_secs: idle_timeout,
                 destinations: None, // config-file only; no CLI flag
                 forwards: None,     // config-file only; no CLI flag
@@ -496,21 +539,16 @@ const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// plus a freshly generated in-memory identity, returned *alongside* the config —
 /// quick mode never goes through config files, so no key rides in the config.
 /// No authorized-keys file — the one client key whose fingerprint was entered
-/// is the sole credential. Nothing is written to disk. `--relay-url` stays compatible with `--quick`,
-/// so any relays are kept, with their token and QUIC address discovery setting.
-fn quick_server_config(
-    relay_urls: Vec<String>,
-    relay_auth_token: Option<String>,
-    relay_quic_addr_discovery: Option<bool>,
-) -> (config::ServerConfig, SecretKey) {
+/// is the sole credential. Nothing is written to disk. The transport flags stay compatible with
+/// `--quick` and arrive in `flags`, which is kept as given: any relays, with
+/// their token and QUIC address discovery setting, and the direct paths to
+/// keep off.
+fn quick_server_config(flags: config::ServerConfig) -> (config::ServerConfig, SecretKey) {
     let secret = SecretKey::generate();
     let cli = config::ServerConfig {
         routed_domains: Some(vec!["*".to_string()]),
         routed_cidrs: Some(vec!["0.0.0.0/0".to_string(), "::/0".to_string()]),
-        relay_urls: (!relay_urls.is_empty()).then_some(relay_urls),
-        relay_auth_token,
-        relay_quic_addr_discovery,
-        ..Default::default()
+        ..flags
     };
     (cli, secret)
 }
@@ -573,6 +611,8 @@ async fn run_server(r: config::ResolvedServer, quick: Option<QuickServer>) -> Re
         relay_urls: r.relay_urls,
         relay_auth_token: r.relay_auth_token,
         relay_quic_addr_discovery: r.relay_quic_addr_discovery,
+        direct_paths: DirectPaths::from_settings(r.exclude_vpn_paths, &r.exclude_direct_paths)
+            .context("Invalid exclude_direct_paths")?,
         host_aliases: r.host_aliases,
         routed_domains: r.routed_domains,
         routed_cidrs: r.routed_cidrs,
@@ -895,6 +935,97 @@ mod cli_tests {
         }
     }
 
+    /// `--exclude-vpn-paths` and the repeatable `--exclude-direct-path` take
+    /// their values, on both roles and alongside `--quick`, and are unset when
+    /// not passed.
+    #[test]
+    fn start_parses_the_direct_path_exclusions() {
+        let parse = |role: &str, rest: &[&str]| {
+            // A flag of some kind: a bare `start` prints the help.
+            let args = [
+                "flextunnel",
+                role,
+                "start",
+                "--relay-url",
+                "https://r.example",
+            ]
+            .into_iter()
+            .chain(rest.iter().copied());
+            match Args::try_parse_from(args)
+                .unwrap_or_else(|error| panic!("{role} start {rest:?} should parse: {error}"))
+                .command
+            {
+                Command::Server {
+                    action:
+                        ServerAction::Start {
+                            exclude_vpn_paths,
+                            exclude_direct_paths,
+                            ..
+                        },
+                }
+                | Command::Client {
+                    action:
+                        ClientAction::Start {
+                            exclude_vpn_paths,
+                            exclude_direct_paths,
+                            ..
+                        },
+                } => (exclude_vpn_paths, exclude_direct_paths),
+                _ => panic!("not a start command"),
+            }
+        };
+        for role in ["server", "client"] {
+            assert_eq!(parse(role, &[]), (None, Vec::new()));
+            assert_eq!(
+                parse(role, &["--exclude-vpn-paths", "false"]),
+                (Some(false), Vec::new())
+            );
+            assert_eq!(
+                parse(
+                    role,
+                    &[
+                        "--quick",
+                        "--exclude-direct-path",
+                        "10.147.0.0/16",
+                        "--exclude-direct-path",
+                        "fd7a::/16",
+                    ]
+                ),
+                (
+                    None,
+                    vec!["10.147.0.0/16".to_string(), "fd7a::/16".to_string()]
+                )
+            );
+        }
+    }
+
+    /// The flags override the config file's values, which stand otherwise;
+    /// the list is replaced, not added to.
+    #[test]
+    fn direct_path_exclusion_flags_override_the_config() {
+        let file = || config::ServerConfig {
+            exclude_vpn_paths: Some(false),
+            exclude_direct_paths: Some(vec!["10.147.0.0/16".to_string()]),
+            ..Default::default()
+        };
+        let resolved = |cli| {
+            let r = config::resolve_server(cli, Some(file())).expect("config must resolve");
+            (r.exclude_vpn_paths, r.exclude_direct_paths)
+        };
+        assert_eq!(
+            resolved(config::ServerConfig::default()),
+            (Some(false), vec!["10.147.0.0/16".to_string()])
+        );
+        assert_eq!(
+            resolved(config::ServerConfig {
+                exclude_vpn_paths: Some(true),
+                exclude_direct_paths: Some(vec!["192.168.191.0/24".to_string()]),
+                ..Default::default()
+            }),
+            (Some(true), vec!["192.168.191.0/24".to_string()])
+        );
+    }
+
     /// The flag overrides the config file's value, which stands otherwise.
     #[test]
     fn relay_quic_addr_discovery_flag_overrides_the_config() {
@@ -1022,7 +1153,17 @@ mod cli_tests {
 
     #[test]
     fn quick_server_config_is_full_tunnel_without_client_keys() {
-        let (cli, _secret) = quick_server_config(Vec::new(), None, None);
+        let (cli, _secret) = quick_server_config(config::ServerConfig {
+            exclude_vpn_paths: Some(false),
+            exclude_direct_paths: Some(vec!["10.147.0.0/16".to_string()]),
+            ..Default::default()
+        });
+        // The transport flags are kept as given.
+        assert_eq!(cli.exclude_vpn_paths, Some(false));
+        assert_eq!(
+            cli.exclude_direct_paths.as_deref(),
+            Some(["10.147.0.0/16".to_string()].as_slice())
+        );
         // No key files in quick mode: the one client key whose fingerprint was
         // entered is the sole credential. The ephemeral identity is returned
         // alongside — never through the config, which carries no key at all.

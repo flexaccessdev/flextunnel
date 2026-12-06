@@ -45,6 +45,28 @@ authorized_keys_file = "./authorized_keys"
 # server: it need not match the clients'.
 # relay_quic_addr_discovery = false
 
+# Keep the tunnel off direct paths that run through another VPN this machine
+# is on (default: true). With a client and this server on the same WireGuard or
+# Tailscale network, the path through it works and often looks the fastest, so
+# the tunnel would otherwise run inside that VPN. Kept off it, the connection
+# takes another direct path, or the relay when there is none. A VPN path is
+# one through a tunnel interface (WireGuard, Tailscale, OpenVPN in tun mode,
+# IPsec); the interface the default route goes through is never kept off, so a
+# full-tunnel VPN changes nothing. Set false when clients reach this server
+# only through the VPN and a direct path through it is wanted. Local to this
+# server: each end keeps only itself off a VPN path, so set this and the next
+# setting the same on the clients. Where the two ends differ, a VPN path may
+# still carry one direction of a connection.
+# exclude_vpn_paths = false
+
+# Networks (CIDR) or IP addresses whose direct paths are kept off as well, for
+# a VPN the detection above does not see: one with an Ethernet-like interface,
+# such as ZeroTier or OpenVPN in tap mode, or one whose tunnel interface has no
+# address of its own (an unnumbered XFRM interface of IPsec on Linux), for
+# which the network to name is the one on the far side of the VPN. A path is
+# in a network when either of its two addresses is.
+# exclude_direct_paths = ["10.147.0.0/16"]
+
 # Duplicate-id blocklist (JSON). This path is fixed at
 # ~/.config/flextunnel/blocklist.json and is deliberately not configurable. The
 # server records confirmed duplicate client ids here, and its own id if it

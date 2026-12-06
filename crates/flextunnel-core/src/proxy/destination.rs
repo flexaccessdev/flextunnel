@@ -49,7 +49,7 @@ use crate::proxy::routed_set::{Coverage, RoutedSet, Rule};
 use crate::proxy::server_routes::{self, ServerRoutes};
 use crate::proxy::signaling::{self, Hello, HelloResponse};
 use crate::transport::endpoint::{
-    ClientEndpoint, PendingCloses, RelayConfig, create_client_endpoint,
+    ClientEndpoint, DirectPaths, PendingCloses, RelayConfig, create_client_endpoint,
 };
 use crate::transport::paths::ConnectionSnapshot;
 use futures::future::BoxFuture;
@@ -91,6 +91,9 @@ pub struct DestinationConfig {
     /// The relays this destination's endpoint uses. Custom relays double as
     /// the hints attached when dialing the server.
     pub relay: RelayConfig,
+    /// The direct paths this destination's endpoint keeps off. The client's
+    /// one setting, the same for every destination.
+    pub direct_paths: DirectPaths,
     /// Further domains (exact, `*.suffix` or `*`) sent through this server.
     pub routed_domains: Vec<String>,
     /// Further networks or bare IPs sent through this server.
@@ -110,6 +113,7 @@ impl DestinationConfig {
             && self.server_id == other.server_id
             && self.server_fingerprint == other.server_fingerprint
             && self.relay == other.relay
+            && self.direct_paths == other.direct_paths
             && self.routed_domains == other.routed_domains
             && self.routed_cidrs == other.routed_cidrs
             && self.keep_connected == other.keep_connected
@@ -129,8 +133,9 @@ pub type EndpointProvider = Arc<
 pub(crate) fn default_endpoint_provider(closes: PendingCloses) -> EndpointProvider {
     Arc::new(move |cfg: &DestinationConfig| {
         let relay = cfg.relay.clone();
+        let direct_paths = cfg.direct_paths.clone();
         let closes = closes.clone();
-        Box::pin(async move { create_client_endpoint(&relay, &closes).await })
+        Box::pin(async move { create_client_endpoint(&relay, &direct_paths, &closes).await })
     })
 }
 
@@ -1174,6 +1179,7 @@ impl Destination {
         match build.await {
             Ok(Ok(endpoint)) => {
                 log::info!("{}: client node id {}", self.name(), endpoint.id());
+                log::info!("{}: {}", self.name(), self.cfg.direct_paths);
                 Ok(endpoint)
             }
             // Recoverable: the usual cause is the network (no relay reachable,
@@ -1516,6 +1522,7 @@ mod tests {
                 server_fingerprint: client_key.public_key().fingerprint(),
                 client_key: Arc::new(client_key),
                 relay: RelayConfig::default(),
+                direct_paths: DirectPaths::default(),
                 routed_domains: Vec::new(),
                 routed_cidrs: Vec::new(),
                 keep_connected,

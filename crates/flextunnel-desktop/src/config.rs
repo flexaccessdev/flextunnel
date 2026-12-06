@@ -209,6 +209,41 @@ impl Destination {
     }
 }
 
+/// The direct paths a role's endpoints keep off — the desktop's
+/// `exclude_vpn_paths` and `exclude_direct_paths`, which
+/// [`DirectPaths`](flextunnel_core::transport::endpoint::DirectPaths)
+/// describes. The client's go for every destination. They are about this
+/// computer's networks, so an export leaves them behind, like the proxy ports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DirectPathSettings {
+    /// Keep off the paths through the other VPNs this computer is on.
+    pub exclude_vpn_paths: bool,
+    /// Networks (CIDR) or addresses whose paths are kept off as well.
+    pub exclude_direct_paths: Vec<String>,
+}
+
+impl Default for DirectPathSettings {
+    /// VPN paths kept off and no network named, like a config file that says
+    /// nothing.
+    fn default() -> Self {
+        Self {
+            exclude_vpn_paths: true,
+            exclude_direct_paths: Vec::new(),
+        }
+    }
+}
+
+impl DirectPathSettings {
+    /// The settings as the core takes them, or which entry is not a network.
+    pub fn resolve(&self) -> Result<flextunnel_core::transport::endpoint::DirectPaths> {
+        flextunnel_core::transport::endpoint::DirectPaths::from_settings(
+            Some(self.exclude_vpn_paths),
+            &self.exclude_direct_paths,
+        )
+    }
+}
+
 /// The app's one client — the desktop equivalent of a `client.toml`: the local
 /// proxy front-ends, the port forwards, and the destinations they reach. One
 /// session serves them all, connecting to each destination on demand.
@@ -223,6 +258,8 @@ pub struct ClientSettings {
     pub socks_port: Option<u16>,
     /// Local HTTP proxy port; `None` leaves the HTTP front-end disabled.
     pub http_port: Option<u16>,
+    /// The direct paths every destination's connection is kept off.
+    pub direct_paths: DirectPathSettings,
     pub destinations: Vec<Destination>,
     pub forwards: Vec<PortForward>,
 }
@@ -235,6 +272,7 @@ impl Default for ClientSettings {
             enabled: true,
             socks_port: Some(DEFAULT_SOCKS_PORT),
             http_port: None,
+            direct_paths: DirectPathSettings::default(),
             destinations: Vec::new(),
             forwards: Vec::new(),
         }
@@ -482,6 +520,9 @@ pub struct ServerConfig {
     /// [`Destination::relay_quic_addr_discovery`].
     #[serde(default = "on")]
     pub relay_quic_addr_discovery: bool,
+    /// The direct paths the server's connections are kept off.
+    #[serde(default)]
+    pub direct_paths: DirectPathSettings,
     /// Whether the server is meant to run: an enabled server starts with the
     /// app, and once it becomes startable; a disabled one stays stopped, at
     /// every launch, until enabled again.
@@ -1370,6 +1411,10 @@ mod tests {
             relay_urls: vec!["https://relay.example".into()],
             relay_auth_token: Some("ftc-secret-serverpsk".into()),
             relay_quic_addr_discovery: false,
+            direct_paths: DirectPathSettings {
+                exclude_vpn_paths: true,
+                exclude_direct_paths: vec!["192.168.191.0/24".into()],
+            },
             enabled: true,
         }
     }
@@ -1409,6 +1454,10 @@ mod tests {
             enabled: true,
             socks_port: Some(1085),
             http_port: Some(8081),
+            direct_paths: DirectPathSettings {
+                exclude_vpn_paths: false,
+                exclude_direct_paths: vec!["10.147.0.0/16".into()],
+            },
             destinations: vec![destination()],
             forwards: vec![forward()],
         }
@@ -1438,6 +1487,41 @@ mod tests {
             serde_json::from_str(r#"{"client":{"enabled":false,"socks_port":null}}"#).unwrap();
         assert!(!store.client.enabled);
         assert_eq!(store.client.socks_port, None);
+    }
+
+    /// A store that says nothing of direct paths keeps VPN paths off and
+    /// names no network, for the client and for the server; either setting
+    /// alone leaves the other at that.
+    #[test]
+    fn direct_paths_default_to_vpn_paths_kept_off() {
+        let fresh = DirectPathSettings::default();
+        assert!(fresh.exclude_vpn_paths && fresh.exclude_direct_paths.is_empty());
+        assert_eq!(
+            fresh.resolve().unwrap(),
+            flextunnel_core::transport::endpoint::DirectPaths::default()
+        );
+
+        let store: Store = serde_json::from_str(
+            r#"{"client":{"enabled":true},"server":{"endpoint_id":"endpoint"}}"#,
+        )
+        .unwrap();
+        assert_eq!(store.client.direct_paths, fresh);
+        assert_eq!(store.server.unwrap().direct_paths, fresh);
+
+        let off: DirectPathSettings =
+            serde_json::from_str(r#"{"exclude_vpn_paths":false}"#).unwrap();
+        assert!(!off.exclude_vpn_paths && off.exclude_direct_paths.is_empty());
+        let named: DirectPathSettings =
+            serde_json::from_str(r#"{"exclude_direct_paths":["10.147.0.0/16"]}"#).unwrap();
+        assert!(named.exclude_vpn_paths);
+        let resolved = named.resolve().unwrap();
+        assert_eq!(resolved.excluded_networks().len(), 1);
+
+        let bad = DirectPathSettings {
+            exclude_direct_paths: vec!["zt0".into()],
+            ..fresh
+        };
+        assert!(bad.resolve().is_err());
     }
 
     #[test]
@@ -2036,9 +2120,10 @@ mod tests {
             !raw.contains("ftc-secret-relaypsk") && !raw.contains("relay_auth_token"),
             "relay auth token leaked into the export: {raw}"
         );
-        // The proxy ports and the on/off switch are this computer's own.
+        // The proxy ports, the on/off switch and the direct paths kept off
+        // are this computer's own.
         assert!(
-            !raw.contains("socks_port") && !raw.contains("enabled"),
+            !raw.contains("socks_port") && !raw.contains("enabled") && !raw.contains("exclude_"),
             "{raw}"
         );
         // The non-secret relay setting it pairs with still travels.
