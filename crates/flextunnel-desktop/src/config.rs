@@ -252,12 +252,12 @@ impl ClientSettings {
         route_table_of(&self.destinations)
     }
 
-    /// Why the client cannot start, if it can't: it has no destination, one of
-    /// them lacks its server or a usable key (the secret goes missing when the
-    /// key's keychain entry was lost — re-entered in the Keys pane), or the
-    /// destinations' routes do not fit together. A destination that cannot be
-    /// used blocks the whole client rather than being left out: its routes
-    /// would otherwise quietly connect directly.
+    /// Why the client cannot start, if it can't: it has no destination, none
+    /// of them can be used yet (see [`destination_blocker`]; the first one's
+    /// reason is given), or the destinations' routes do not fit together. One
+    /// destination that cannot be used does not block the others: the client
+    /// starts without it, holding its routes — refused rather than connected
+    /// directly (see [`Self::held_blocker`]).
     pub fn start_blocker(&self, keys: &[AuthKey]) -> Option<String> {
         self.start_blocker_with(keys, || self.route_table().err())
     }
@@ -274,14 +274,24 @@ impl ClientSettings {
         if self.destinations.is_empty() {
             return Some("Add a destination to start the client.".into());
         }
-        if let Some(blocker) = self
-            .destinations
-            .iter()
-            .find_map(|destination| destination_blocker(destination, keys))
+        if let Some((_, blocker)) = self.held_blocker(keys)
+            && self
+                .destinations
+                .iter()
+                .all(|destination| destination_blocker(destination, keys).is_some())
         {
             return Some(blocker);
         }
         routes_error().map(|e| format!("Fix the destinations' names and routes: {e}"))
+    }
+
+    /// The first destination that cannot be used yet, if one can't, and why
+    /// (see [`destination_blocker`]): a client that runs holds it, refusing
+    /// what it routes.
+    pub fn held_blocker(&self, keys: &[AuthKey]) -> Option<(&Destination, String)> {
+        self.destinations.iter().find_map(|destination| {
+            destination_blocker(destination, keys).map(|blocker| (destination, blocker))
+        })
     }
 
     pub fn is_ready(&self, keys: &[AuthKey]) -> bool {
@@ -1688,6 +1698,29 @@ mod tests {
         overlap.destinations[1].routed_cidrs.clear();
         assert_eq!(overlap.start_blocker(&keys), None, "a host alone is enough");
         assert_eq!(overlap.route_table().unwrap().names().count(), 2);
+
+        // One destination that cannot be used is held; the client starts with
+        // the other. With neither usable, it cannot start.
+        assert_eq!(overlap.held_blocker(&keys), None);
+        overlap.destinations[1].server_fingerprint = String::new();
+        assert_eq!(
+            overlap.start_blocker(&keys),
+            None,
+            "starts with the usable one"
+        );
+        let (held, why) = overlap.held_blocker(&keys).unwrap();
+        assert_eq!(held.name, "staging");
+        let held = why;
+        assert!(
+            held.contains("\"staging\" has no server key fingerprint"),
+            "{held}"
+        );
+        overlap.destinations[0].auth_key_id = String::new();
+        let blocker = overlap.start_blocker(&keys).unwrap();
+        assert!(
+            blocker.contains("no auth key"),
+            "the first one's reason: {blocker}"
+        );
     }
 
     /// Each destination sees the overlaps it takes part in, from its own

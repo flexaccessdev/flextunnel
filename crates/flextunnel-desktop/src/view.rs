@@ -819,11 +819,14 @@ fn client_detail(app: &App) -> Element<'_, Message> {
     }
     // The routes' check comes from the saved table's cache, which every
     // message brings up to date: a redraw builds no table. A running client
-    // is not given settings that cannot start: it runs on as it was.
-    if client.enabled
-        && let Some(blocker) =
-            client.start_blocker_with(&app.keys, || app.routed_cache.error.clone())
-    {
+    // is not given settings that cannot start: it runs on as it was. A
+    // destination that cannot be used does not stop the others: the client
+    // runs without it.
+    let blocker = client
+        .enabled
+        .then(|| client.start_blocker_with(&app.keys, || app.routed_cache.error.clone()))
+        .flatten();
+    if let Some(blocker) = blocker {
         let blocker = if running {
             format!("{blocker} The client runs on meanwhile.")
         } else {
@@ -834,6 +837,24 @@ fn client_detail(app: &App) -> Element<'_, Message> {
             .is_empty()
             .then_some(("Add destination", Message::AddDestination));
         col = col.push(banner(AMBER, blocker, add));
+    } else if client.enabled
+        && let Some((destination, why)) = client.held_blocker(&app.keys)
+    {
+        // That it is refused is said once the running session holds this
+        // very destination: until then (a session that failed, or has yet to
+        // take in an import) the client may not be routing it at all.
+        let held = running
+            && (app.client_snapshot.spec.as_ref())
+                .is_some_and(|spec| spec.held.contains(destination));
+        let why = if held {
+            format!(
+                "{why} The client runs with the other destinations meanwhile, refusing what \
+                 this one routes."
+            )
+        } else {
+            why
+        };
+        col = col.push(banner(AMBER, why, None));
     }
     if running {
         col = col.push(

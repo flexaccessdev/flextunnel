@@ -117,9 +117,8 @@ pub struct ClientSpec {
     pub destinations: Vec<DestinationSpec>,
     /// The destinations that cannot be used yet (see
     /// [`config::destination_blocker`]): routed but refused, never connected
-    /// directly (see [`flextunnel_core::proxy::HeldDestination`]). A spec
-    /// with any is only ever applied to a running session
-    /// ([`Command::NarrowClient`]), never started with.
+    /// directly (see [`flextunnel_core::proxy::HeldDestination`]), whether
+    /// the session started with them or took them in place.
     pub held: Vec<Destination>,
 }
 
@@ -164,10 +163,11 @@ enum Command {
     /// are only started with: a running session gets them from
     /// [`Command::SetForwards`].
     ApplyClient(ClientStart),
-    /// Take these settings, which hold destinations that cannot be used yet
-    /// ([`ClientSpec::held`]), if a session runs: never a start of its own,
-    /// and a start waiting for a stop is called off, so a client that is
-    /// down (failed, say, or restarting) waits for every destination.
+    /// Take these settings, which cannot start a client (their routes do not
+    /// fit together, say), if a session runs: never a start of its own, and
+    /// a start waiting for a stop is called off, so a client that is down
+    /// (failed, say, or restarting) waits for them to be fixed. A running
+    /// session refuses them and runs on as it was.
     NarrowClient(Box<ClientSpec>),
     StopClient,
     /// Replace the desired forward list (the UI sends the full list after
@@ -646,7 +646,7 @@ async fn run_loop(
             Some(Command::NarrowClient(spec)) => {
                 // A start waiting for the old session — still stopping, or
                 // ended just now — would start on settings this replaces: it
-                // waits for every destination instead.
+                // waits for them to be fixed instead.
                 pending_client = None;
                 match &mut client {
                     Some(_) if client_stopping => {}
@@ -969,7 +969,7 @@ async fn run_client(
 
     // Everything the session needs is validated before anything is bound, so
     // a bad setting fails the session cleanly rather than panicking.
-    let destinations = match spec.destinations.iter().map(destination_config).collect() {
+    let destinations: Vec<_> = match spec.destinations.iter().map(destination_config).collect() {
         Ok(destinations) => destinations,
         Err(reason) => {
             slot.fail(reason);
@@ -977,12 +977,23 @@ async fn run_client(
         }
     };
     // Building the client validates the names and routes together and dials
-    // nothing.
+    // nothing. The held destinations are taken in after it is built, before
+    // anything is served: their routes are refused from the first request.
     // Shared, so a connection-path probe can run on a task of its own.
-    let client = match ProxyClient::new(ClientConfig {
-        destinations,
+    let client = ProxyClient::new(ClientConfig {
+        destinations: destinations.clone(),
         idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
-    }) {
+    })
+    .and_then(|client| {
+        if !spec.held.is_empty() {
+            client.reconfigure(
+                destinations,
+                spec.held.iter().map(held_destination).collect(),
+            )?;
+        }
+        Ok(client)
+    });
+    let client = match client {
         Ok(client) => Arc::new(client),
         Err(e) => {
             slot.fail(e.to_string());
@@ -1020,6 +1031,13 @@ async fn run_client(
         "The client is running with {} destination(s)",
         spec.destinations.len()
     );
+    for held in &spec.held {
+        log::warn!(
+            "Destination \"{}\" cannot be used yet: what it routes is refused until it is \
+             fixed",
+            held.name
+        );
+    }
     slot.update(|s| {
         s.phase = ClientPhase::Running;
         s.running_since = Some(Instant::now());

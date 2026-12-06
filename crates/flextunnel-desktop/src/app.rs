@@ -2407,11 +2407,12 @@ impl App {
     /// changed one connects afresh when next used), the others keep their
     /// connections, and changed proxy ports are rebound. A destination that
     /// cannot be used yet — one imported without its key, say — is held
-    /// ([`ClientSpec::held`]): a running client takes every other change,
-    /// deletions included, and refuses what the held one routes rather than
-    /// connecting it directly; its own row says what it lacks. A client that
-    /// is down does not start so: it waits for every destination. With none
-    /// usable it is stopped. A disabled client stays stopped.
+    /// ([`ClientSpec::held`]): the client starts, or runs on, with the
+    /// others, and refuses what the held one routes rather than connecting
+    /// it directly; its own row says what it lacks. With none usable it is
+    /// stopped. Settings that cannot run at all (routes that do not fit
+    /// together) are refused by a running client, which runs on as it was,
+    /// and do not start one that is down. A disabled client stays stopped.
     /// The supervisor decides between those by what it actually runs, not by
     /// the polled snapshot. Forwards are not part of it: they apply on their
     /// own (see [`App::commit_forwards`]).
