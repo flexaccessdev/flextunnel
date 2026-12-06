@@ -1061,26 +1061,31 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
     ]
     .spacing(10);
     // A destination's loopback name is long and easy to mistype: offer each
-    // one, picked into the field above.
-    let loopbacks: Vec<String> = app
+    // destination by its name, the part that tells them apart, and fill the
+    // field above with its loopback name.
+    let names: Vec<String> = app
         .client
         .destinations
         .iter()
-        .map(|d| reserved::loopback_host(&d.name))
+        .map(|d| d.name.clone())
         .collect();
-    if !loopbacks.is_empty() {
-        let selected = loopbacks
+    if !names.is_empty() {
+        let selected = names
             .iter()
-            .find(|host| host.eq_ignore_ascii_case(form.remote_host.trim()))
+            .find(|name| {
+                reserved::loopback_host(name).eq_ignore_ascii_case(form.remote_host.trim())
+            })
             .cloned();
         col = col.push(form_row(
             "",
-            pick_list(loopbacks, selected, Message::FormRemoteHostChanged)
-                .placeholder("or a destination's own loopback…")
-                .text_size(12)
-                .padding([3, 8])
-                .style(style::picker)
-                .menu_style(style::picker_menu),
+            pick_list(names, selected, |name: String| {
+                Message::FormRemoteHostChanged(reserved::loopback_host(&name))
+            })
+            .placeholder("or a destination's own loopback…")
+            .text_size(12)
+            .padding([3, 8])
+            .style(style::picker)
+            .menu_style(style::picker_menu),
         ));
     }
     col = col.extend([
@@ -1677,7 +1682,12 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
         button(text("Save").size(13).font(semibold()))
             .padding([6, 16])
             .style(style::primary)
-            .on_press_maybe(validated.is_ok().then_some(Message::DestinationFormSave)),
+            // Not while the inline key form is open: its own Save comes first,
+            // or this one would close the form and drop the key being added.
+            .on_press_maybe(
+                (validated.is_ok() && form.new_key.is_none())
+                    .then_some(Message::DestinationFormSave),
+            ),
         button(text("Cancel").size(13))
             .padding([6, 16])
             .style(style::outlined)
@@ -1690,7 +1700,7 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
     }
     card = card.push(buttons);
 
-    column![
+    let col = column![
         section_label(if form.is_edit() {
             "EDIT DESTINATION"
         } else {
@@ -1713,8 +1723,12 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
         .size(11)
         .style(style::faint_text),
     ]
-    .spacing(10)
-    .into()
+    .spacing(10);
+    // Scrolls: with the inline key form open the form outgrows a small window.
+    scrollable(col.padding([0, 4]))
+        .height(Fill)
+        .spacing(4)
+        .into()
 }
 
 /// Under the routed fields: the button that fills them with what the server

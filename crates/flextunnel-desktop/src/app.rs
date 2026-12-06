@@ -2927,7 +2927,13 @@ impl App {
     }
 
     fn save_destination_form(&mut self) {
-        let Some(form) = &self.destination_form else {
+        // The view disables Save while the inline key form is open; this is
+        // the backstop.
+        let Some(form) = self
+            .destination_form
+            .as_ref()
+            .filter(|f| f.new_key.is_none())
+        else {
             return;
         };
         let Ok(destination) = form.validate(&self.client.destinations, &self.keys) else {

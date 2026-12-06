@@ -130,7 +130,8 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         // Allowed, so a server can be set up before its first client: it runs
         // and refuses every client until a key is authorized.
         crate::auth::AuthorizedClients::Keys(keys) if keys.is_empty() => log::warn!(
-            "No authorized client keys: every client is refused until one is added.\n\
+            "No authorized client keys: every client is refused until one is added and the \
+             server restarted.\n\
              Each client generates a keypair with: flexaccess-keys generate-auth-key -o <FILE>\n\
              Put each key's authorized-key entry (one `mldsa87-pub:...` per line, from \
              `flexaccess-keys show-auth-key --private-key-file <FILE>`) in the server's \
