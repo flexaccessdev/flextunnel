@@ -1063,23 +1063,23 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
     // A destination's loopback name is long and easy to mistype: offer each
     // destination by its name, the part that tells them apart, and fill the
     // field above with its loopback name.
-    let names: Vec<String> = app
+    let choices: Vec<DestinationChoice> = app
         .client
         .destinations
         .iter()
-        .map(|d| d.name.clone())
+        .map(|d| DestinationChoice::new(&d.name))
         .collect();
-    if !names.is_empty() {
-        let selected = names
+    if !choices.is_empty() {
+        let selected = choices
             .iter()
-            .find(|name| {
-                reserved::loopback_host(name).eq_ignore_ascii_case(form.remote_host.trim())
+            .find(|c| {
+                reserved::loopback_host(&c.name).eq_ignore_ascii_case(form.remote_host.trim())
             })
             .cloned();
         col = col.push(form_row(
             "",
-            pick_list(names, selected, |name: String| {
-                Message::FormRemoteHostChanged(reserved::loopback_host(&name))
+            pick_list(choices, selected.clone(), |c: DestinationChoice| {
+                Message::FormRemoteHostChanged(reserved::loopback_host(&c.name))
             })
             .placeholder("or a destination's own loopback…")
             .text_size(12)
@@ -1087,6 +1087,18 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
             .style(style::picker)
             .menu_style(style::picker_menu),
         ));
+        // A shortened entry can look like another: the picked one in full.
+        if let Some(picked) = selected.filter(|c| c.label != c.name) {
+            col = col.push(form_row(
+                "",
+                text(picked.name)
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .style(style::dim_text)
+                    .wrapping(iced::widget::text::Wrapping::Glyph)
+                    .width(Fill),
+            ));
+        }
     }
     col = col.extend([
         form_row(
@@ -1123,6 +1135,30 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
         .width(Fill)
         .style(style::card)
         .into()
+}
+
+/// A forward form picker entry: a destination, its name shortened in the
+/// middle to fit the picker at the narrowest window, keeping both ends — a
+/// name can be 63 characters, about twice what fits.
+#[derive(Clone, PartialEq, Eq)]
+struct DestinationChoice {
+    name: String,
+    label: String,
+}
+
+impl DestinationChoice {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            label: truncate_middle(name, 36),
+        }
+    }
+}
+
+impl std::fmt::Display for DestinationChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
 }
 
 fn forward_card<'a>(app: &'a App, forward: &'a PortForward) -> Element<'a, Message> {
@@ -3314,6 +3350,19 @@ fn semibold() -> Font {
 mod tests {
     use super::*;
     use crate::config::ClientSettings;
+
+    #[test]
+    fn destination_choices_keep_both_ends() {
+        // The longest names, alike but for the last character, stay apart.
+        let stem = "a".repeat(62);
+        let (one, two) = (
+            DestinationChoice::new(&format!("{stem}1")),
+            DestinationChoice::new(&format!("{stem}2")),
+        );
+        assert!(one.label.chars().count() <= 36);
+        assert_ne!(one.label, two.label);
+        assert_eq!(DestinationChoice::new("nas").label, "nas");
+    }
 
     #[test]
     fn middle_truncation() {
