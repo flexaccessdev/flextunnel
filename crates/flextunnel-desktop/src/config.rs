@@ -274,7 +274,7 @@ impl ClientSettings {
         if self.destinations.is_empty() {
             return Some("Add a destination to start the client.".into());
         }
-        if let Some(blocker) = self.held_blocker(keys)
+        if let Some((_, blocker)) = self.held_blocker(keys)
             && self
                 .destinations
                 .iter()
@@ -285,13 +285,13 @@ impl ClientSettings {
         routes_error().map(|e| format!("Fix the destinations' names and routes: {e}"))
     }
 
-    /// Why the first destination that cannot be used yet can't, if one can't
+    /// The first destination that cannot be used yet, if one can't, and why
     /// (see [`destination_blocker`]): a client that runs holds it, refusing
     /// what it routes.
-    pub fn held_blocker(&self, keys: &[AuthKey]) -> Option<String> {
-        self.destinations
-            .iter()
-            .find_map(|destination| destination_blocker(destination, keys))
+    pub fn held_blocker(&self, keys: &[AuthKey]) -> Option<(&Destination, String)> {
+        self.destinations.iter().find_map(|destination| {
+            destination_blocker(destination, keys).map(|blocker| (destination, blocker))
+        })
     }
 
     pub fn is_ready(&self, keys: &[AuthKey]) -> bool {
@@ -1708,7 +1708,9 @@ mod tests {
             None,
             "starts with the usable one"
         );
-        let held = overlap.held_blocker(&keys).unwrap();
+        let (held, why) = overlap.held_blocker(&keys).unwrap();
+        assert_eq!(held.name, "staging");
+        let held = why;
         assert!(
             held.contains("\"staging\" has no server key fingerprint"),
             "{held}"

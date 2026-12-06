@@ -838,16 +838,23 @@ fn client_detail(app: &App) -> Element<'_, Message> {
             .then_some(("Add destination", Message::AddDestination));
         col = col.push(banner(AMBER, blocker, add));
     } else if client.enabled
-        && let Some(held) = client.held_blocker(&app.keys)
+        && let Some((destination, why)) = client.held_blocker(&app.keys)
     {
-        col = col.push(banner(
-            AMBER,
+        // That it is refused is said once the running session holds this
+        // very destination: until then (a session that failed, or has yet to
+        // take in an import) the client may not be routing it at all.
+        let held = running
+            && (app.client_snapshot.spec.as_ref())
+                .is_some_and(|spec| spec.held.contains(destination));
+        let why = if held {
             format!(
-                "{held} The client runs with the other destinations meanwhile, refusing what \
+                "{why} The client runs with the other destinations meanwhile, refusing what \
                  this one routes."
-            ),
-            None,
-        ));
+            )
+        } else {
+            why
+        };
+        col = col.push(banner(AMBER, why, None));
     }
     if running {
         col = col.push(
