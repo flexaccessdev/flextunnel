@@ -39,8 +39,9 @@ pub struct ServerOptions {
     /// The server's authentication key (or quick mode's ephemeral one), which
     /// it proves to every client. Clients pin its fingerprint.
     pub auth_key: crate::auth::ServerKey,
-    /// The client keys admitted: a non-empty authorized-keys document, or in
-    /// quick mode the one key whose fingerprint was entered.
+    /// The client keys admitted: an authorized-keys document (an empty one
+    /// admits no one), or in quick mode the one key whose fingerprint was
+    /// entered.
     pub authorized_clients: crate::auth::AuthorizedClients,
     /// Fired on the first client connection (quick mode's idle-exit timer).
     pub first_client: Option<Arc<Notify>>,
@@ -125,16 +126,16 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         blocklist_file,
     } = opts;
 
-    if authorized_clients.is_empty() {
-        anyhow::bail!(
-            "The server requires at least one authorized client public key.\n\
+    match &authorized_clients {
+        // Allowed, so a server can be set up before its first client: it runs
+        // and refuses every client until a key is authorized.
+        crate::auth::AuthorizedClients::Keys(keys) if keys.is_empty() => log::warn!(
+            "No authorized client keys: every client is refused until one is added.\n\
              Each client generates a keypair with: flexaccess-keys generate-auth-key -o <FILE>\n\
              Put each key's authorized-key entry (one `mldsa87-pub:...` per line, from \
              `flexaccess-keys show-auth-key --private-key-file <FILE>`) in the server's \
              authorized keys."
-        );
-    }
-    match &authorized_clients {
+        ),
         crate::auth::AuthorizedClients::Keys(keys) => {
             log::info!("Loaded {} authorized client key(s)", keys.len())
         }
@@ -370,14 +371,13 @@ mod tests {
     }
 
     #[test]
-    fn prepare_requires_client_keys_unless_quick() {
+    fn prepare_accepts_no_client_keys() {
         let dir = tempfile::tempdir().unwrap();
         let mut opts = options(dir.path());
         opts.authorized_clients = AuthorizedClients::Keys(Default::default());
-        let err = prepare(opts).err().expect("no client keys");
         assert!(
-            err.to_string().contains("authorized client public key"),
-            "{err}"
+            prepare(opts).is_ok(),
+            "a server is set up before its first client"
         );
 
         let mut quick = options(dir.path());

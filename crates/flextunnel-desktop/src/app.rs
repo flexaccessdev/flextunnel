@@ -161,14 +161,10 @@ pub enum Message {
     ServerRoutesFetched(u64, Result<ServerRoutes, String>),
     /// Pick a shared auth key for the destination being edited.
     AuthKeyPicked(KeyChoice),
-    /// Open the destination form's "New key" prompt (a name field next to the
-    /// picker).
-    NewKeyPrompt,
-    NewKeyNameChanged(String),
-    /// Generate a keypair under the prompted name, add it to the shared list,
-    /// and select it in the destination form.
-    NewKeyCreate,
-    NewKeyCancel,
+    /// Open the Keys pane's add-key form inside the destination form, to
+    /// import a key (paste its secret) or generate one; once saved it is the
+    /// destination's key.
+    DestinationAddKey,
     RelayUrlsChanged(String),
     RelayAuthTokenChanged(String),
     RelayQuicAddrDiscoveryToggled(bool),
@@ -575,8 +571,9 @@ pub struct DestinationForm {
     pub routed_cidrs: String,
     /// The picked shared key ([`AuthKey::id`]); empty while none is picked.
     pub auth_key_id: String,
-    /// The "New key" prompt's name buffer; `None` while the prompt is closed.
-    pub new_key_name: Option<String>,
+    /// The Keys pane's add-key form, opened in this form by "Add key…"; the
+    /// key it saves is picked here. `None` while closed.
+    pub new_key: Option<KeyForm>,
     pub relay_urls: String,
     pub relay_auth_token: String,
     /// Whether the custom relays serve QUIC address discovery; shown, and
@@ -600,7 +597,7 @@ impl Default for DestinationForm {
             routed_domains: String::new(),
             routed_cidrs: String::new(),
             auth_key_id: String::new(),
-            new_key_name: None,
+            new_key: None,
             relay_urls: String::new(),
             relay_auth_token: String::new(),
             relay_quic_addr_discovery: true,
@@ -739,7 +736,7 @@ impl DestinationForm {
             routed_domains: destination.routed_domains.join(", "),
             routed_cidrs: destination.routed_cidrs.join(", "),
             auth_key_id: destination.auth_key_id.clone(),
-            new_key_name: None,
+            new_key: None,
             relay_urls: destination.relay_urls.join(", "),
             relay_auth_token: destination.relay_auth_token.clone().unwrap_or_default(),
             relay_quic_addr_discovery: destination.relay_quic_addr_discovery,
@@ -861,7 +858,7 @@ impl DestinationForm {
         let routed_domains = split_list(&self.routed_domains);
         let routed_cidrs = split_list(&self.routed_cidrs);
         if config::find_key(keys, &self.auth_key_id).is_none() {
-            return Err("Pick an auth key (or create one with New key)".into());
+            return Err("Pick an auth key (or add one with Add key…)".into());
         }
         let relay_urls = split_list(&self.relay_urls);
         let relay_auth_token = self.relay_auth_token();
@@ -999,9 +996,8 @@ impl KeyForm {
 }
 
 /// Normalize and validate a key name (see `config::is_valid_name`), rejecting
-/// duplicates of any key other than `own_id`. Shared by the Keys form and the
-/// destination form's New key prompt; unique names keep that form's picker
-/// unambiguous.
+/// duplicates of any key other than `own_id`. Unique names keep the
+/// destination form's key picker unambiguous.
 pub fn validate_key_name(
     name: &str,
     keys: &[AuthKey],
@@ -1926,29 +1922,11 @@ impl App {
                 }
                 Task::none()
             }
-            Message::NewKeyPrompt => {
+            Message::DestinationAddKey => {
                 if let Some(form) = &mut self.destination_form
-                    && form.new_key_name.is_none()
+                    && form.new_key.is_none()
                 {
-                    form.new_key_name = Some(String::new());
-                }
-                Task::none()
-            }
-            Message::NewKeyNameChanged(value) => {
-                if let Some(form) = &mut self.destination_form
-                    && let Some(buffer) = &mut form.new_key_name
-                {
-                    *buffer = value;
-                }
-                Task::none()
-            }
-            Message::NewKeyCreate => {
-                self.create_key_for_destination_form();
-                Task::none()
-            }
-            Message::NewKeyCancel => {
-                if let Some(form) = &mut self.destination_form {
-                    form.new_key_name = None;
+                    form.new_key = Some(KeyForm::default());
                 }
                 Task::none()
             }
@@ -2006,19 +1984,19 @@ impl App {
                 Task::none()
             }
             Message::KeyNameChanged(value) => {
-                if let Some(form) = &mut self.key_form {
+                if let Some(form) = self.open_key_form() {
                     form.name = value;
                 }
                 Task::none()
             }
             Message::KeySecretChanged(value) => {
-                if let Some(form) = &mut self.key_form {
+                if let Some(form) = self.open_key_form() {
                     form.secret = value;
                 }
                 Task::none()
             }
             Message::KeyGenerateSecret => {
-                if let Some(form) = &mut self.key_form {
+                if let Some(form) = self.open_key_form() {
                     form.secret = flextunnel_core::auth::ClientKey::generate()
                         .expect("system RNG unavailable")
                         .secret_str();
@@ -2030,7 +2008,10 @@ impl App {
                 Task::none()
             }
             Message::KeyFormCancel => {
-                self.key_form = None;
+                match &mut self.destination_form {
+                    Some(form) if form.new_key.is_some() => form.new_key = None,
+                    _ => self.key_form = None,
+                }
                 Task::none()
             }
             Message::AddForward => {
@@ -2587,13 +2568,9 @@ impl App {
             return Task::none();
         }
         // Show what is missing: the identity secret or the authentication key
-        // is not in the keychain (the pane offers importing it or a new one),
-        // or no client is authorized yet (its form open).
+        // is not in the keychain (the pane offers importing it or a new one).
         self.selection = Selection::Server;
         self.close_forms();
-        if !server.secret.is_empty() && !server.auth_secret.is_empty() {
-            self.client_form = Some(ClientForm::default());
-        }
         self.notice = server.start_blocker().map(String::from);
         self.show_window()
     }
@@ -2629,8 +2606,8 @@ impl App {
     /// Save the server form: setup creates the server with the chosen identity
     /// (no tunnel set, relays or clients yet — the tunnel set and relays are
     /// optional and edited any time), the settings form updates it. Either way
-    /// a server without clients goes straight on to authorizing the first; it
-    /// starts once there is one.
+    /// the server runs, and one without clients goes straight on to
+    /// authorizing the first: until then it refuses every client.
     fn save_server_form(&mut self) {
         let Some(form) = &self.server_form else {
             return;
@@ -2661,9 +2638,12 @@ impl App {
         {
             self.client_form = Some(ClientForm::default());
             self.notice = Some(if setting_up {
-                "Server created. Authorize the first client to start it.".into()
+                "Server created. Authorize a client so it can connect.".into()
             } else {
-                "Saved. Authorize a client to start the server.".into()
+                format!(
+                    "{} Authorize a client so it can connect.",
+                    Self::server_saved_notice("Saved", restarted)
+                )
             });
         } else {
             self.notice = Some(Self::server_saved_notice("Saved", restarted));
@@ -2701,7 +2681,7 @@ impl App {
             return;
         }
         self.client_form = None;
-        // The first client is what a server without one was waiting for.
+        // Restarted with the client.
         let restarted = self.apply_server();
         if self.notice.is_none() {
             self.notice = Some(Self::server_saved_notice(
@@ -2731,7 +2711,7 @@ impl App {
         }
         self.notice = None;
         self.persist_store();
-        // Restarted without the client, or stopped when none is left.
+        // Restarted without the client: with none left it refuses everyone.
         self.apply_server();
     }
 
@@ -3028,47 +3008,38 @@ impl App {
         }
     }
 
-    /// The destination form's "New key" prompt: generate a keypair under the
-    /// entered name, add it to the shared list, and select it in the form.
-    /// (Cancelling the destination form afterwards keeps the key — it's in
-    /// the list, deletable from the Keys pane.)
-    fn create_key_for_destination_form(&mut self) {
-        let Some(name) = self
-            .destination_form
-            .as_ref()
-            .and_then(|f| f.new_key_name.clone())
-        else {
-            return;
-        };
-        // The view disables Create on an invalid name; this is the backstop.
-        let Ok(name) = validate_key_name(&name, &self.keys, None) else {
-            return;
-        };
-        let client_key =
-            flextunnel_core::auth::ClientKey::generate().expect("system RNG unavailable");
-        let key = AuthKey {
-            id: AuthKey::new_id(),
-            name,
-            public_key: client_key.public_str(),
-            secret: client_key.secret_str(),
-        };
-        let id = key.id.clone();
-        self.keys.push(key);
-        self.persist_store();
-        if let Some(form) = &mut self.destination_form {
-            form.auth_key_id = id;
-            form.new_key_name = None;
-            form.server_changed();
+    /// The key form being filled in: the one opened in the destination form
+    /// ("Add key…"), else the Keys pane's.
+    fn open_key_form(&mut self) -> Option<&mut KeyForm> {
+        match &mut self.destination_form {
+            Some(DestinationForm {
+                new_key: Some(form),
+                ..
+            }) => Some(form),
+            _ => self.key_form.as_mut(),
         }
     }
 
+    /// Save the key form: the Keys pane's adds or edits a key; the one opened
+    /// in the destination form adds a key and picks it there. (Cancelling the
+    /// destination form afterwards keeps the key — it's in the list,
+    /// deletable from the Keys pane.)
     fn save_key_form(&mut self) {
-        let Some(form) = &self.key_form else {
-            return;
+        let (form, for_destination) = match (&self.destination_form, &self.key_form) {
+            (
+                Some(DestinationForm {
+                    new_key: Some(form),
+                    ..
+                }),
+                _,
+            ) => (form, true),
+            (_, Some(form)) => (form, false),
+            _ => return,
         };
         let Ok(key) = form.validate(&self.keys) else {
             return;
         };
+        let id = key.id.clone();
         let previous = self.keys.clone();
         match self.keys.iter_mut().find(|k| k.id == key.id) {
             Some(slot) => *slot = key,
@@ -3078,6 +3049,14 @@ impl App {
         // Not on disk, not applied: the form stays open for another try.
         if !self.persist_store() {
             self.keys = previous;
+            return;
+        }
+        if for_destination {
+            if let Some(form) = &mut self.destination_form {
+                form.new_key = None;
+                form.auth_key_id = id;
+                form.server_changed();
+            }
             return;
         }
         self.key_form = None;
@@ -3361,7 +3340,7 @@ mod tests {
             routed_domains: " *.corp.example ,, db.internal ".into(),
             routed_cidrs: " 10.0.0.0/8 ".into(),
             auth_key_id: "k1".into(),
-            new_key_name: None,
+            new_key: None,
             relay_urls: " https://a.example ,, https://b.example ".into(),
             relay_auth_token: String::new(),
             relay_quic_addr_discovery: true,
