@@ -15,7 +15,7 @@ use flexaccess_iroh::endpoint::{
 pub use flexaccess_iroh::endpoint::{PendingCloses, tear_down_runtime};
 use flexaccess_iroh::relay::online_timeout;
 use futures::future::BoxFuture;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
     endpoint::{Builder as EndpointBuilder, DirectPathExclusion, Side},
@@ -67,6 +67,20 @@ impl Default for DirectPaths {
     }
 }
 
+/// An IPv4-mapped IPv6 network (`::ffff:10.147.0.0/112`) as the IPv4 network
+/// it is. A path's addresses are compared in canonical form, where a mapped
+/// address is an IPv4 one, so the network as written would match none.
+fn canonical_net(net: IpNet) -> IpNet {
+    if let IpNet::V6(v6) = net
+        && v6.prefix_len() >= 96
+        && let Some(v4) = v6.addr().to_ipv4_mapped()
+        && let Ok(v4) = Ipv4Net::new(v4, v6.prefix_len() - 96)
+    {
+        return v4.into();
+    }
+    net
+}
+
 impl DirectPaths {
     /// From the two settings as a config or a flag gives them:
     /// `exclude_vpn_paths` (unset means on) and the `exclude_direct_paths`
@@ -82,7 +96,7 @@ impl DirectPaths {
                 entry
                     .parse::<IpNet>()
                     .or_else(|_| entry.parse::<IpAddr>().map(IpNet::from))
-                    .map(|net| net.trunc())
+                    .map(|net| canonical_net(net).trunc())
                     .map_err(|_| {
                         anyhow::anyhow!(
                             "{entry:?} is not a network such as 10.147.0.0/16, nor an IP address"
@@ -475,6 +489,9 @@ mod tests {
             "100.64.0.9",
             "fd7a:115c:a1e0::/48",
             "fd00::1",
+            // IPv4-mapped: the IPv4 address or network it stands for.
+            "::ffff:192.168.191.7",
+            "::ffff:10.147.3.0/112",
         ]
         .map(String::from);
         let paths = DirectPaths::from_settings(Some(false), &entries).unwrap();
@@ -491,6 +508,8 @@ mod tests {
                 "100.64.0.9/32",
                 "fd7a:115c:a1e0::/48",
                 "fd00::1/128",
+                "192.168.191.7/32",
+                "10.147.0.0/16",
             ]
         );
         assert_eq!(

@@ -70,13 +70,18 @@ auth_key_file = "~/.config/flextunnel/client.key"
 # IPsec); the interface the default route goes through is never kept off, so a
 # full-tunnel VPN changes nothing. Set false when a server is reachable
 # only through the VPN and a direct path through it is wanted. Local to this
-# client: each end keeps off its own VPN paths, whatever the other says.
+# client: each end keeps only itself off a VPN path, so set this and the next
+# setting the same on the server. Where the two ends differ, a VPN path may
+# still carry one direction of a connection.
 # exclude_vpn_paths = false
 
 # Networks (CIDR) or IP addresses whose direct paths are kept off as well, for
 # a VPN the detection above does not see: one with an Ethernet-like interface,
-# such as ZeroTier or OpenVPN in tap mode. A path is in a network when either
-# of its two addresses is. Both settings go for every destination.
+# such as ZeroTier or OpenVPN in tap mode, or one whose tunnel interface has no
+# address of its own (an unnumbered XFRM interface of IPsec on Linux), for
+# which the network to name is the one on the far side of the VPN. A path is
+# in a network when either of its two addresses is. Both settings go for every
+# destination.
 # exclude_direct_paths = ["10.147.0.0/16"]
 
 # How long a destination's connection is kept with nothing using it, in

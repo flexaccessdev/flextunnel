@@ -3358,7 +3358,7 @@ checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
 [[package]]
 name = "iroh"
 version = "1.6.0"
-source = "git+https://github.com/flexaccessdev/iroh.git?branch=flextunnel-1.6.0#fbe46fb9fa4f410f218d7de7d7e782cade79fe1d"
+source = "git+https://github.com/flexaccessdev/iroh.git?branch=flextunnel-1.6.0#c36c10b2d77d92120c0fb58d28e4fe291ee719d8"
 dependencies = [
  "backon",
  "blake3",
@@ -3407,7 +3407,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.6.0"
-source = "git+https://github.com/flexaccessdev/iroh.git?branch=flextunnel-1.6.0#fbe46fb9fa4f410f218d7de7d7e782cade79fe1d"
+source = "git+https://github.com/flexaccessdev/iroh.git?branch=flextunnel-1.6.0#c36c10b2d77d92120c0fb58d28e4fe291ee719d8"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -3426,7 +3426,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.6.0"
-source = "git+https://github.com/flexaccessdev/iroh.git?branch=flextunnel-1.6.0#fbe46fb9fa4f410f218d7de7d7e782cade79fe1d"
+source = "git+https://github.com/flexaccessdev/iroh.git?branch=flextunnel-1.6.0#c36c10b2d77d92120c0fb58d28e4fe291ee719d8"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -3495,7 +3495,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.6.0"
-source = "git+https://github.com/flexaccessdev/iroh.git?branch=flextunnel-1.6.0#fbe46fb9fa4f410f218d7de7d7e782cade79fe1d"
+source = "git+https://github.com/flexaccessdev/iroh.git?branch=flextunnel-1.6.0#c36c10b2d77d92120c0fb58d28e4fe291ee719d8"
 dependencies = [
  "blake3",
  "bytes",
@@ -4309,7 +4309,7 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.20.3"
-source = "git+https://github.com/flexaccessdev/net-tools.git?branch=flextunnel-0.20.3#bd0b2f4c31deb71eee24629cf7de5f593113204a"
+source = "git+https://github.com/flexaccessdev/net-tools.git?branch=flextunnel-0.20.3#2fc4ea1dc278e17ffd20169fbbcd63eaa16b0ee5"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4380,7 +4380,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.6.0"
-source = "git+https://github.com/flexaccessdev/noq.git?branch=flextunnel-1.6.0#9d4541be6002ad90e943cef0a9b8f28417bcc3cb"
+source = "git+https://github.com/flexaccessdev/noq.git?branch=flextunnel-1.6.0#ceb50411a3352865b2795d921c1c1baa2279255c"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4401,7 +4401,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.6.0"
-source = "git+https://github.com/flexaccessdev/noq.git?branch=flextunnel-1.6.0#9d4541be6002ad90e943cef0a9b8f28417bcc3cb"
+source = "git+https://github.com/flexaccessdev/noq.git?branch=flextunnel-1.6.0#ceb50411a3352865b2795d921c1c1baa2279255c"
 dependencies = [
  "aes-gcm 0.10.3",
  "aws-lc-rs",
@@ -4426,7 +4426,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.6.0"
-source = "git+https://github.com/flexaccessdev/noq.git?branch=flextunnel-1.6.0#9d4541be6002ad90e943cef0a9b8f28417bcc3cb"
+source = "git+https://github.com/flexaccessdev/noq.git?branch=flextunnel-1.6.0#ceb50411a3352865b2795d921c1c1baa2279255c"
 dependencies = [
  "cfg_aliases",
  "libc",

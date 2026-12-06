@@ -464,8 +464,9 @@ endpoint that reads a server's routes.
 The mechanism is in the forks, since it has to act before a path exists:
 
 - **netwatch** says which interfaces are layer-3 tunnels
-  (`Interface::is_tunnel`). Linux and Android: the point-to-point flag or a
-  tunnel or PPP link type, leaving out the mobile-data and CLAT interfaces.
+  (`Interface::is_tunnel`). Linux and Android: the point-to-point flag, a
+  tunnel or PPP link type, or a type without a link-layer header (all an XFRM
+  interface of IPsec shows), leaving out the mobile-data and CLAT interfaces.
   Apple: the `utun`, `ipsec`, `ppp` and `tun` names. Windows: the tunnel, PPP
   and vendor-virtual (Wintun) adapter types.
 - **iroh** (`socket/path_exclusion.rs`, set by `Builder::exclude_direct_paths`)
@@ -480,7 +481,9 @@ The mechanism is in the forks, since it has to act before a path exists:
 - **noq** leaves excluded remote addresses out of NAT traversal on both sides
   (`EndpointConfig::nat_traversal_skip`): a client does not probe them, a
   server does not probe them when a client reaches out, and a client does not
-  answer an off-path probe from one with a probe of its own.
+  answer an off-path probe from one with a probe of its own. The rule is asked
+  again when a queued probe is sent and before a path is opened from a probe's
+  answer, for a route that a VPN took in between.
 
 A path is through a tunnel interface when its local address is that
 interface's; for an address not yet sent to, it is the source address the OS
@@ -490,14 +493,39 @@ tunnel interface is always left alone: the one the default route goes through
 a PPPoE uplink, everything leaves through that interface, the relay connection
 included, and there is nothing to prefer.
 
-Each endpoint applies its own settings, and they need not match: either end
-keeping off a path is enough for it not to be selected by that end, and the
-relay is never excluded. A connection whose only direct path is excluded stays
-on the relay, which is what a peer reachable only through the VPN gets until
-`exclude_vpn_paths` is turned off for it. What the detection cannot see is a
-VPN with an Ethernet-like interface (ZeroTier, OpenVPN in tap mode), which is
-what `exclude_direct_paths` is for. The data path is not involved: nothing is
-checked per packet.
+Each endpoint applies its own settings and keeps only itself off a path: it
+does not offer, probe or select it. It does not keep the other end off it, so
+the two ends are meant to be set alike, which the defaults are for a VPN both
+run with a tunnel interface. Where they differ:
+
+- A path the client alone excludes stays closed, since it is the client that
+  opens paths and closes them.
+- A path the server alone excludes can still be opened by the client: the
+  server answers the client's probes as any other, and upstream iroh leaves
+  the closing of paths to the client, so that the two ends cannot each close a
+  different path and lose the last one. The client then sends on that path
+  while the server sends on the relay. This is a client with
+  `exclude_vpn_paths = false`, a network named in the server's
+  `exclude_direct_paths` only, or a client that cannot see the VPN (behind a
+  router that carries it, or with one of the interfaces below), which needs
+  the network in its own `exclude_direct_paths`.
+
+The relay is never excluded. A connection whose only direct path is excluded
+stays on the relay, which is what a peer reachable only through the VPN gets
+until `exclude_vpn_paths` is turned off for it, on both ends. The data path is
+not involved: nothing is checked per packet.
+
+Two kinds of VPN the detection does not see, both of them what
+`exclude_direct_paths` is for:
+
+- One with an Ethernet-like interface (ZeroTier, OpenVPN in tap mode), which
+  nothing tells from a network card.
+- One whose tunnel interface has no address of its own, such as an unnumbered
+  XFRM interface of route-based IPsec on Linux. A path is told by its local
+  address, and a path routed through such an interface carries the address of
+  another one, the LAN's as a rule. Telling it would take a lookup of the
+  route's outgoing interface for every path, which is not done. The network to
+  name is the one on the far side of the VPN.
 
 ## Relay failover (server, custom relays)
 
