@@ -1782,8 +1782,8 @@ fn server_welcome() -> Element<'static, Message> {
             "2",
             "Authorized clients",
             "Only the devices you authorize can connect: each has an auth key (in the \
-             flextunnel app: Keys), whose public half you add here. The server starts \
-             with the first one.",
+             flextunnel app: Keys), whose public half you add here. The server runs \
+             from the start and refuses everyone until then.",
         ),
         step(
             "3",
@@ -3006,7 +3006,10 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
         ));
     }
 
-    if let Err(message) = &validated {
+    // Only nag once something was typed — a fresh form just opened.
+    if let Err(message) = &validated
+        && !(form.name.is_empty() && form.secret.is_empty())
+    {
         col = col.push(text(message.clone()).size(12).color(AMBER));
     }
     col = col.push(

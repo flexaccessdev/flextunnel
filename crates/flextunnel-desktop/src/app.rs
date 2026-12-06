@@ -1202,7 +1202,8 @@ impl ServerForm {
     pub fn validate(&self, current: Option<&ServerConfig>) -> Result<ServerConfig, String> {
         let (secret, endpoint_id, (auth_secret, fingerprint), authorized_clients, enabled) =
             match (&self.identity, current) {
-                // A new server is enabled: it starts once it has a client.
+                // A new server is enabled: it starts right away, refusing
+                // every client until one is authorized.
                 (Some(identity), _) => {
                     let (secret, endpoint_id) = identity.resolve()?;
                     (
