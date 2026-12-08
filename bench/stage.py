@@ -12,7 +12,8 @@ ar51an/iperf3-win-builds) in target/bench/tools/iperf3-win. The VMs need passwor
 sudo, and Tailscale for the control rows. Each version gets keys and configs of its own, since
 two versions need not share a key format: a version from before v0.0.117 takes ed25519 client
 keys and has no server key, so name it with --ed25519 NAME=KEYGEN, KEYGEN being a
-flexaccess-keys v0.0.2 binary, the last that makes such keys. The session's keys, configs, addresses and results go to
+flexaccess-keys v0.0.2 binary, the last that makes such keys. A version from before v0.0.126 names
+its authorized-clients file with another config key, which is read off its own --help. The session's keys, configs, addresses and results go to
 target/bench/LABEL (session.json). Host addresses are read off the machines, never stored
 in the repo. Hosts are the ssh aliases test1 (server), test2 (client), macvm and
 windows-ci-build; FTB_SERVER / FTB_CLIENT / FTB_MAC / FTB_WIN override them."""
@@ -95,7 +96,7 @@ def addresses():
 
 def keys(out, linux_bin, versions, ed25519):
     """One server identity for the session. For each version a client key and the server's
-    authorized-keys file, and unless it is an ed25519 version the server's own key, whose
+    authorized-clients file, and unless it is an ed25519 version the server's own key, whose
     fingerprint its clients pin."""
     k = os.path.join(out, "keys")
     os.makedirs(k, exist_ok=True)
@@ -111,7 +112,7 @@ def keys(out, linux_bin, versions, ed25519):
             sh([keygen, "generate-auth-key", "-o", ck])
         entry = re.search(r"(ed25519-pub|mldsa87-pub|mldsa87-sha384):\S+",
                           sh([keygen, "show-auth-key", "--private-key-file", ck]))[0]
-        with open(os.path.join(k, f"authorized_keys-{name}"), "w") as f:
+        with open(os.path.join(k, f"authorized_clients-{name}"), "w") as f:
             f.write(f"{entry} bench\n")
         if name not in ed25519:
             ak = os.path.join(k, f"server-auth-{name}.key")
@@ -120,6 +121,13 @@ def keys(out, linux_bin, versions, ed25519):
             fingerprints[name] = re.search(r"SHA384:\S+", sh(["flexaccess-keys", "show-auth-key", "--fingerprint",
                                                               "--private-key-file", ak]))[0]
     return k, node, fingerprints
+
+
+def clients_file_key(linux_bin):
+    """The server config key for a version's authorized-clients file: authorized_clients_file,
+    or what a version from before v0.0.126 calls it, told by the flag its --help lists."""
+    flags = sh([linux_bin, "server", "start", "--help"])
+    return "authorized_clients_file" if "--authorized-clients-file" in flags else "authorized_keys_file"
 
 
 def client_toml(key_path, node, fingerprint):
@@ -132,15 +140,16 @@ def stage_vms(out, k, node, versions, fingerprints):
     home = ssh(SERVER, "echo $HOME").strip()
     b = f"{home}/{VM_DIR}"
     server_files, client_files = [os.path.join(k, "server.key")], []
-    for name in versions:
+    for name, d in versions.items():
         fp = fingerprints.get(name)
+        clients_key = clients_file_key(os.path.join(d, "flextunnel-linux-amd64"))
         with open(os.path.join(out, f"server-{name}.toml"), "w") as f:
             f.write(f'secret_file = "{b}/server.key"\n'
                     + (f'auth_key_file = "{b}/server-auth-{name}.key"\n' if fp else "")
-                    + f'authorized_keys_file = "{b}/authorized_keys-{name}"\n')
+                    + f'{clients_key} = "{b}/authorized_clients-{name}"\n')
         with open(os.path.join(out, f"client-{name}.toml"), "w") as f:
             f.write(client_toml(f"{b}/client-{name}.key", node, fp))
-        server_files += [os.path.join(out, f"server-{name}.toml"), os.path.join(k, f"authorized_keys-{name}")]
+        server_files += [os.path.join(out, f"server-{name}.toml"), os.path.join(k, f"authorized_clients-{name}")]
         server_files += [os.path.join(k, f"server-auth-{name}.key")] if fp else []
         client_files += [os.path.join(out, f"client-{name}.toml"), os.path.join(k, f"client-{name}.key")]
     for h in (SERVER, CLIENT):

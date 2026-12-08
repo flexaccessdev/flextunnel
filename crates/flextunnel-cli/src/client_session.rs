@@ -44,15 +44,15 @@ pub async fn run(r: config::ResolvedClient) -> Result<()> {
     // socket.
     let name = instance::instance_name(r.name.as_deref())?;
     let proxy_config = r.proxy_config()?;
-    // Which keys this client proves, by the authorized-keys entry a server
-    // operator adds for each — never a secret, so logged plainly.
+    // Which keys this client proves, by the public key ID a server operator
+    // adds to the authorized clients for each — never a secret, so logged
+    // plainly.
     let mut logged = Vec::new();
     for destination in &proxy_config.destinations {
-        let entry =
-            flextunnel_core::auth::authorized_key_entry(&destination.client_key.public_key());
-        if !logged.contains(&entry) {
-            log::info!("Client auth key (authorized-keys entry): {entry}");
-            logged.push(entry);
+        let id = flextunnel_core::auth::public_key_id(&destination.client_key.public_key());
+        if !logged.contains(&id) {
+            log::info!("Client auth key (public key ID): {id}");
+            logged.push(id);
         }
     }
 
@@ -128,9 +128,9 @@ pub struct QuickSession {
 /// and is dialed at once and kept connected, because the quick server exits
 /// unless its client shows up soon after it starts.
 ///
-/// `client_key` is the session's pre-generated key, whose authorized-keys
-/// entry the caller already printed for the user to enter on the quick server:
-/// the one key that server admits.
+/// `client_key` is the session's pre-generated key, whose public key ID the
+/// caller already printed for the user to enter on the quick server: the one
+/// client that server admits.
 pub async fn run_quick(quick: QuickSession, client_key: ClientKey) -> Result<()> {
     let relay = RelayConfig::from_settings(
         &quick.relay_urls,

@@ -30,10 +30,10 @@ pub struct ServerConfig {
     /// client; each client pins its `SHA384:` fingerprint
     /// (`server_fingerprint`). Always a file — there is no inline variant.
     pub auth_key_file: Option<PathBuf>,
-    /// File of authorized client keys (ssh-`authorized_keys` style: one
-    /// `mldsa87-sha384:...` entry per line, optional trailing comment).
-    /// Always a file — there is no inline list.
-    pub authorized_keys_file: Option<PathBuf>,
+    /// The authorized-clients file (ssh-`authorized_keys` style: one client's
+    /// `mldsa87-sha384:...` public key ID per line, optionally followed by a
+    /// comment naming the client). Always a file — there is no inline list.
+    pub authorized_clients_file: Option<PathBuf>,
     /// Custom relay URL(s) for failover.
     pub relay_urls: Option<Vec<String>>,
     /// Shared bearer token sent to every custom relay's WebSocket upgrade. Only
@@ -222,7 +222,7 @@ pub struct ClientConfig {
 pub struct ResolvedServer {
     pub secret_file: Option<PathBuf>,
     pub auth_key_file: Option<PathBuf>,
-    pub authorized_keys_file: Option<PathBuf>,
+    pub authorized_clients_file: Option<PathBuf>,
     pub relay_urls: Vec<String>,
     /// Shared bearer token for custom relays (custom relays only).
     pub relay_auth_token: Option<String>,
@@ -500,7 +500,7 @@ pub fn resolve_server(cli: ServerConfig, file: Option<ServerConfig>) -> Result<R
 
     let secret_file = cli.secret_file.or(file.secret_file);
     let auth_key_file = cli.auth_key_file.or(file.auth_key_file);
-    let authorized_keys_file = cli.authorized_keys_file.or(file.authorized_keys_file);
+    let authorized_clients_file = cli.authorized_clients_file.or(file.authorized_clients_file);
 
     // Host aliases are file-only (no CLI flag). Lowercase keys so matching is
     // case-insensitive against a lowercased requested host (DNS hostnames are
@@ -549,7 +549,7 @@ pub fn resolve_server(cli: ServerConfig, file: Option<ServerConfig>) -> Result<R
     Ok(ResolvedServer {
         secret_file: secret_file.map(|p| expand_tilde(&p)),
         auth_key_file: auth_key_file.map(|p| expand_tilde(&p)),
-        authorized_keys_file: authorized_keys_file.map(|p| expand_tilde(&p)),
+        authorized_clients_file: authorized_clients_file.map(|p| expand_tilde(&p)),
         relay_urls: cli.relay_urls.or(file.relay_urls).unwrap_or_default(),
         relay_auth_token: cli.relay_auth_token.or(file.relay_auth_token),
         relay_quic_addr_discovery: cli
@@ -669,15 +669,15 @@ mod tests {
         let toml = r#"
             secret_file = "./server.key"
             auth_key_file = "./server-auth.key"
-            authorized_keys_file = "/etc/flextunnel/authorized_keys"
+            authorized_clients_file = "/etc/flextunnel/authorized_clients"
             relay_urls = ["https://relay.example"]
         "#;
         let cfg: ServerConfig = toml::from_str(toml).unwrap();
         assert_eq!(cfg.secret_file, Some(PathBuf::from("./server.key")));
         assert_eq!(cfg.auth_key_file, Some(PathBuf::from("./server-auth.key")));
         assert_eq!(
-            cfg.authorized_keys_file,
-            Some(PathBuf::from("/etc/flextunnel/authorized_keys"))
+            cfg.authorized_clients_file,
+            Some(PathBuf::from("/etc/flextunnel/authorized_clients"))
         );
         assert_eq!(cfg.relay_urls.as_deref().map(<[_]>::len), Some(1));
     }
@@ -1074,7 +1074,7 @@ mod tests {
     #[test]
     fn unknown_key_is_rejected() {
         // A misspelled key must be a hard error, not silently ignored.
-        let err = toml::from_str::<ServerConfig>("authorized_keyz_file = \"x\"").unwrap_err();
+        let err = toml::from_str::<ServerConfig>("authorized_clientz_file = \"x\"").unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
     }
 
@@ -1268,7 +1268,7 @@ mod tests {
         let server = r#"
             secret_file = "./server.key"
             auth_key_file = "./server-auth.key"
-            authorized_keys_file = "/etc/flextunnel/authorized_keys"
+            authorized_clients_file = "/etc/flextunnel/authorized_clients"
             relay_urls = ["https://relay.example"]
             relay_auth_token = "shared-relay-secret"
             relay_quic_addr_discovery = false

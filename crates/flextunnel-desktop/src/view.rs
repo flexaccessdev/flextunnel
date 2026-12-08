@@ -1454,19 +1454,15 @@ fn destination_detail<'a>(app: &'a App, destination: &'a Destination) -> Element
         },
     ]
     .spacing(8);
-    // The key's authorized-keys entry is not a secret — always shown unmasked
-    // so it can be copied onto the server's authorized-keys file. (The secret never
-    // appears anywhere in the UI.)
+    // The key's public key ID is not a secret — always shown unmasked so it
+    // can be copied into the server's authorized-clients file. (The secret
+    // never appears anywhere in the UI.)
     info = info.push(
         match config::find_key(&app.keys, &destination.auth_key_id) {
             Some(key) => info_row(
                 "Auth key",
-                format!(
-                    "{} ({})",
-                    key.name,
-                    truncate_middle(&key.authorized_key, 14)
-                ),
-                Some(key.authorized_key.clone()),
+                format!("{} ({})", key.name, truncate_middle(&key.public_key_id, 14)),
+                Some(key.public_key_id.clone()),
             ),
             None => info_row("Auth key", "none picked — edit to pick one".into(), None),
         },
@@ -1762,12 +1758,12 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
         ));
         if let Some(key) = config::find_key(&app.keys, &form.auth_key_id) {
             card = card.push(form_row(
-                "Authorized key",
+                "Public key ID",
                 row![
-                    text(truncate_middle(&key.authorized_key, 30))
+                    text(truncate_middle(&key.public_key_id, 30))
                         .size(12)
                         .font(Font::MONOSPACE),
-                    copy_button(key.authorized_key.clone()),
+                    copy_button(key.public_key_id.clone()),
                 ]
                 .spacing(8)
                 .align_y(Center),
@@ -1841,9 +1837,9 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
               through the proxy, or as a forward's remote host, reaches that port on the \
               server machine itself. Auth \
               keys are shared — any number of destinations can pick the same one (manage \
-              them in the Keys pane). The server must authorize the key's entry: on \
-              a flextunnel desktop server under Authorized clients, on a CLI server in its \
-              authorized-keys file."
+              them in the Keys pane). The server must authorize the key by its public key \
+              ID: on a flextunnel desktop server under Authorized clients, on a CLI server \
+              in its authorized-clients file."
         )
         .size(11)
         .style(style::faint_text),
@@ -1923,7 +1919,7 @@ fn server_welcome() -> Element<'static, Message> {
             "2",
             "Authorized clients",
             "Only the devices you authorize can connect: each has an auth key (in the \
-             flextunnel app: Keys), whose authorized key you add here. The server runs \
+             flextunnel app: Keys), whose public key ID you add here. The server runs \
              from the start and refuses everyone until then.",
         ),
         step(
@@ -2085,7 +2081,7 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
                 container(
                     text(
                         "No clients yet. Each device that will connect has an auth key \
-                         (in the flextunnel app: Keys); add its authorized key here.",
+                         (in the flextunnel app: Keys); add its public key ID here.",
                     )
                     .size(12)
                     .style(style::dim_text),
@@ -2099,7 +2095,7 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
     } else {
         let mut clients = column![].spacing(10);
         for client in &server.authorized_clients {
-            let connected = snapshot.connected_clients.contains(&client.authorized_key);
+            let connected = snapshot.connected_clients.contains(&client.public_key_id);
             clients = clients.push(authorized_client_row(app, client, running, connected));
         }
         col = col.push(
@@ -2191,7 +2187,7 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
 }
 
 /// One authorized client: a live dot while the server runs (green once the
-/// client is connected), its name and authorized key, Copy and a two-click
+/// client is connected), its name and public key ID, Copy and a two-click
 /// Remove.
 fn authorized_client_row<'a>(
     app: &'a App,
@@ -2199,7 +2195,7 @@ fn authorized_client_row<'a>(
     running: bool,
     connected: bool,
 ) -> Element<'a, Message> {
-    let confirming = app.confirm_remove_client.as_deref() == Some(client.authorized_key.as_str());
+    let confirming = app.confirm_remove_client.as_deref() == Some(client.public_key_id.as_str());
     let mut title = row![
         dot(if connected { GREEN } else { GRAY }, 8.0),
         text(client.name.as_str()).size(13).font(semibold()),
@@ -2221,7 +2217,7 @@ fn authorized_client_row<'a>(
     if let Some(key) = app
         .keys
         .iter()
-        .find(|k| k.authorized_key == client.authorized_key)
+        .find(|k| k.public_key_id == client.public_key_id)
     {
         title = title.push(
             text(format!("my key \"{}\"", key.name))
@@ -2234,7 +2230,7 @@ fn authorized_client_row<'a>(
             title,
             row![
                 space().width(16),
-                text(truncate_middle(&client.authorized_key, 40))
+                text(truncate_middle(&client.public_key_id, 40))
                     .size(11)
                     .font(Font::MONOSPACE)
                     .style(style::dim_text),
@@ -2242,7 +2238,7 @@ fn authorized_client_row<'a>(
         ]
         .spacing(3)
         .width(Fill),
-        copy_button(client.authorized_key.clone()),
+        copy_button(client.public_key_id.clone()),
         button(
             text(if confirming {
                 "Click again to remove"
@@ -2253,7 +2249,7 @@ fn authorized_client_row<'a>(
         )
         .padding([3, 10])
         .style(style::ghost_danger)
-        .on_press(Message::RemoveClient(client.authorized_key.clone())),
+        .on_press(Message::RemoveClient(client.public_key_id.clone())),
     ]
     .spacing(6)
     .align_y(Center)
@@ -2269,11 +2265,11 @@ fn client_form_view<'a>(
     let mut col = column![
         text("Authorize a client").size(13).font(semibold()),
         form_row(
-            "Authorized key",
+            "Public key ID",
             input(
                 "mldsa87-sha384:…",
-                &form.authorized_key,
-                Message::ClientAuthorizedKeyChanged
+                &form.public_key_id,
+                Message::ClientPublicKeyIdChanged
             ),
         ),
         form_row(
@@ -2290,7 +2286,7 @@ fn client_form_view<'a>(
             !server
                 .authorized_clients
                 .iter()
-                .any(|c| c.authorized_key == k.authorized_key)
+                .any(|c| c.public_key_id == k.public_key_id)
         })
         .map(|k| KeyChoice {
             id: k.id.clone(),
@@ -2310,16 +2306,16 @@ fn client_form_view<'a>(
     }
     col = col.push(
         text(
-            "Only the authorized key of the client's auth key is needed — never its \
+            "Only the public key ID of the client's auth key is needed — never its \
              secret. The flextunnel app shows it under Keys; `flexaccess-keys show-auth-key` \
-             prints it, and a line of an authorized-keys file can be pasted as is.",
+             prints it, and a line of an authorized-clients file can be pasted as is.",
         )
         .size(11)
         .style(style::faint_text),
     );
     // Only nag once something was typed — a fresh form just opened.
     if let Err(message) = &validated
-        && !(form.name.is_empty() && form.authorized_key.is_empty())
+        && !(form.name.is_empty() && form.public_key_id.is_empty())
     {
         col = col.push(text(message.clone()).size(12).color(AMBER));
     }
@@ -2996,7 +2992,7 @@ fn keys_pane(app: &App) -> Element<'_, Message> {
     col = col.push(
         text(
             "These are this computer's client keys, for its destinations. Secret halves live \
-              in the system keychain; names and authorized keys in a local file. Each server \
+              in the system keychain; names and public key IDs in a local file. Each server \
               a key connects to must authorize it.",
         )
         .size(11)
@@ -3058,9 +3054,9 @@ fn key_card<'a>(app: &'a App, key: &'a AuthKey) -> Element<'a, Message> {
     let mut card = column![
         header,
         info_row(
-            "Authorized key",
-            truncate_middle(&key.authorized_key, 30),
-            Some(key.authorized_key.clone()),
+            "Public key ID",
+            truncate_middle(&key.public_key_id, 30),
+            Some(key.public_key_id.clone()),
         ),
     ]
     .spacing(8);
@@ -3091,9 +3087,9 @@ fn key_card<'a>(app: &'a App, key: &'a AuthKey) -> Element<'a, Message> {
 fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
     let validated = form.validate(&app.keys);
 
-    // The secret stays masked; the derived authorized key below is not a
-    // secret and is always shown unmasked (it's what goes on the server's
-    // authorized-keys file).
+    // The secret stays masked; the derived public key ID below is not a
+    // secret and is always shown unmasked (it's what goes in the server's
+    // authorized-clients file).
     let secret = row![
         input("mldsa87-sec:…", &form.secret, Message::KeySecretChanged)
             .secure(true)
@@ -3136,21 +3132,21 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
             .width(Fill),
         ));
     }
-    // The validated key already carries the derived authorized key; deriving it
+    // The validated key already carries the derived public key ID; deriving it
     // again is only needed when validation failed for another reason (e.g. a
     // name clash) but the secret itself parses.
-    let authorized_key = match &validated {
-        Ok(key) => Some(key.authorized_key.clone()),
-        Err(_) => form.authorized_key(),
+    let public_key_id = match &validated {
+        Ok(key) => Some(key.public_key_id.clone()),
+        Err(_) => form.public_key_id(),
     };
-    if let Some(authorized_key) = authorized_key {
+    if let Some(public_key_id) = public_key_id {
         col = col.push(form_row(
-            "Authorized key",
+            "Public key ID",
             row![
-                text(truncate_middle(&authorized_key, 30))
+                text(truncate_middle(&public_key_id, 30))
                     .size(12)
                     .font(Font::MONOSPACE),
-                copy_button(authorized_key),
+                copy_button(public_key_id),
             ]
             .spacing(8)
             .align_y(Center),
