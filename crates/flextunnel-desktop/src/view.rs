@@ -1786,12 +1786,11 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
         form_row(
             "Relay auth token",
             input(
-                "optional, custom relays only",
+                "optional, custom https:// or wss:// relays only",
                 &form.relay_auth_token,
                 Message::RelayAuthTokenChanged,
             )
-            .secure(true)
-            .width(240),
+            .secure(true),
         ),
     ]);
     if crate::app::names_relays(&form.relay_urls) {
@@ -2903,12 +2902,11 @@ fn server_settings_card<'a>(app: &'a App, form: &'a ServerForm) -> Element<'a, M
         form_row(
             "Relay auth token",
             input(
-                "optional, custom relays only",
+                "optional, custom https:// or wss:// relays only",
                 &form.relay_auth_token,
                 Message::ServerRelayAuthTokenChanged,
             )
-            .secure(true)
-            .width(240),
+            .secure(true),
         ),
     ]);
     if crate::app::names_relays(&form.relay_urls) {
