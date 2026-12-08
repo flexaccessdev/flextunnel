@@ -107,8 +107,8 @@ the server proves its own first:
 4. the client sends
    `Hello { version, public_key, signature, client_instance_nonce, duplicate_server_observed }`;
 5. the server checks that `signature` verifies under `public_key` and that the
-   key is one it admits — on its authorized-keys file, or in quick mode the one
-   key whose authorized-keys entry was entered — and replies
+   key is one it admits — its public key ID is in the authorized-clients file,
+   or in quick mode is the one that was entered — and replies
    `HelloResponse { version, accepted, reject_reason, server_instance_nonce }`.
 
 All four are length-prefixed JSON via `signaling::write_message` /
@@ -291,7 +291,7 @@ relocating this guard rail would let it be bypassed. It is written atomically
 ## Concurrency model
 
 The server accepts up to 1024 concurrent QUIC connections and spawns a task
-per data stream. Authorized keys are loaded at startup.
+per data stream. The authorized clients are loaded at startup.
 
 The client runs its local listeners independently of its destinations, so they
 stay bound whatever any connection is doing. Each destination is managed by its
@@ -565,8 +565,8 @@ catches accidental identity reuse.
   authentication rests on iroh's Ed25519 endpoint ids, which only say where to
   dial.
 - Quick mode is the same exchange with keys made for the session: at the
-  prompts the client's user enters the client key's authorized-keys entry on
-  the server, and the server's user hands back the server key's fingerprint.
+  prompts the client's user enters the client key's public key ID on the
+  server, and the server's user hands back the server key's fingerprint.
   The ALPN label selects the protocol and carries no credential.
 - Every admitted client can reach the server's own loopback services (a
   loopback stream request, which a client sends for a destination's
@@ -614,7 +614,7 @@ catches accidental identity reuse.
 | `MAX_CONTROL_MSG_SIZE` | 16 KiB | `proxy/signaling.rs` |
 | `MAX_HTTP_HEADER` | 64 KiB | `proxy/http.rs` |
 | `PROTOCOL_VERSION` | 15 | `proxy/signaling.rs` |
-| auth key encoding | ML-DSA-87, base64url (2592-byte public keys, 4627-byte signatures); authorized-keys entries `mldsa87-sha384:`, server fingerprints `SHA384:` | flexaccess-keys, flexaccess-iroh `auth` |
+| auth key encoding | ML-DSA-87, base64url (2592-byte public keys, 4627-byte signatures); public key IDs `mldsa87-sha384:`, server fingerprints `SHA384:` | flexaccess-keys, flexaccess-iroh `auth` |
 | `ALPN` | `flextunnel/1` | `transport/mod.rs` |
 
 ## Relation to ezvpn

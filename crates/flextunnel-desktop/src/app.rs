@@ -232,13 +232,13 @@ pub enum Message {
     // Authorized clients (the server pane)
     AuthorizeClient,
     ClientNameChanged(String),
-    ClientAuthorizedKeyChanged(String),
+    ClientPublicKeyIdChanged(String),
     /// Fill the client form with one of the app's own auth keys (for a client
     /// on another of the user's machines that shares it).
     ClientUseOwnKey(KeyChoice),
     ClientFormSave,
     ClientFormCancel,
-    /// Two-click removal, by authorized-keys entry.
+    /// Two-click removal, by public key ID.
     RemoveClient(String),
     // Server identity
     /// Copy the identity secret to the clipboard (two-click), to move the
@@ -1005,13 +1005,13 @@ impl KeyForm {
         }
     }
 
-    /// The authorized-keys entry derived from the form's secret, when it
-    /// parses. It is never a secret — the UI shows it unmasked so it can be
-    /// copied onto the server's authorized-keys file.
-    pub fn authorized_key(&self) -> Option<String> {
+    /// The public key ID derived from the form's secret, when it parses. It
+    /// is never a secret — the UI shows it unmasked so it can be copied into
+    /// the server's authorized-clients file.
+    pub fn public_key_id(&self) -> Option<String> {
         flextunnel_core::auth::ClientKey::from_secret_str(self.secret.trim())
             .ok()
-            .map(|key| flextunnel_core::auth::authorized_key_entry(&key.public_key()))
+            .map(|key| flextunnel_core::auth::public_key_id(&key.public_key()))
     }
 
     pub fn validate(&self, keys: &[AuthKey]) -> Result<AuthKey, String> {
@@ -1024,18 +1024,18 @@ impl KeyForm {
         }
         let client_key = flextunnel_core::auth::ClientKey::from_secret_str(secret)
             .map_err(|e| format!("Invalid secret key: {e}"))?;
-        let authorized_key = flextunnel_core::auth::authorized_key_entry(&client_key.public_key());
+        let public_key_id = flextunnel_core::auth::public_key_id(&client_key.public_key());
         // The same keypair twice under two names is an accidental re-add, not
         // a use case — destinations share one entry instead.
         if let Some(other) = keys.iter().find(|k| {
-            k.authorized_key == authorized_key && Some(k.id.as_str()) != self.editing_id.as_deref()
+            k.public_key_id == public_key_id && Some(k.id.as_str()) != self.editing_id.as_deref()
         }) {
             return Err(format!("Key \"{}\" already holds this secret", other.name));
         }
         Ok(AuthKey {
             id: self.editing_id.clone().unwrap_or_else(AuthKey::new_id),
             name,
-            authorized_key,
+            public_key_id,
             secret: secret.into(),
         })
     }
@@ -1313,27 +1313,28 @@ impl ServerForm {
 }
 
 /// Editable buffers for authorizing one client on the server pane: a name for
-/// it and its auth key's authorized-keys entry.
+/// it and its auth key's public key ID.
 #[derive(Default)]
 pub struct ClientForm {
     pub name: String,
-    pub authorized_key: String,
+    pub public_key_id: String,
 }
 
 impl ClientForm {
-    /// Take the authorized key field's new value. An entry with a comment
-    /// (`mldsa87-sha384:... alice laptop`, as it is written in an
-    /// authorized-keys file) is split: the entry stays in the field, and its
-    /// comment names the client unless a name was typed already.
-    fn set_authorized_key(&mut self, value: String) {
+    /// Take the public key ID field's new value. An authorized-clients entry
+    /// with a comment (`mldsa87-sha384:... alice laptop`, as it is written in
+    /// an authorized-clients file) is split: the public key ID stays in the
+    /// field, and the comment names the client unless a name was typed
+    /// already.
+    fn set_public_key_id(&mut self, value: String) {
         match value.trim().split_once(char::is_whitespace) {
-            Some((key, comment)) => {
+            Some((id, comment)) => {
                 if self.name.trim().is_empty() {
                     self.name = normalize_name(comment);
                 }
-                self.authorized_key = key.into();
+                self.public_key_id = id.into();
             }
-            None => self.authorized_key = value,
+            None => self.public_key_id = value,
         }
     }
 
@@ -1348,16 +1349,16 @@ impl ClientForm {
         if clients.iter().any(|c| c.name == name) {
             return Err(format!("Another client is already named \"{name}\""));
         }
-        if self.authorized_key.trim().is_empty() {
-            return Err("Paste the client key's authorized-keys entry (mldsa87-sha384:…)".into());
+        if self.public_key_id.trim().is_empty() {
+            return Err("Paste the client's public key ID (mldsa87-sha384:…)".into());
         }
-        let authorized_key = config::parse_authorized_key(&self.authorized_key)?;
-        if let Some(other) = clients.iter().find(|c| c.authorized_key == authorized_key) {
+        let public_key_id = config::parse_public_key_id(&self.public_key_id)?;
+        if let Some(other) = clients.iter().find(|c| c.public_key_id == public_key_id) {
             return Err(format!("Client \"{}\" already has this key", other.name));
         }
         Ok(AuthorizedClient {
             name,
-            authorized_key,
+            public_key_id,
         })
     }
 }
@@ -1522,8 +1523,7 @@ pub struct App {
     pub identity_form: Option<IdentityChoice>,
     /// The server pane's open "replace authentication key" form.
     pub server_key_form: Option<ServerKeyChoice>,
-    /// Two-click removal guard for an authorized client, by authorized-keys
-    /// entry.
+    /// Two-click removal guard for an authorized client, by public key ID.
     pub confirm_remove_client: Option<String>,
     /// Two-click guard for copying the server's identity secret.
     pub confirm_export_server_secret: bool,
@@ -2289,9 +2289,9 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ClientAuthorizedKeyChanged(value) => {
+            Message::ClientPublicKeyIdChanged(value) => {
                 if let Some(form) = &mut self.client_form {
-                    form.set_authorized_key(value);
+                    form.set_public_key_id(value);
                 }
                 Task::none()
             }
@@ -2300,7 +2300,7 @@ impl App {
                     && let Some(key) = config::find_key(&self.keys, &choice.id)
                 {
                     form.name = key.name.clone();
-                    form.authorized_key = key.authorized_key.clone();
+                    form.public_key_id = key.public_key_id.clone();
                 }
                 Task::none()
             }
@@ -2312,8 +2312,8 @@ impl App {
                 self.client_form = None;
                 Task::none()
             }
-            Message::RemoveClient(authorized_key) => {
-                self.remove_client(authorized_key);
+            Message::RemoveClient(public_key_id) => {
+                self.remove_client(public_key_id);
                 Task::none()
             }
             Message::ExportServerSecret => {
@@ -2795,11 +2795,11 @@ impl App {
         }
     }
 
-    fn remove_client(&mut self, authorized_key: String) {
+    fn remove_client(&mut self, public_key_id: String) {
         self.confirm_export_server_secret = false;
         self.confirm_export_server_auth_secret = false;
-        if self.confirm_remove_client.as_deref() != Some(authorized_key.as_str()) {
-            self.confirm_remove_client = Some(authorized_key);
+        if self.confirm_remove_client.as_deref() != Some(public_key_id.as_str()) {
+            self.confirm_remove_client = Some(public_key_id);
             return;
         }
         self.confirm_remove_client = None;
@@ -2809,7 +2809,7 @@ impl App {
         let before = server.authorized_clients.len();
         server
             .authorized_clients
-            .retain(|c| c.authorized_key != authorized_key);
+            .retain(|c| c.public_key_id != public_key_id);
         if server.authorized_clients.len() == before {
             return;
         }
@@ -3448,7 +3448,7 @@ mod tests {
         vec![AuthKey {
             id: "k1".into(),
             name: "work laptop".into(),
-            authorized_key: "mldsa87-sha384:abc".into(),
+            public_key_id: "mldsa87-sha384:abc".into(),
             secret: "mldsa87-sec:xyz".into(),
         }]
     }
@@ -4330,9 +4330,9 @@ mod tests {
         assert_eq!(key.secret, secret);
         assert!(!key.id.is_empty());
         assert_eq!(
-            Some(key.authorized_key.clone()),
-            form.authorized_key(),
-            "stored authorized key matches the derived one"
+            Some(key.public_key_id.clone()),
+            form.public_key_id(),
+            "stored public key ID matches the derived one"
         );
 
         // Empty name, empty secret, unparsable secret.
@@ -4389,7 +4389,7 @@ mod tests {
 
     fn client_key() -> String {
         let key = flextunnel_core::auth::ClientKey::generate().unwrap();
-        flextunnel_core::auth::authorized_key_entry(&key.public_key())
+        flextunnel_core::auth::public_key_id(&key.public_key())
     }
 
     #[test]
@@ -4484,7 +4484,7 @@ mod tests {
         let mut current = valid_server_form().validate(None).unwrap();
         current.authorized_clients.push(AuthorizedClient {
             name: "laptop".into(),
-            authorized_key: client_key(),
+            public_key_id: client_key(),
         });
         let mut form = ServerForm::edit(&current);
         assert!(form.identity.is_none());
@@ -4594,11 +4594,11 @@ mod tests {
         let key = client_key();
         let form = ClientForm {
             name: "  work   laptop ".into(),
-            authorized_key: format!(" {key} "),
+            public_key_id: format!(" {key} "),
         };
         let client = form.validate(&[]).expect("valid");
         assert_eq!(client.name, "work laptop");
-        assert_eq!(client.authorized_key, key);
+        assert_eq!(client.public_key_id, key);
 
         assert!(
             ClientForm {
@@ -4610,16 +4610,16 @@ mod tests {
         );
         let no_key = ClientForm {
             name: "phone".into(),
-            authorized_key: String::new(),
+            public_key_id: String::new(),
         };
         assert!(no_key.validate(&[]).is_err());
         let bad_key = ClientForm {
             name: "phone".into(),
-            authorized_key: "mldsa87-sha384:nope".into(),
+            public_key_id: "mldsa87-sha384:nope".into(),
         };
         assert!(bad_key.validate(&[]).is_err());
         // The full public key and the server fingerprint are refused where
-        // the authorized-keys entry belongs.
+        // the public key ID belongs.
         let other = flextunnel_core::auth::ClientKey::generate().unwrap();
         for wrong in [
             other.public_str(),
@@ -4627,7 +4627,7 @@ mod tests {
         ] {
             let form = ClientForm {
                 name: "phone".into(),
-                authorized_key: wrong,
+                public_key_id: wrong,
             };
             assert!(form.validate(&[]).is_err());
         }
@@ -4635,23 +4635,23 @@ mod tests {
         let existing = [client];
         let same_name = ClientForm {
             name: "work laptop".into(),
-            authorized_key: client_key(),
+            public_key_id: client_key(),
         };
         assert!(same_name.validate(&existing).is_err(), "duplicate name");
         let same_key = ClientForm {
             name: "phone".into(),
-            authorized_key: key.clone(),
+            public_key_id: key.clone(),
         };
         assert!(same_key.validate(&existing).is_err(), "duplicate key");
     }
 
     #[test]
-    fn pasting_an_authorized_key_entry_names_the_client() {
+    fn pasting_an_authorized_clients_entry_names_the_client() {
         let key = client_key();
         let mut form = ClientForm::default();
-        form.set_authorized_key(format!(" {key}  alice   laptop "));
+        form.set_public_key_id(format!(" {key}  alice   laptop "));
         assert_eq!(
-            (form.name.as_str(), form.authorized_key.as_str()),
+            (form.name.as_str(), form.public_key_id.as_str()),
             ("alice laptop", key.as_str())
         );
 
@@ -4660,9 +4660,9 @@ mod tests {
             name: "phone".into(),
             ..ClientForm::default()
         };
-        named.set_authorized_key(format!("{key} alice laptop"));
+        named.set_public_key_id(format!("{key} alice laptop"));
         assert_eq!(
-            (named.name.as_str(), named.authorized_key.as_str()),
+            (named.name.as_str(), named.public_key_id.as_str()),
             ("phone", key.as_str())
         );
         assert!(named.validate(&[]).is_ok());

@@ -112,10 +112,11 @@ enum ServerAction {
         /// client; clients pin its fingerprint, which is logged at startup.
         #[arg(long)]
         auth_key_file: Option<PathBuf>,
-        /// File of authorized client keys (ssh authorized_keys style: one
-        /// `mldsa87-sha384:...` entry per line, optional trailing comment).
+        /// The authorized-clients file (ssh authorized_keys style: one
+        /// client's `mldsa87-sha384:...` public key ID per line, optionally
+        /// followed by a comment naming the client).
         #[arg(long)]
-        authorized_keys_file: Option<PathBuf>,
+        authorized_clients_file: Option<PathBuf>,
         /// Custom relay server URL(s) for failover (repeatable).
         #[arg(long = "relay-url")]
         relay_urls: Vec<String>,
@@ -141,9 +142,9 @@ enum ServerAction {
         #[arg(long = "exclude-direct-path", value_name = "CIDR")]
         exclude_direct_paths: Vec<String>,
         /// Ephemeral one-off server. Run `client start --quick` FIRST — it
-        /// prints the authorized-keys entry of the client's key for this
-        /// session; enter it at this server's prompt to make that key the
-        /// only one admitted.
+        /// prints the public key ID of the client's key for this session;
+        /// enter it at this server's prompt to make that client the only one
+        /// admitted.
         /// Generates an in-memory identity and authentication key,
         /// full-tunnels all traffic, prints this server's EndpointId and key
         /// fingerprint to enter back at the client's prompts, and exits if
@@ -152,7 +153,7 @@ enum ServerAction {
         #[arg(
             long,
             conflicts_with_all = ["config", "default_config", "secret_file",
-                "auth_key_file", "authorized_keys_file"]
+                "auth_key_file", "authorized_clients_file"]
         )]
         quick: bool,
     },
@@ -222,9 +223,9 @@ enum ClientAction {
         /// (default 300; 0 never closes an idle connection).
         #[arg(long, value_name = "SECS", conflicts_with = "quick")]
         idle_timeout: Option<u64>,
-        /// Ignore any saved config, print the authorized-keys entry of a
-        /// client key made for this session (enter it on the quick server,
-        /// which admits that key alone), and prompt for the server's EndpointId and key
+        /// Ignore any saved config, print the public key ID of a client key
+        /// made for this session (enter it on the quick server, which admits
+        /// that key alone), and prompt for the server's EndpointId and key
         /// fingerprint (pairs with `server start --quick`). Nothing is
         /// persisted.
         #[arg(long, conflicts_with_all = ["config", "auth_key", "auth_key_file"])]
@@ -349,7 +350,7 @@ async fn run_async(command: Command) -> Result<()> {
                     default_config,
                     secret_file,
                     auth_key_file,
-                    authorized_keys_file,
+                    authorized_clients_file,
                     relay_urls,
                     relay_auth_token,
                     relay_quic_addr_discovery,
@@ -360,8 +361,8 @@ async fn run_async(command: Command) -> Result<()> {
         } => {
             log_version();
             if quick {
-                // Ephemeral one-off server: prompt for the authorized-keys
-                // entry of the client's session key and admit that key alone,
+                // Ephemeral one-off server: prompt for the public key ID of
+                // the client's session key and admit that client alone,
                 // then mint an in-memory identity and authentication key,
                 // full-tunnel everything, print the bootstrap, and exit if no
                 // client connects within QUICK_IDLE_TIMEOUT. `--quick` conflicts with
@@ -376,11 +377,11 @@ async fn run_async(command: Command) -> Result<()> {
                 );
                 println!(
                     "Start the client first if you haven't: `flextunnel client start --quick` \
-                     prints the client key to enter below."
+                     prints the public key ID to enter below."
                 );
-                let client_entry = tokio::task::spawn_blocking(|| {
-                    prompt::prompt_authorized_key(
-                        "Client key (shown by `flextunnel client start --quick`)",
+                let client = tokio::task::spawn_blocking(|| {
+                    prompt::prompt_authorized_client(
+                        "Client's public key ID (shown by `flextunnel client start --quick`)",
                     )
                 })
                 .await??;
@@ -401,7 +402,7 @@ async fn run_async(command: Command) -> Result<()> {
                 return run_server(
                     config::resolve_server(cli, None)?,
                     Some(QuickServer {
-                        client_entry,
+                        client,
                         secret,
                         auth_key,
                     }),
@@ -411,7 +412,7 @@ async fn run_async(command: Command) -> Result<()> {
             let cli = config::ServerConfig {
                 secret_file,
                 auth_key_file,
-                authorized_keys_file,
+                authorized_clients_file,
                 relay_urls: (!relay_urls.is_empty()).then_some(relay_urls),
                 relay_auth_token,
                 relay_quic_addr_discovery,
@@ -444,9 +445,9 @@ async fn run_async(command: Command) -> Result<()> {
         } => {
             log_version();
             // `--quick` is a self-contained ephemeral session: it ignores any
-            // saved config, mints a client key for the session (its
-            // authorized-keys entry is printed here for the user to enter on
-            // the quick server, which admits that key alone), prompts for the remaining
+            // saved config, mints a client key for the session (its public
+            // key ID is printed here for the user to enter on the quick
+            // server, which admits that key alone), prompts for the remaining
             // connection details, and then runs a live control panel in this terminal
             // (pairs with `server start --quick`). Both the prompt and the
             // panel need a TTY, so a piped `--quick` fails fast instead of
@@ -460,8 +461,8 @@ async fn run_async(command: Command) -> Result<()> {
                 let client_key = auth::ClientKey::generate()?;
                 println!("Quick mode. Enter connection details (nothing will be saved):");
                 println!(
-                    "  Your client key: {}",
-                    auth::authorized_key_entry(&client_key.public_key())
+                    "  Your public key ID: {}",
+                    auth::public_key_id(&client_key.public_key())
                 );
                 println!(
                     "Enter it at the `flextunnel server start --quick` prompt — the server \
@@ -517,12 +518,11 @@ const QUICK_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Quick-mode (`server start --quick`) parameters for [`run_server`]: `Some`
 /// arms the idle-exit grace timer, skips the single-instance lock and the
-/// key files, and admits the one client key whose authorized-keys entry was
-/// entered.
+/// key files, and admits the one client whose public key ID was entered.
 struct QuickServer {
-    /// The authorized-keys entry of the single client key admitted, entered
-    /// at the prompt.
-    client_entry: auth::AuthorizedKey,
+    /// The single client admitted: the authorized-clients entry (public key
+    /// ID, optionally a name) entered at the prompt.
+    client: auth::AuthorizedClient,
     /// The server's ephemeral in-memory identity. Carried here — never through
     /// the config, which quick mode does not use for keys.
     secret: SecretKey,
@@ -540,7 +540,7 @@ const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// routed set (`routed_domains = ["*"]`, `routed_cidrs = ["0.0.0.0/0", "::/0"]`)
 /// plus a freshly generated in-memory identity, returned *alongside* the config —
 /// quick mode never goes through config files, so no key rides in the config.
-/// No authorized-keys file — the one client key whose authorized-keys entry
+/// No authorized-clients file — the one client key whose public key ID
 /// was entered is the sole credential. Nothing is written to disk. The transport flags stay compatible with
 /// `--quick` and arrive in `flags`, which is kept as given: any relays, with
 /// their token and QUIC address discovery setting, and the direct paths to
@@ -585,19 +585,19 @@ async fn run_server(r: config::ResolvedServer, quick: Option<QuickServer>) -> Re
         None => Some(server::acquire_server_lock(&secret_key.public())?),
     };
 
-    // Likewise its authentication key, and the client keys it admits: a quick
-    // server has no key files, only the key it made and the one client key
-    // whose authorized-keys entry was entered.
+    // Likewise its authentication key, and the clients it admits: a quick
+    // server has no key files, only the key it made and the one client whose
+    // public key ID was entered.
     let (auth_key, authorized_clients) = match &quick {
         Some(q) => (
             q.auth_key.clone(),
-            auth::AuthorizedClients::Entry(q.client_entry.clone()),
+            auth::AuthorizedClients::One(q.client.clone()),
         ),
         None => (
             resolve_server_auth_key(r.auth_key_file.as_deref())?,
-            auth::AuthorizedClients::Keys(match &r.authorized_keys_file {
-                Some(path) => auth::load_authorized_keys(path)
-                    .context("Failed to load the authorized client keys")?,
+            auth::AuthorizedClients::List(match &r.authorized_clients_file {
+                Some(path) => auth::load_authorized_clients(path)
+                    .context("Failed to load the authorized-clients file")?,
                 None => Default::default(),
             }),
         ),
@@ -1106,8 +1106,8 @@ mod cli_tests {
                 "server",
                 "start",
                 "--quick",
-                "--authorized-keys-file",
-                "ak.txt",
+                "--authorized-clients-file",
+                "ac.txt",
             ],
             vec![
                 "flextunnel",
@@ -1166,10 +1166,10 @@ mod cli_tests {
             cli.exclude_direct_paths.as_deref(),
             Some(["10.147.0.0/16".to_string()].as_slice())
         );
-        // No key files in quick mode: the one client key whose authorized-keys
-        // entry was entered is the sole credential. The ephemeral identity is returned
+        // No key files in quick mode: the one client key whose public key ID
+        // was entered is the sole credential. The ephemeral identity is returned
         // alongside — never through the config, which carries no key at all.
-        assert_eq!(cli.authorized_keys_file, None);
+        assert_eq!(cli.authorized_clients_file, None);
         assert_eq!(cli.auth_key_file, None);
         assert_eq!(cli.secret_file, None);
         // Full tunnel: the catch-alls for domains and both IP families.

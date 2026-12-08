@@ -73,25 +73,25 @@ uint16_t flextunnel_protocol_version(void);
 
 /*
  * Generate a fresh client authentication keypair. Writes
- *   {"authorized_key":"mldsa87-sha384:...","created":"<UTC>",
+ *   {"created":"<UTC>","public_key_id":"mldsa87-sha384:...",
  *    "secret_key":"mldsa87-sec:..."}
- * to out_buf. Store the secret key in the keychain; show the authorized-keys
- * entry (never a secret) for the user to put on the server's authorized-keys
+ * to out_buf. Store the secret key in the keychain; show the public key ID
+ * (never a secret) for the user to add to the server's authorized-clients
  * file. The document fits in 512 bytes. Returns 1 on success, 0 if out_buf is
  * too small.
  */
 int flextunnel_generate_client_key(char *out_buf, size_t out_len);
 
 /*
- * Derive the authorized-keys entry ("mldsa87-sha384:...") of a stored secret
+ * Derive the public key ID ("mldsa87-sha384:...") of a stored secret
  * key, so the app can display it unmasked without persisting it separately.
- * On success writes the entry (79 bytes: give it 128) to out_buf and returns
+ * On success writes the ID (79 bytes: give it 128) to out_buf and returns
  * 1. For an invalid secret it writes an error message and returns 0. If
  * out_buf is too small it also returns 0, but out_buf then holds the
  * truncated (NUL-terminated) output — no diagnostic text — so retry with a
  * larger buffer.
  */
-int flextunnel_client_authorized_key(const char *secret_key, char *out_buf, size_t out_len);
+int flextunnel_client_public_key_id(const char *secret_key, char *out_buf, size_t out_len);
 
 /*
  * Start the in-process client: validate the config, optionally bind a
@@ -109,9 +109,9 @@ int flextunnel_client_authorized_key(const char *secret_key, char *out_buf, size
  *       "server_fingerprint":"SHA384:...",
  *       "routed_domains":["*.corp.example"],"routed_cidrs":["10.0.0.0/8"]}]}
  *   auth_key is this client's secret key (from flextunnel_generate_client_key
- *   or `flexaccess-keys generate-auth-key`); its authorized-keys entry
- *   ("mldsa87-sha384:...", flextunnel_client_authorized_key) must be on each
- *   server's authorized_keys_file.
+ *   or `flexaccess-keys generate-auth-key`); its public key ID
+ *   ("mldsa87-sha384:...", flextunnel_client_public_key_id) must be in each
+ *   server's authorized_clients_file.
  *   socks_port is optional; null/omitted disables SOCKS5, 0 requests an
  *   OS-assigned port (read the bound port from the result JSON), and a nonzero
  *   port is required (an in-use port fails the start).
@@ -177,7 +177,8 @@ FlextunnelHandle *flextunnel_start(const char *config_json, char *out_buf, size_
  *   exclude_vpn_paths and exclude_direct_paths are optional,
  *   with the rules they have in flextunnel_start. The server must prove the
  *   key with that fingerprint, as for a destination, and must already list
- *   the client key's authorized-keys entry ("mldsa87-sha384:...").
+ *   the client key's public key ID ("mldsa87-sha384:...") among its
+ *   authorized clients.
  * out_buf/out_len : caller buffer. Once the server has answered it receives
  *   {"routed_domains":["*.corp.example"],"routed_cidrs":["10.0.0.0/8"]}
  *   in the syntax a destination's own lists use; both are empty for a server

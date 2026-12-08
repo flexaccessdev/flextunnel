@@ -20,7 +20,7 @@
 //!   production, so a fixed key is injected here — the only way to reproduce a
 //!   duplicate client id, exactly as the design intends.
 
-use crate::auth::{AuthorizedClients, AuthorizedKey, ClientKey, Fingerprint, ServerKey};
+use crate::auth::{AuthorizedClient, AuthorizedClients, ClientKey, Fingerprint, ServerKey};
 use crate::blocklist::BlockList;
 use crate::error::ProxyError;
 use crate::flexaccess_keys;
@@ -46,7 +46,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// The one authorized client keypair shared by the tests: servers authorize
-/// its authorized-keys entry, clients prove it in their handshakes.
+/// its public key ID, clients prove it in their handshakes.
 fn test_client_key() -> &'static ClientKey {
     static KEY: std::sync::OnceLock<ClientKey> = std::sync::OnceLock::new();
     KEY.get_or_init(|| ClientKey::generate().unwrap())
@@ -74,11 +74,11 @@ fn test_authorized_clients() -> AuthorizedClients {
     authorizing(test_client_key())
 }
 
-/// An authorized-keys set holding only `key`'s entry.
+/// An authorized-clients list holding only `key`'s public key ID.
 fn authorizing(key: &ClientKey) -> AuthorizedClients {
-    AuthorizedClients::Keys(
-        flexaccess_keys::parse_authorized_key_entries(
-            &[crate::auth::authorized_key_entry(&key.public_key())],
+    AuthorizedClients::List(
+        flexaccess_keys::parse_authorized_client_entries(
+            &[crate::auth::public_key_id(&key.public_key())],
             "e2e_tests",
         )
         .unwrap(),
@@ -643,9 +643,7 @@ async fn nothing_connects_before_first_use() {
     assert!(status.connected_since.is_some() && status.client_node_id.is_some());
     assert_eq!(
         server.connected_client_keys(),
-        [crate::auth::authorized_key_entry(
-            &test_client_key().public_key()
-        )]
+        [crate::auth::public_key_id(&test_client_key().public_key())]
     );
 
     // The stream ends; the connection stays for the next request.
@@ -1550,7 +1548,7 @@ async fn a_servers_routes_are_fetched_in_one_connection() {
         &relay,
     ))
     .await
-    .expect("an authorized key is answered");
+    .expect("an authorized client is answered");
     assert_eq!(
         routes,
         ServerRoutes {
@@ -1626,9 +1624,7 @@ async fn a_routes_fetch_with_a_live_tunnels_key_leaves_the_tunnel_alone() {
     assert!(page.starts_with("HTTP/1.1 200"), "{page:.40}");
     assert_eq!(
         server.connected_client_keys(),
-        [crate::auth::authorized_key_entry(
-            &test_client_key().public_key()
-        )]
+        [crate::auth::public_key_id(&test_client_key().public_key())]
     );
     let recorded = BlockList::load(blocklist.clone()).map(|bl| bl.blocked_client_count());
     assert_eq!(recorded.unwrap_or(0), 0, "a client was blocklisted");
@@ -2000,13 +1996,11 @@ async fn prepared_server_serves_an_authorized_client() {
         client_handshake(&client_ep, server_addr, 77, false).await;
     assert!(response.accepted, "authorized client accepted");
     assert_echo_roundtrip(&conn, spawn_echo().await).await;
-    // The live client shows by the authorized-keys entry of the key it
+    // The live client shows by the public key ID of the key it
     // authenticated with, until it leaves.
     assert_eq!(
         running.connected_client_keys(),
-        [crate::auth::authorized_key_entry(
-            &test_client_key().public_key()
-        )]
+        [crate::auth::public_key_id(&test_client_key().public_key())]
     );
     drop((ctrl_send, ctrl_recv));
     conn.close(0u32.into(), b"done");
@@ -2477,24 +2471,24 @@ async fn fetch_status(conn: &Connection, path: &str, accept: Option<&str>) -> St
     String::from_utf8(bytes).unwrap()
 }
 
-/// Quick mode end to end: a server that admits one client key by its
-/// authorized-keys entry, with no authorized-keys document at all, serves the client
-/// that proves that key exactly like any other (tunnel streams pipe), and
-/// turns away a client proving another.
+/// Quick mode end to end: a server that admits one client by its public key
+/// ID, with no authorized-clients file at all, serves the client that proves
+/// that key exactly like any other (tunnel streams pipe), and turns away a
+/// client proving another.
 #[tokio::test]
-async fn quick_server_admits_the_client_key_with_the_entered_entry() {
+async fn quick_server_admits_the_client_with_the_entered_public_key_id() {
     let echo_port = spawn_echo().await;
     let (routed_set, cidrs) = loopback_cidr_set();
 
-    // The client's key is made up front — its authorized-keys entry is what
-    // the user enters at the quick server's prompt.
+    // The client's key is made up front — its public key ID is what the user
+    // enters at the quick server's prompt.
     let client_key = ClientKey::generate().unwrap();
 
     let server_ep = loopback_endpoint(SecretKey::generate(), true).await;
     let server_addr = EndpointAddr::new(server_ep.id()).with_ip_addr(server_ep.bound_sockets()[0]);
     let mut params = base_params(server_ep.id(), temp_blocklist("quickok"));
     params.authorized_clients =
-        AuthorizedClients::Entry(AuthorizedKey::from(client_key.public_key().fingerprint()));
+        AuthorizedClients::One(AuthorizedClient::from(client_key.public_key().id()));
     params.routed_set = routed_set;
     params.routed_cidrs = cidrs;
     spawn_server_params(server_ep, params);
@@ -2504,13 +2498,13 @@ async fn quick_server_admits_the_client_key_with_the_entered_entry() {
         handshake_with_key(&client_ep, server_addr.clone(), &client_key, 1, false).await;
     assert!(
         resp.accepted,
-        "the client key with the entered entry must be accepted: {:?}",
+        "the client whose public key ID was entered must be accepted: {:?}",
         resp.reject_reason
     );
     assert_echo_roundtrip(&conn, echo_port).await;
 
     // Any other key is a stranger's, [`test_client_key`] included: a quick
-    // server has no authorized keys.
+    // server has no authorized-clients file.
     let stranger_ep = loopback_endpoint(SecretKey::generate(), false).await;
     let (_conn, _cs, _cr, resp) = client_handshake(&stranger_ep, server_addr, 2, false).await;
     assert!(!resp.accepted, "another key must be rejected");
@@ -2518,9 +2512,9 @@ async fn quick_server_admits_the_client_key_with_the_entered_entry() {
 
 /// A quick server's one client key reaches the handshake through the shared
 /// startup path ([`crate::server::prepare`]): on a server prepared with its
-/// authorized-keys entry, and a server key of its own, the client that pins that server
-/// key and proves the entered client key is served, and another key is
-/// rejected.
+/// public key ID, and a server key of its own, the client that pins that
+/// server key and proves the entered client key is served, and another key
+/// is rejected.
 #[tokio::test]
 async fn prepared_quick_server_admits_only_the_entered_client() {
     let bl_path = temp_blocklist("prepared-quick");
@@ -2530,8 +2524,8 @@ async fn prepared_quick_server_admits_only_the_entered_client() {
     let prepared = crate::server::prepare(crate::server::ServerOptions {
         secret_key: SecretKey::generate(),
         auth_key: test_server_key().clone(),
-        authorized_clients: AuthorizedClients::Entry(AuthorizedKey::from(
-            client_key.public_key().fingerprint(),
+        authorized_clients: AuthorizedClients::One(AuthorizedClient::from(
+            client_key.public_key().id(),
         )),
         first_client: None,
         relay_urls: Vec::new(),

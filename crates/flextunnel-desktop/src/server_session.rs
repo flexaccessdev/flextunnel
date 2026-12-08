@@ -48,8 +48,8 @@ pub enum ServerPhase {
 pub struct ServerSnapshot {
     pub phase: ServerPhase,
     pub running_since: Option<Instant>,
-    /// The authorized-keys entries of the clients connected right now (empty
-    /// unless running).
+    /// The public key IDs of the clients connected right now (empty unless
+    /// running).
     pub connected_clients: Vec<String>,
     pub last_error: Option<String>,
 }
@@ -121,14 +121,14 @@ pub(crate) struct ServerHandle {
 fn options(server: &ServerConfig) -> anyhow::Result<ServerOptions> {
     let secret_key = flextunnel_core::secret::load_secret_from_string(server.secret.trim())?;
     let auth_key = flextunnel_core::auth::server_key_from_secret_str(&server.auth_secret)?;
-    // The client's name rides along as the authorized-keys comment, so the
-    // server's own logs and status page name it too.
+    // The client's name rides along as its entry's comment, so the server's
+    // own logs and status page name it too.
     let entries: Vec<String> = server
         .authorized_clients
         .iter()
-        .map(|c| format!("{} {}", c.authorized_key, c.name))
+        .map(|c| format!("{} {}", c.public_key_id, c.name))
         .collect();
-    let authorized_keys = flextunnel_core::flexaccess_keys::parse_authorized_key_entries(
+    let clients = flextunnel_core::flexaccess_keys::parse_authorized_client_entries(
         &entries,
         "authorized clients",
     )?;
@@ -141,7 +141,7 @@ fn options(server: &ServerConfig) -> anyhow::Result<ServerOptions> {
     Ok(ServerOptions {
         secret_key,
         auth_key,
-        authorized_clients: flextunnel_core::auth::AuthorizedClients::Keys(authorized_keys),
+        authorized_clients: flextunnel_core::auth::AuthorizedClients::List(clients),
         first_client: None,
         relay_urls: server.relay_urls.clone(),
         relay_auth_token: server.relay_auth_token.clone(),
@@ -343,7 +343,7 @@ mod tests {
             auth_secret: auth_key.to_token(),
             authorized_clients: vec![AuthorizedClient {
                 name: "laptop".into(),
-                authorized_key: flextunnel_core::auth::authorized_key_entry(&client.public_key()),
+                public_key_id: flextunnel_core::auth::public_key_id(&client.public_key()),
             }],
             routed_domains: vec!["*".into()],
             routed_cidrs: Vec::new(),
@@ -366,15 +366,16 @@ mod tests {
         let opts = options(&server).unwrap();
         assert_eq!(opts.secret_key.public().to_string(), server.endpoint_id);
         assert_eq!(opts.auth_key.fingerprint().to_string(), server.fingerprint);
-        let flextunnel_core::auth::AuthorizedClients::Keys(keys) = &opts.authorized_clients else {
-            panic!("a desktop server admits its authorized clients' keys");
+        let flextunnel_core::auth::AuthorizedClients::List(clients) = &opts.authorized_clients
+        else {
+            panic!("a desktop server admits its list of authorized clients");
         };
-        let entries: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        let entries: Vec<String> = clients.iter().map(|client| client.to_string()).collect();
         assert_eq!(
             entries,
             [format!(
                 "{} laptop",
-                server.authorized_clients[0].authorized_key
+                server.authorized_clients[0].public_key_id
             )]
         );
         assert_eq!(opts.routed_domains, server.routed_domains);
@@ -408,8 +409,8 @@ mod tests {
         bad_auth_key.auth_secret = String::new();
         assert!(options(&bad_auth_key).is_err());
 
-        let mut bad_keys = config();
-        bad_keys.authorized_clients[0].authorized_key = "mldsa87-sha384:nope".into();
-        assert!(options(&bad_keys).is_err());
+        let mut bad_client = config();
+        bad_client.authorized_clients[0].public_key_id = "mldsa87-sha384:nope".into();
+        assert!(options(&bad_client).is_err());
     }
 }

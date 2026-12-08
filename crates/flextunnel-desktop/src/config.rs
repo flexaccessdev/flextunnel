@@ -98,17 +98,17 @@ enum Backend {
 
 /// One named client auth keypair, shared across destinations: any number of
 /// destinations can pick the same key to authenticate with (it then only
-/// needs one entry on each server's authorized-keys file).
+/// needs one entry in each server's authorized-clients file).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthKey {
     pub id: String,
     pub name: String,
-    /// The key's authorized-keys entry (`mldsa87-sha384:...`, canonical, no
-    /// comment). Derived from the secret, but stored plaintext on purpose: it
-    /// is not a secret (it's what goes on the server's authorized-keys file),
-    /// and keeping it here lets the UI identify the key even when its
-    /// keychain entry is lost.
-    pub authorized_key: String,
+    /// The key's public key ID (`mldsa87-sha384:...`, canonical). Derived
+    /// from the secret, but stored plaintext on purpose: it is not a secret
+    /// (it's what goes in the server's authorized-clients file), and keeping
+    /// it here lets the UI identify the key even when its keychain entry is
+    /// lost.
+    pub public_key_id: String,
     /// The secret half. Never serialized here: in keychain mode it rides in
     /// the store's encrypted `sealed_keys` blob; the dev file backend re-adds
     /// it via [`StoredKey`].
@@ -464,13 +464,13 @@ fn is_reserved_secret_id(id: &str) -> bool {
         || id.starts_with(DESTINATION_RELAY_PREFIX)
 }
 
-/// One client the server lets in: the authorized-keys entry of the client's
-/// auth key, under a name for it (the entry's comment).
+/// One client the server lets in: the public key ID of the client's auth
+/// key, under a name for it (the comment of an authorized-clients entry).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorizedClient {
     pub name: String,
-    /// `mldsa87-sha384:...`, in its canonical form (no comment).
-    pub authorized_key: String,
+    /// `mldsa87-sha384:...`, in its canonical form.
+    pub public_key_id: String,
 }
 
 /// The app's one server — the desktop equivalent of a `server.toml`, core
@@ -557,13 +557,13 @@ impl ServerConfig {
     }
 }
 
-/// The canonical form of a client key's authorized-keys entry
-/// (`mldsa87-sha384:...`, without the comment a pasted entry may carry), or
-/// why it isn't one.
-pub fn parse_authorized_key(value: &str) -> Result<String, String> {
-    flextunnel_core::auth::parse_authorized_key(value)
-        .map(|entry| flextunnel_core::auth::AuthorizedKey::from(*entry.fingerprint()).to_string())
-        .map_err(|e| format!("Invalid authorized key: {e:#}"))
+/// The canonical form of a client key's public key ID (`mldsa87-sha384:...`,
+/// without the comment a pasted authorized-clients entry may carry), or why
+/// it isn't one.
+pub fn parse_public_key_id(value: &str) -> Result<String, String> {
+    flextunnel_core::auth::parse_authorized_client(value)
+        .map(|client| client.id().to_string())
+        .map_err(|e| format!("Invalid public key ID: {e:#}"))
 }
 
 /// The canonical `SHA384:...` form of a key fingerprint, or why it isn't one.
@@ -580,7 +580,7 @@ pub fn parse_fingerprint(value: &str) -> Result<String, String> {
 /// of these; this is the backstop.
 fn drop_invalid_clients(clients: Vec<AuthorizedClient>) -> Vec<AuthorizedClient> {
     let mut names = std::collections::HashSet::new();
-    let mut entries = std::collections::HashSet::new();
+    let mut public_key_ids = std::collections::HashSet::new();
     clients
         .into_iter()
         .filter(|c| {
@@ -588,9 +588,9 @@ fn drop_invalid_clients(clients: Vec<AuthorizedClient>) -> Vec<AuthorizedClient>
                 log::error!("Ignoring an authorized client: invalid name {:?}", c.name);
                 return false;
             }
-            if parse_authorized_key(&c.authorized_key).as_deref() != Ok(c.authorized_key.as_str()) {
+            if parse_public_key_id(&c.public_key_id).as_deref() != Ok(c.public_key_id.as_str()) {
                 log::error!(
-                    "Ignoring authorized client \"{}\": not a canonical authorized-keys entry",
+                    "Ignoring authorized client \"{}\": not a canonical public key ID",
                     c.name
                 );
                 return false;
@@ -604,7 +604,7 @@ fn drop_invalid_clients(clients: Vec<AuthorizedClient>) -> Vec<AuthorizedClient>
                 );
                 return false;
             }
-            if entries.contains(&c.authorized_key) {
+            if public_key_ids.contains(&c.public_key_id) {
                 log::error!(
                     "Ignoring authorized client \"{}\": another client already holds its key",
                     c.name
@@ -612,7 +612,7 @@ fn drop_invalid_clients(clients: Vec<AuthorizedClient>) -> Vec<AuthorizedClient>
                 return false;
             }
             names.insert(c.name.clone());
-            entries.insert(c.authorized_key.clone());
+            public_key_ids.insert(c.public_key_id.clone());
             true
         })
         .collect()
@@ -924,13 +924,13 @@ fn open_secrets(
 /// keeping the first occurrence of duplicates: an empty id would match
 /// destinations with no key picked, duplicate ids break the destinations' references
 /// and the keychain keying, malformed or duplicate names break the picker,
-/// an authorized-keys entry that is no entry cannot name a usable key,
-/// and a duplicate entry means the same keypair was accidentally added
+/// a public key ID that is not one cannot name a usable key,
+/// and a duplicate one means the same keypair was accidentally added
 /// twice. The form rejects all of these; this is the backstop.
 fn drop_invalid_keys(keys: Vec<AuthKey>) -> Vec<AuthKey> {
     let mut ids = std::collections::HashSet::new();
     let mut names = std::collections::HashSet::new();
-    let mut entries = std::collections::HashSet::new();
+    let mut public_key_ids = std::collections::HashSet::new();
     keys.into_iter()
         .filter(|k| {
             // An empty id would match every destination that has no key picked
@@ -940,7 +940,8 @@ fn drop_invalid_keys(keys: Vec<AuthKey>) -> Vec<AuthKey> {
                 return false;
             }
             // Every check before anything is reserved: a dropped entry must
-            // not shadow a later valid one sharing its id, name or entry.
+            // not shadow a later valid one sharing its id, name or public
+            // key ID.
             if ids.contains(&k.id) {
                 log::error!("Ignoring key \"{}\": duplicate key id {}", k.name, k.id);
                 return false;
@@ -962,23 +963,23 @@ fn drop_invalid_keys(keys: Vec<AuthKey>) -> Vec<AuthKey> {
                 log::error!("Ignoring a key: duplicate key name \"{}\"", k.name);
                 return false;
             }
-            if parse_authorized_key(&k.authorized_key).as_deref() != Ok(k.authorized_key.as_str()) {
+            if parse_public_key_id(&k.public_key_id).as_deref() != Ok(k.public_key_id.as_str()) {
                 log::error!(
-                    "Ignoring key \"{}\": its authorized-keys entry is not canonical",
+                    "Ignoring key \"{}\": its public key ID is not canonical",
                     k.name
                 );
                 return false;
             }
-            if entries.contains(&k.authorized_key) {
+            if public_key_ids.contains(&k.public_key_id) {
                 log::error!(
-                    "Ignoring key \"{}\": another key already holds its authorized-keys entry",
+                    "Ignoring key \"{}\": another key already holds its public key ID",
                     k.name
                 );
                 return false;
             }
             ids.insert(k.id.clone());
             names.insert(k.name.clone());
-            entries.insert(k.authorized_key.clone());
+            public_key_ids.insert(k.public_key_id.clone());
             true
         })
         .collect()
@@ -1383,16 +1384,16 @@ mod tests {
         AuthKey {
             id: "key1".into(),
             name: "work laptop".into(),
-            authorized_key: "mldsa87-sha384:abc".into(),
+            public_key_id: "mldsa87-sha384:abc".into(),
             // Distinctive sentinel so the leak-check assertions match the
             // secret *value* and don't collide with field names.
             secret: "ftc-secret-authtok".into(),
         }
     }
 
-    fn client_authorized_key() -> String {
+    fn client_public_key_id() -> String {
         let key = flextunnel_core::auth::ClientKey::generate().unwrap();
-        flextunnel_core::auth::authorized_key_entry(&key.public_key())
+        flextunnel_core::auth::public_key_id(&key.public_key())
     }
 
     fn server() -> ServerConfig {
@@ -1403,7 +1404,7 @@ mod tests {
             auth_secret: "ftc-secret-serverauth".into(),
             authorized_clients: vec![AuthorizedClient {
                 name: "work laptop".into(),
-                authorized_key: "mldsa87-sha384:abc".into(),
+                public_key_id: "mldsa87-sha384:abc".into(),
             }],
             routed_domains: vec!["*.internal".into()],
             routed_cidrs: vec!["10.0.0.0/8".into()],
@@ -1560,7 +1561,7 @@ mod tests {
         // reference to it.
         assert!(
             json.contains("mldsa87-sha384:abc"),
-            "authorized key dropped: {json}"
+            "public key ID dropped: {json}"
         );
         assert!(
             json.contains("\"auth_key_id\":\"key1\""),
@@ -1941,10 +1942,10 @@ mod tests {
 
     #[test]
     fn invalid_and_duplicate_clients_are_dropped() {
-        let (a_key, b_key) = (client_authorized_key(), client_authorized_key());
-        let client = |name: &str, authorized_key: &str| AuthorizedClient {
+        let (a_key, b_key) = (client_public_key_id(), client_public_key_id());
+        let client = |name: &str, public_key_id: &str| AuthorizedClient {
             name: name.into(),
-            authorized_key: authorized_key.into(),
+            public_key_id: public_key_id.into(),
         };
         let kept = drop_invalid_clients(vec![
             client("laptop", &a_key),
@@ -1965,62 +1966,62 @@ mod tests {
     #[test]
     fn invalid_and_duplicate_keys_are_dropped() {
         let mut a = key();
-        a.authorized_key = client_authorized_key();
+        a.public_key_id = client_public_key_id();
         let mut same_id = a.clone();
         same_id.name = "other".into();
-        same_id.authorized_key = client_authorized_key();
+        same_id.public_key_id = client_public_key_id();
         let mut same_name = a.clone();
         same_name.id = "key2".into();
-        same_name.authorized_key = client_authorized_key();
+        same_name.public_key_id = client_public_key_id();
         let mut same_public = a.clone();
         same_public.id = "key3".into();
         same_public.name = "same pubkey".into();
         let mut bad_name = a.clone();
         bad_name.id = "key4".into();
         bad_name.name = " padded ".into();
-        bad_name.authorized_key = client_authorized_key();
+        bad_name.public_key_id = client_public_key_id();
         let mut empty_id = a.clone();
         empty_id.id = String::new();
         empty_id.name = "no id".into();
-        empty_id.authorized_key = client_authorized_key();
+        empty_id.public_key_id = client_public_key_id();
         // What is no key of this format cannot be half of a usable one: a
         // key of another format, or one not in its canonical spelling.
         let mut not_a_key = a.clone();
         not_a_key.id = "key6".into();
         not_a_key.name = "no key".into();
-        not_a_key.authorized_key = "ed25519-pub:abc".into();
+        not_a_key.public_key_id = "ed25519-pub:abc".into();
         let mut respelled = a.clone();
         respelled.id = "key7".into();
         respelled.name = "respelled".into();
-        respelled.authorized_key = format!(" {}", client_authorized_key());
+        respelled.public_key_id = format!(" {}", client_public_key_id());
         // Dropped for its key, so `not_a_key` took neither its id nor its
         // name from the valid entry after it.
         let mut after_dropped = a.clone();
         after_dropped.id = not_a_key.id.clone();
         after_dropped.name = not_a_key.name.clone();
-        after_dropped.authorized_key = client_authorized_key();
+        after_dropped.public_key_id = client_public_key_id();
         // The server's slot in the sealed secret map.
         let mut reserved_id = a.clone();
         reserved_id.id = SERVER_SECRET_ID.into();
         reserved_id.name = "reserved".into();
-        reserved_id.authorized_key = client_authorized_key();
+        reserved_id.public_key_id = client_public_key_id();
         let mut server_auth_id = a.clone();
         server_auth_id.id = SERVER_AUTH_SECRET_ID.into();
         server_auth_id.name = "server auth".into();
-        server_auth_id.authorized_key = client_authorized_key();
+        server_auth_id.public_key_id = client_public_key_id();
         // The relay tokens' slots: the server's and a destination's.
         let mut server_relay_id = a.clone();
         server_relay_id.id = SERVER_RELAY_SECRET_ID.into();
         server_relay_id.name = "server relay".into();
-        server_relay_id.authorized_key = client_authorized_key();
+        server_relay_id.public_key_id = client_public_key_id();
         let mut destination_relay_id = a.clone();
         destination_relay_id.id = destination_relay_secret_id("00000000deadbeef");
         destination_relay_id.name = "destination relay".into();
-        destination_relay_id.authorized_key = client_authorized_key();
+        destination_relay_id.public_key_id = client_public_key_id();
         let mut unique = a.clone();
         unique.id = "key5".into();
         unique.name = "home".into();
-        unique.authorized_key = client_authorized_key();
+        unique.public_key_id = client_public_key_id();
 
         let kept = drop_invalid_keys(vec![
             a.clone(),

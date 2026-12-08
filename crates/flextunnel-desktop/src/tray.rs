@@ -544,7 +544,7 @@ mod tests {
             .authorized_clients
             .push(crate::config::AuthorizedClient {
                 name: "laptop".into(),
-                authorized_key: "mldsa87-sha384:0".into(),
+                public_key_id: "mldsa87-sha384:0".into(),
             });
         assert_eq!(
             server_line(Some((&with_client, &snapshot(ServerPhase::Running, 1)))),

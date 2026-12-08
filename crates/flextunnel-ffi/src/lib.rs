@@ -50,10 +50,10 @@
 //!
 //! ## Config JSON (input to `flextunnel_start`)
 //!
-//! `auth_key` (the client's `mldsa87-sec:...` secret key, whose
-//! authorized-keys entry, `mldsa87-sha384:...`, must be on each server's
-//! authorized-keys file) and at least one entry in
-//! `destinations` are required; the rest is optional.
+//! `auth_key` (the client's `mldsa87-sec:...` secret key, whose public key
+//! ID, `mldsa87-sha384:...`, must be in each server's authorized-clients
+//! file) and at least one entry in `destinations` are required; the rest is
+//! optional.
 //!
 //! A destination gives a server a `name`: one DNS label (letters, digits and
 //! inner hyphens, up to 63, case-insensitive), unique within the config.
@@ -274,10 +274,10 @@ pub extern "C" fn flextunnel_protocol_version() -> u16 {
 }
 
 /// Generate a fresh client authentication keypair. Writes
-/// `{"authorized_key":"mldsa87-sha384:...","created":"<UTC>","secret_key":"mldsa87-sec:..."}`
+/// `{"created":"<UTC>","public_key_id":"mldsa87-sha384:...","secret_key":"mldsa87-sec:..."}`
 /// to `out_buf`. The app stores the secret key in the keychain and shows the
-/// authorized-keys entry (never a secret) for the user to put on the server's
-/// authorized-keys file. The document fits in 512 bytes. Returns 1 on
+/// public key ID (never a secret) for the user to add to the server's
+/// authorized-clients file. The document fits in 512 bytes. Returns 1 on
 /// success, 0 if `out_buf` is too small.
 ///
 /// # Safety
@@ -302,15 +302,15 @@ fn generate_client_key_json() -> Result<String, String> {
     let key = flextunnel_core::auth::ClientKey::generate().map_err(|e| format!("{e:#}"))?;
     Ok(serde_json::json!({
         "created": flextunnel_core::flexaccess_keys::rfc3339_utc(std::time::SystemTime::now()),
-        "authorized_key": flextunnel_core::auth::authorized_key_entry(&key.public_key()),
+        "public_key_id": flextunnel_core::auth::public_key_id(&key.public_key()),
         "secret_key": key.secret_str(),
     })
     .to_string())
 }
 
-/// Derive the authorized-keys entry (`mldsa87-sha384:...`) of a stored secret
+/// Derive the public key ID (`mldsa87-sha384:...`) of a stored secret
 /// key, so the app can display it unmasked without persisting it separately.
-/// Writes the entry (79 bytes: give it 128) to `out_buf` on success (returns
+/// Writes the ID (79 bytes: give it 128) to `out_buf` on success (returns
 /// 1), or an error message (returns 0) for an invalid secret. A too-small
 /// `out_buf` also returns 0, but then holds the truncated output rather than a
 /// diagnostic.
@@ -320,7 +320,7 @@ fn generate_client_key_json() -> Result<String, String> {
 /// - `out_buf` must point to at least `out_len` writable bytes (may be null
 ///   only if `out_len` is 0).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn flextunnel_client_authorized_key(
+pub unsafe extern "C" fn flextunnel_client_public_key_id(
     secret_key: *const c_char,
     out_buf: *mut c_char,
     out_len: usize,
@@ -336,8 +336,8 @@ pub unsafe extern "C" fn flextunnel_client_authorized_key(
             return 0;
         }
     };
-    match client_authorized_key_str(secret) {
-        Ok(public) => c_int::from(write_cstr(out_buf, out_len, &public)),
+    match client_public_key_id_str(secret) {
+        Ok(id) => c_int::from(write_cstr(out_buf, out_len, &id)),
         Err(message) => {
             write_cstr(out_buf, out_len, &message);
             0
@@ -345,11 +345,10 @@ pub unsafe extern "C" fn flextunnel_client_authorized_key(
     }
 }
 
-/// The authorized-keys entry (`mldsa87-sha384:...`) of the secret key
-/// `secret`.
-fn client_authorized_key_str(secret: &str) -> Result<String, String> {
+/// The public key ID (`mldsa87-sha384:...`) of the secret key `secret`.
+fn client_public_key_id_str(secret: &str) -> Result<String, String> {
     flextunnel_core::auth::ClientKey::from_secret_str(secret.trim())
-        .map(|key| flextunnel_core::auth::authorized_key_entry(&key.public_key()))
+        .map(|key| flextunnel_core::auth::public_key_id(&key.public_key()))
         .map_err(|e| format!("invalid secret key: {e:#}"))
 }
 
@@ -568,7 +567,8 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
 /// `exclude_vpn_paths` and `exclude_direct_paths` are
 /// optional, with the rules they have in a session's config. The server must
 /// prove the key with that fingerprint, as for a destination, and must
-/// already list the client key's authorized-keys entry (`mldsa87-sha384:...`). The server's answer is
+/// already list the client key's public key ID (`mldsa87-sha384:...`) among
+/// its authorized clients. The server's answer is
 ///
 /// ```json
 /// { "routed_domains": ["*.corp.example"], "routed_cidrs": ["10.0.0.0/8"] }
@@ -1561,20 +1561,20 @@ mod tests {
         );
         let doc: serde_json::Value = serde_json::from_str(cstr(&doc)).unwrap();
         let secret = std::ffi::CString::new(doc["secret_key"].as_str().unwrap()).unwrap();
-        let entry = doc["authorized_key"].as_str().unwrap();
-        assert!(entry.starts_with("mldsa87-sha384:"), "{entry}");
-        let authorized_key = |out: &mut [c_char]| unsafe {
-            flextunnel_client_authorized_key(secret.as_ptr(), out.as_mut_ptr(), out.len())
+        let id = doc["public_key_id"].as_str().unwrap();
+        assert!(id.starts_with("mldsa87-sha384:"), "{id}");
+        let public_key_id = |out: &mut [c_char]| unsafe {
+            flextunnel_client_public_key_id(secret.as_ptr(), out.as_mut_ptr(), out.len())
         };
 
-        let mut exact = vec![FILL; entry.len() + 1];
-        assert_eq!(authorized_key(&mut exact), 1);
-        assert_eq!(cstr(&exact), entry);
+        let mut exact = vec![FILL; id.len() + 1];
+        assert_eq!(public_key_id(&mut exact), 1);
+        assert_eq!(cstr(&exact), id);
 
         // One byte short: truncated, and the NUL still lands inside.
-        let mut short = vec![FILL; entry.len()];
-        assert_eq!(authorized_key(&mut short), 0);
-        assert_eq!(cstr(&short), &entry[..entry.len() - 1]);
+        let mut short = vec![FILL; id.len()];
+        assert_eq!(public_key_id(&mut short), 0);
+        assert_eq!(cstr(&short), &id[..id.len() - 1]);
 
         let mut nul_only = vec![FILL; 1];
         assert_eq!(
@@ -1586,7 +1586,7 @@ mod tests {
             unsafe { flextunnel_generate_client_key(ptr::null_mut(), 0) },
             0
         );
-        assert_eq!(authorized_key(&mut []), 0);
+        assert_eq!(public_key_id(&mut []), 0);
     }
 
     /// A refused secret key through the same contracts: no secret at all, one
@@ -1599,7 +1599,7 @@ mod tests {
         let mut err = vec![FILL; 128];
         let refused = |secret: *const c_char, err: &mut [c_char]| {
             let status =
-                unsafe { flextunnel_client_authorized_key(secret, err.as_mut_ptr(), err.len()) };
+                unsafe { flextunnel_client_public_key_id(secret, err.as_mut_ptr(), err.len()) };
             assert_eq!(status, 0);
             cstr(err).to_owned()
         };
@@ -1615,7 +1615,7 @@ mod tests {
         let mut short = vec![FILL; 8];
         assert_eq!(refused(c"not-a-key".as_ptr(), &mut short), "invalid");
         assert_eq!(
-            unsafe { flextunnel_client_authorized_key(ptr::null(), ptr::null_mut(), 0) },
+            unsafe { flextunnel_client_public_key_id(ptr::null(), ptr::null_mut(), 0) },
             0
         );
     }

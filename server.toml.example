@@ -19,15 +19,15 @@ secret_file = "./server.key"
 # --private-key-file server-auth.key` prints it too.
 auth_key_file = "./server-auth.key"
 
-# Authorized client keys — always a file (ssh authorized_keys style). One
-# `mldsa87-sha384:...` entry per line, optional trailing comment naming the
-# key; `#` lines ignored. Clients generate a keypair with `flexaccess-keys
-# generate-auth-key` and you paste its authorized-keys entry (the
+# Authorized clients — always a file (ssh authorized_keys style). One client's
+# `mldsa87-sha384:...` public key ID per line, optional trailing comment
+# naming the client; `#` lines ignored. Clients generate a keypair with
+# `flexaccess-keys generate-auth-key` and you paste its public key ID (the
 # `mldsa87-sha384:` line of the key file, or `flexaccess-keys show-auth-key
 # --private-key-file client.key`) here — the secret never leaves the client.
 # An empty file (or none set) still starts the server, which then refuses
-# every client; restart it after adding keys.
-authorized_keys_file = "./authorized_keys"
+# every client; restart it after adding clients.
+authorized_clients_file = "./authorized_clients"
 
 # Optional iroh tuning.
 # One custom relay is enough. Failover requires at least two distinct relays.

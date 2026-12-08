@@ -1,8 +1,8 @@
 //! Server startup shared by every front-end that runs a flextunnel server —
 //! the CLI's `server start` and the desktop app's built-in server — so both
 //! validate and bind identically. Inputs arrive in memory ([`ServerOptions`]):
-//! loading the identity key, the authentication key and the authorized-keys
-//! document from files is the CLI's business, the desktop keeps them in its
+//! loading the identity key, the authentication key and the authorized
+//! clients from files is the CLI's business, the desktop keeps them in its
 //! own store.
 //!
 //! Startup is split in three so a GUI can react between the steps:
@@ -39,9 +39,9 @@ pub struct ServerOptions {
     /// The server's authentication key (or quick mode's ephemeral one), which
     /// it proves to every client. Clients pin its fingerprint.
     pub auth_key: crate::auth::ServerKey,
-    /// The client keys admitted: an authorized-keys document (an empty one
-    /// admits no one), or in quick mode the one key whose authorized-keys
-    /// entry was entered.
+    /// The clients admitted: an authorized-clients list (an empty one admits
+    /// no one), or in quick mode the one client whose public key ID was
+    /// entered.
     pub authorized_clients: crate::auth::AuthorizedClients,
     /// Fired on the first client connection (quick mode's idle-exit timer).
     pub first_client: Option<Arc<Notify>>,
@@ -132,20 +132,20 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
 
     match &authorized_clients {
         // Allowed, so a server can be set up before its first client: it runs
-        // and refuses every client until a key is authorized.
-        crate::auth::AuthorizedClients::Keys(keys) if keys.is_empty() => log::warn!(
-            "No authorized client keys: every client is refused until one is added and the \
+        // and refuses every client until one is authorized.
+        crate::auth::AuthorizedClients::List(clients) if clients.is_empty() => log::warn!(
+            "No authorized clients: every client is refused until one is added and the \
              server restarted.\n\
              Each client generates a keypair with: flexaccess-keys generate-auth-key -o <FILE>\n\
-             Put each key's authorized-keys entry (one `mldsa87-sha384:...` per line, from \
-             `flexaccess-keys show-auth-key --private-key-file <FILE>`) in the server's \
-             authorized keys."
+             Add each client's public key ID (one `mldsa87-sha384:...` per line, from \
+             `flexaccess-keys show-auth-key --private-key-file <FILE>`) to the server's \
+             authorized clients."
         ),
-        crate::auth::AuthorizedClients::Keys(keys) => {
-            log::info!("Loaded {} authorized client key(s)", keys.len())
+        crate::auth::AuthorizedClients::List(clients) => {
+            log::info!("Loaded {} authorized client(s)", clients.len())
         }
-        crate::auth::AuthorizedClients::Entry(entry) => {
-            log::info!("Quick mode: the one client key admitted is {entry}")
+        crate::auth::AuthorizedClients::One(client) => {
+            log::info!("Quick mode: the one client admitted is {client}")
         }
     }
     let fingerprint = auth_key.fingerprint();
@@ -290,7 +290,7 @@ impl RunningServer {
         &self.endpoint
     }
 
-    /// The authorized keys of the clients connected right now (see
+    /// The public key IDs of the clients connected right now (see
     /// [`ProxyServer::connected_client_keys`]).
     pub fn connected_client_keys(&self) -> Vec<String> {
         self.server.connected_client_keys()
@@ -345,7 +345,7 @@ impl RunningServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{AuthorizedClients, AuthorizedKey, ClientKey};
+    use crate::auth::{AuthorizedClient, AuthorizedClients, ClientKey};
     use flexaccess_iroh::flexaccess_keys::{self, PrivateKey};
 
     fn options(dir: &std::path::Path) -> ServerOptions {
@@ -353,9 +353,9 @@ mod tests {
         ServerOptions {
             secret_key: SecretKey::generate(),
             auth_key: PrivateKey::generate().unwrap().into(),
-            authorized_clients: AuthorizedClients::Keys(
-                flexaccess_keys::parse_authorized_key_entries(
-                    &[crate::auth::authorized_key_entry(&client.public_key())],
+            authorized_clients: AuthorizedClients::List(
+                flexaccess_keys::parse_authorized_client_entries(
+                    &[crate::auth::public_key_id(&client.public_key())],
                     "test",
                 )
                 .unwrap(),
@@ -384,22 +384,22 @@ mod tests {
     }
 
     #[test]
-    fn prepare_accepts_no_client_keys() {
+    fn prepare_accepts_no_authorized_clients() {
         let dir = tempfile::tempdir().unwrap();
         let mut opts = options(dir.path());
-        opts.authorized_clients = AuthorizedClients::Keys(Default::default());
+        opts.authorized_clients = AuthorizedClients::List(Default::default());
         assert!(
             prepare(opts).is_ok(),
             "a server is set up before its first client"
         );
 
         let mut quick = options(dir.path());
-        quick.authorized_clients = AuthorizedClients::Entry(AuthorizedKey::from(
-            ClientKey::generate().unwrap().public_key().fingerprint(),
+        quick.authorized_clients = AuthorizedClients::One(AuthorizedClient::from(
+            ClientKey::generate().unwrap().public_key().id(),
         ));
         assert!(
             prepare(quick).is_ok(),
-            "quick mode needs no authorized-keys document"
+            "quick mode needs no authorized-clients list"
         );
     }
 
