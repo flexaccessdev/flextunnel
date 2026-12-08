@@ -154,7 +154,8 @@ impl std::fmt::Display for DirectPaths {
 /// is the shared crate's crypto provider, which requires ML-KEM-1024 of every
 /// connection an endpoint accepts ([`flexaccess_iroh::crypto`]). mDNS
 /// local-network discovery is on (the shared crate's `mdns` feature; compiled
-/// out on iOS by the crate itself).
+/// out on iOS by the crate itself): both sides look peers up over it, and only
+/// a server, which publishes its address, announces itself on it.
 fn base_builder(
     relay_config: &RelayConfig,
     direct_paths: &DirectPaths,
