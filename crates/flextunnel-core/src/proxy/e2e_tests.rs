@@ -46,7 +46,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// The one authorized client keypair shared by the tests: servers authorize
-/// its public half, clients prove it in their handshakes.
+/// its authorized-keys entry, clients prove it in their handshakes.
 fn test_client_key() -> &'static ClientKey {
     static KEY: std::sync::OnceLock<ClientKey> = std::sync::OnceLock::new();
     KEY.get_or_init(|| ClientKey::generate().unwrap())

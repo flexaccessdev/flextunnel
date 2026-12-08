@@ -109,7 +109,8 @@ int flextunnel_client_authorized_key(const char *secret_key, char *out_buf, size
  *       "server_fingerprint":"SHA384:...",
  *       "routed_domains":["*.corp.example"],"routed_cidrs":["10.0.0.0/8"]}]}
  *   auth_key is this client's secret key (from flextunnel_generate_client_key
- *   or `flexaccess-keys generate-auth-key`); its public half must be on each
+ *   or `flexaccess-keys generate-auth-key`); its authorized-keys entry
+ *   ("mldsa87-sha384:...", flextunnel_client_authorized_key) must be on each
  *   server's authorized_keys_file.
  *   socks_port is optional; null/omitted disables SOCKS5, 0 requests an
  *   OS-assigned port (read the bound port from the result JSON), and a nonzero
@@ -175,8 +176,8 @@ FlextunnelHandle *flextunnel_start(const char *config_json, char *out_buf, size_
  *   relay_urls, relay_auth_token, relay_quic_addr_discovery,
  *   exclude_vpn_paths and exclude_direct_paths are optional,
  *   with the rules they have in flextunnel_start. The server must prove the
- *   key with that fingerprint, as for a destination, and must already
- *   authorize the client key's public half.
+ *   key with that fingerprint, as for a destination, and must already list
+ *   the client key's authorized-keys entry ("mldsa87-sha384:...").
  * out_buf/out_len : caller buffer. Once the server has answered it receives
  *   {"routed_domains":["*.corp.example"],"routed_cidrs":["10.0.0.0/8"]}
  *   in the syntax a destination's own lists use; both are empty for a server

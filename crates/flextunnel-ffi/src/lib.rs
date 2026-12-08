@@ -50,8 +50,9 @@
 //!
 //! ## Config JSON (input to `flextunnel_start`)
 //!
-//! `auth_key` (the client's `mldsa87-sec:...` secret key, whose public half
-//! must be on each server's authorized-keys file) and at least one entry in
+//! `auth_key` (the client's `mldsa87-sec:...` secret key, whose
+//! authorized-keys entry, `mldsa87-sha384:...`, must be on each server's
+//! authorized-keys file) and at least one entry in
 //! `destinations` are required; the rest is optional.
 //!
 //! A destination gives a server a `name`: one DNS label (letters, digits and
@@ -567,7 +568,7 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
 /// `exclude_vpn_paths` and `exclude_direct_paths` are
 /// optional, with the rules they have in a session's config. The server must
 /// prove the key with that fingerprint, as for a destination, and must
-/// already authorize the client key's public half. The server's answer is
+/// already list the client key's authorized-keys entry (`mldsa87-sha384:...`). The server's answer is
 ///
 /// ```json
 /// { "routed_domains": ["*.corp.example"], "routed_cidrs": ["10.0.0.0/8"] }
