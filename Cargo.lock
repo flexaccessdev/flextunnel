@@ -1953,8 +1953,8 @@ dependencies = [
 
 [[package]]
 name = "flexaccess-iroh"
-version = "0.0.33"
-source = "git+https://github.com/flexaccessdev/flexaccess-iroh?tag=v0.0.33#e45d65e2a0ec2ea0e3de71906ce90eaefb7541d2"
+version = "0.0.35"
+source = "git+https://github.com/flexaccessdev/flexaccess-iroh?tag=v0.0.35#18798ad3addd089e40ed8865d800219902225359"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1985,7 +1985,7 @@ dependencies = [
 
 [[package]]
 name = "flextunnel-cli"
-version = "0.0.123"
+version = "0.0.124"
 dependencies = [
  "anyhow",
  "clap",
@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "flextunnel-core"
-version = "0.0.123"
+version = "0.0.124"
 dependencies = [
  "anyhow",
  "askama",
@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "flextunnel-desktop"
-version = "0.0.123"
+version = "0.0.124"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "flextunnel-ffi"
-version = "0.0.123"
+version = "0.0.124"
 dependencies = [
  "android_logger",
  "flextunnel-core",

@@ -49,7 +49,8 @@ auth_key_file = "~/.config/flextunnel/client.key"
 # disable n0 internet discovery (pkarr/DNS). Clients use relay hints, and mDNS
 # local-network discovery stays on. relay_auth_token is an optional shared
 # bearer token sent to every custom relay's WebSocket upgrade; it is only
-# valid with custom relay_urls (rejected with the default iroh relays).
+# valid with custom relay_urls (rejected with the default iroh relays), and
+# only with https:// or wss:// ones, so it never travels unencrypted.
 # relay_urls = ["https://relay.example"]
 # relay_auth_token = "shared-relay-secret"
 

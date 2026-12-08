@@ -35,7 +35,8 @@ authorized_keys_file = "./authorized_keys"
 # server via relay hints instead; mDNS local-network discovery stays on.
 # relay_auth_token is an optional shared bearer token sent to every custom
 # relay's WebSocket upgrade; it is only valid with custom relay_urls (rejected
-# with the default iroh relays).
+# with the default iroh relays), and only with https:// or wss:// ones, so it
+# never travels unencrypted.
 # relay_urls = ["https://relay.example"]
 # relay_auth_token = "shared-relay-secret"
 
