@@ -73,24 +73,25 @@ uint16_t flextunnel_protocol_version(void);
 
 /*
  * Generate a fresh client authentication keypair. Writes
- *   {"created":"<UTC>","public_key":"mldsa87-pub:...",
+ *   {"authorized_key":"mldsa87-sha384:...","created":"<UTC>",
  *    "secret_key":"mldsa87-sec:..."}
- * to out_buf. Store the secret key in the keychain; show the public key (never
- * a secret) for the user to put on the server's authorized-keys file. An
- * ML-DSA-87 public key is about 3.5 KB of text: give the document 4 KiB.
- * Returns 1 on success, 0 if out_buf is too small.
+ * to out_buf. Store the secret key in the keychain; show the authorized-keys
+ * entry (never a secret) for the user to put on the server's authorized-keys
+ * file. The document fits in 512 bytes. Returns 1 on success, 0 if out_buf is
+ * too small.
  */
 int flextunnel_generate_client_key(char *out_buf, size_t out_len);
 
 /*
- * Derive the public key ("mldsa87-pub:...") of a stored secret key, so the
- * app can display it unmasked without persisting it separately. On success
- * writes the public key (about 3.5 KB: give it 4 KiB) to out_buf and returns 1. For an invalid secret it
- * writes an error message and returns 0. If out_buf is too small it also
- * returns 0, but out_buf then holds the truncated (NUL-terminated) output —
- * no diagnostic text — so retry with a larger buffer.
+ * Derive the authorized-keys entry ("mldsa87-sha384:...") of a stored secret
+ * key, so the app can display it unmasked without persisting it separately.
+ * On success writes the entry (79 bytes: give it 128) to out_buf and returns
+ * 1. For an invalid secret it writes an error message and returns 0. If
+ * out_buf is too small it also returns 0, but out_buf then holds the
+ * truncated (NUL-terminated) output — no diagnostic text — so retry with a
+ * larger buffer.
  */
-int flextunnel_client_public_key(const char *secret_key, char *out_buf, size_t out_len);
+int flextunnel_client_authorized_key(const char *secret_key, char *out_buf, size_t out_len);
 
 /*
  * Start the in-process client: validate the config, optionally bind a

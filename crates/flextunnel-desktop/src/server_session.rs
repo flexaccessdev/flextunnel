@@ -48,7 +48,7 @@ pub enum ServerPhase {
 pub struct ServerSnapshot {
     pub phase: ServerPhase,
     pub running_since: Option<Instant>,
-    /// The public keys of the authorized clients connected right now (empty
+    /// The authorized-keys entries of the clients connected right now (empty
     /// unless running).
     pub connected_clients: Vec<String>,
     pub last_error: Option<String>,
@@ -126,7 +126,7 @@ fn options(server: &ServerConfig) -> anyhow::Result<ServerOptions> {
     let entries: Vec<String> = server
         .authorized_clients
         .iter()
-        .map(|c| format!("{} {}", c.public_key, c.name))
+        .map(|c| format!("{} {}", c.authorized_key, c.name))
         .collect();
     let authorized_keys = flextunnel_core::flexaccess_keys::parse_authorized_key_entries(
         &entries,
@@ -343,7 +343,7 @@ mod tests {
             auth_secret: auth_key.to_token(),
             authorized_clients: vec![AuthorizedClient {
                 name: "laptop".into(),
-                public_key: client.public_str(),
+                authorized_key: flextunnel_core::auth::authorized_key_entry(&client.public_key()),
             }],
             routed_domains: vec!["*".into()],
             routed_cidrs: Vec::new(),
@@ -366,12 +366,17 @@ mod tests {
         let opts = options(&server).unwrap();
         assert_eq!(opts.secret_key.public().to_string(), server.endpoint_id);
         assert_eq!(opts.auth_key.fingerprint().to_string(), server.fingerprint);
-        let public = server.authorized_clients[0].public_key.parse().unwrap();
         let flextunnel_core::auth::AuthorizedClients::Keys(keys) = &opts.authorized_clients else {
             panic!("a desktop server admits its authorized clients' keys");
         };
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys.comment(&public), Some("laptop"));
+        let entries: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        assert_eq!(
+            entries,
+            [format!(
+                "{} laptop",
+                server.authorized_clients[0].authorized_key
+            )]
+        );
         assert_eq!(opts.routed_domains, server.routed_domains);
         // On is the core's default, so only off is passed on as a setting.
         assert_eq!(opts.relay_quic_addr_discovery, None);
@@ -404,7 +409,7 @@ mod tests {
         assert!(options(&bad_auth_key).is_err());
 
         let mut bad_keys = config();
-        bad_keys.authorized_clients[0].public_key = "mldsa87-pub:nope".into();
+        bad_keys.authorized_clients[0].authorized_key = "mldsa87-sha384:nope".into();
         assert!(options(&bad_keys).is_err());
     }
 }

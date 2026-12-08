@@ -197,7 +197,7 @@ pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_protocolV
 }
 
 /// `generateClientKey(): String` — the
-/// `{"created":…,"public_key":…,"secret_key":…}` document.
+/// `{"authorized_key":…,"created":…,"secret_key":…}` document.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_generateClientKey<
     'caller,
@@ -214,11 +214,13 @@ pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_generateC
         .0
 }
 
-/// `clientPublicKey(secret: String): String` — the `mldsa87-pub:…` half of a
-/// secret key; throws for one that does not parse, which makes this the
-/// validator for a pasted key too.
+/// `clientAuthorizedKey(secret: String): String` — the authorized-keys entry
+/// (`mldsa87-sha384:…`) of a secret key; throws for one that does not parse,
+/// which makes this the validator for a pasted key too.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_clientPublicKey<'caller>(
+pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_clientAuthorizedKey<
+    'caller,
+>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     secret: JString<'caller>,
@@ -226,8 +228,8 @@ pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_clientPub
     unowned_env
         .with_env(|env| -> NativeResult<RawString> {
             let secret = get_string(env, &secret, "secret")?;
-            let public = crate::client_public_key_str(&secret)?;
-            new_string(env, &public)
+            let entry = crate::client_authorized_key_str(&secret)?;
+            new_string(env, &entry)
         })
         .resolve::<ThrowIllegalState>()
         .0

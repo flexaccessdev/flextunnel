@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use std::io::{self, Write};
 
-use flextunnel_core::auth::{Fingerprint, parse_fingerprint};
+use flextunnel_core::auth::{AuthorizedKey, Fingerprint, parse_authorized_key, parse_fingerprint};
 use flextunnel_core::iroh::EndpointId;
 
 /// What `client start --quick` needs to know that the command line may not
@@ -24,8 +24,8 @@ pub struct QuickClient {
 /// the server's EndpointId and key fingerprint, and each proxy port not
 /// already given on the command line. Never writes a config file — the
 /// collected values live only for this session. The quick client's own
-/// credential is the key it made for the session, whose fingerprint was
-/// entered on the quick server.
+/// credential is the key it made for the session, whose authorized-keys entry
+/// was entered on the quick server.
 pub fn quick_client(socks_port: Option<u16>, http_port: Option<u16>) -> Result<QuickClient> {
     // EndpointId of the server to connect to, and the fingerprint of the key
     // it has to prove (both printed by `server start --quick`).
@@ -62,13 +62,21 @@ fn prompt_endpoint_id(label: &str) -> Result<EndpointId> {
     })
 }
 
-/// Prompt for a key fingerprint (`SHA384:...`) under `label`, re-asking until
-/// it parses. Shared by the quick client (the server key it pins) and the
-/// quick server (the client key it admits) — fingerprints are public, so no
-/// masking is needed.
-pub fn prompt_fingerprint(label: &str) -> Result<Fingerprint> {
+/// Prompt for a server key fingerprint (`SHA384:...`), the one the quick
+/// client pins, under `label`, re-asking until it parses. Fingerprints are
+/// public, so no masking is needed.
+fn prompt_fingerprint(label: &str) -> Result<Fingerprint> {
     prompt_required(label, |value| {
         parse_fingerprint(value).map_err(|err| format!("{err:#} (expected SHA384:...)"))
+    })
+}
+
+/// Prompt for the authorized-keys entry (`mldsa87-sha384:...`) of the client
+/// key the quick server admits, under `label`, re-asking until it parses.
+/// Entries are public, so no masking is needed.
+pub fn prompt_authorized_key(label: &str) -> Result<AuthorizedKey> {
+    prompt_required(label, |value| {
+        parse_authorized_key(value).map_err(|err| format!("{err:#} (expected mldsa87-sha384:...)"))
     })
 }
 

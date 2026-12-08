@@ -3,8 +3,9 @@
 //!
 //! The transcript — each side signing its connection's TLS exporter output,
 //! on ML-KEM-1024 sessions only — is the shared [`flexaccess_iroh::auth`] one,
-//! and the key format and files (`mldsa87-sec:` / `mldsa87-pub:` tokens,
-//! `SHA384:` fingerprints, authorized-keys documents) are
+//! and the key format and files (`mldsa87-sec:` / `mldsa87-pub:` tokens, a
+//! public key's SHA-384 as a `mldsa87-sha384:` authorized-keys entry or a
+//! `SHA384:` server fingerprint, authorized-keys documents) are
 //! [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys)'. This
 //! module owns only what makes it flextunnel's: the context, the key-file
 //! loaders, and which client keys a server admits ([`AuthorizedClients`]).
@@ -16,11 +17,12 @@
 //! which only route.
 //!
 //! Quick mode runs the same exchange with a keypair each side makes for the
-//! session: the server admits the one client key whose fingerprint was entered
-//! on it, and the client pins the fingerprint the server shows.
+//! session: the server admits the one client key whose authorized-keys entry
+//! was entered on it, and the client pins the fingerprint the server shows.
 //!
-//! Generate keys with `flexaccess-keys generate-auth-key`; a key's fingerprint
-//! is `flexaccess-keys show-auth-key --fingerprint`.
+//! Generate keys with `flexaccess-keys generate-auth-key`; a key's
+//! authorized-keys entry is `flexaccess-keys show-auth-key`, its fingerprint
+//! `flexaccess-keys show-auth-key --fingerprint`.
 
 use anyhow::{Context, Result};
 use flexaccess_iroh::auth::{verify_client_session_signature, verify_server_session_signature};
@@ -29,7 +31,7 @@ use iroh::endpoint::Connection;
 use std::path::Path;
 
 pub use flexaccess_iroh::auth::{AuthorizedKeys, ClientKey, ServerKey};
-pub use flexaccess_iroh::flexaccess_keys::Fingerprint;
+pub use flexaccess_iroh::flexaccess_keys::{AuthorizedKey, Fingerprint};
 
 /// flextunnel's domain-separation context for both proofs, so a proof made
 /// for another FlexAccess application sharing the key format and transcript
@@ -41,9 +43,9 @@ const AUTH_CONTEXT: &[u8] = b"flextunnel-auth-v1";
 pub enum AuthorizedClients {
     /// The keys of an authorized-keys document.
     Keys(AuthorizedKeys),
-    /// Quick mode: the one key with this fingerprint, entered on the server
-    /// for the session.
-    Fingerprint(Fingerprint),
+    /// Quick mode: the one key this authorized-keys entry names, entered on
+    /// the server for the session.
+    Entry(AuthorizedKey),
 }
 
 impl AuthorizedClients {
@@ -52,7 +54,7 @@ impl AuthorizedClients {
     pub fn admits(&self, public: &PublicKey) -> bool {
         match self {
             Self::Keys(keys) => keys.contains(public),
-            Self::Fingerprint(fingerprint) => fingerprint.matches(public),
+            Self::Entry(entry) => entry.fingerprint().matches(public),
         }
     }
 
@@ -60,7 +62,7 @@ impl AuthorizedClients {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Keys(keys) => keys.is_empty(),
-            Self::Fingerprint(_) => false,
+            Self::Entry(_) => false,
         }
     }
 }
@@ -120,10 +122,9 @@ pub fn server_key_from_secret_str(secret: &str) -> Result<ServerKey> {
     Ok(private.into())
 }
 
-/// Parse the fingerprint of an authentication key: a server's, which a client
-/// pins, or in quick mode a client's, which the server admits (`SHA384:...`, as
-/// a server logs its own at startup and `flexaccess-keys show-auth-key
-/// --fingerprint` prints it).
+/// Parse the fingerprint of a server's authentication key, which a client pins
+/// (`SHA384:...`, as a server logs its own at startup and `flexaccess-keys
+/// show-auth-key --fingerprint` prints it).
 pub fn parse_fingerprint(fingerprint: &str) -> Result<Fingerprint> {
     fingerprint
         .trim()
@@ -146,11 +147,36 @@ pub fn load_server_key_from_file(path: &Path) -> Result<ServerKey> {
     Ok(private.into())
 }
 
-/// Load the server's authorized client public keys (shared authorized-keys
-/// document: one `mldsa87-pub:...` per line, optional trailing comment, `#`
+/// Load the server's authorized client keys (shared authorized-keys document:
+/// one `mldsa87-sha384:...` entry per line, optional trailing comment, `#`
 /// lines and blank lines ignored).
 pub fn load_authorized_keys(path: &Path) -> Result<AuthorizedKeys> {
     flexaccess_keys::load_authorized_keys(path).map_err(anyhow::Error::from)
+}
+
+/// The authorized-keys entry (`mldsa87-sha384:...`, no comment) that admits
+/// `public` on a server: what a client's owner adds to the server's
+/// authorized keys, as `flexaccess-keys show-auth-key` prints it.
+pub fn authorized_key_entry(public: &PublicKey) -> String {
+    AuthorizedKey::from(public.fingerprint()).to_string()
+}
+
+/// Parse one authorized-keys entry, a line of an authorized-keys document:
+/// `mldsa87-sha384:...`, optionally followed by a comment naming the key.
+pub fn parse_authorized_key(entry: &str) -> Result<AuthorizedKey> {
+    let entry = entry.trim();
+    anyhow::ensure!(
+        !entry.contains(['\n', '\r']),
+        "An authorized-keys entry is one line"
+    );
+    let keys =
+        flexaccess_keys::parse_authorized_keys(entry, "entry").map_err(anyhow::Error::from)?;
+    keys.iter().next().with_context(|| {
+        format!(
+            "No authorized-keys entry: expected {}...",
+            flexaccess_keys::AUTHORIZED_KEY_PREFIX
+        )
+    })
 }
 
 #[cfg(test)]
@@ -187,13 +213,13 @@ mod tests {
 
     #[test]
     fn key_files_load_through_the_shared_format() {
-        let key = ClientKey::generate().unwrap();
+        let private = flexaccess_keys::PrivateKey::generate().unwrap();
+        let key = ClientKey::from(private.clone());
         let mut file = NamedTempFile::new().unwrap();
-        writeln!(
+        write!(
             file,
-            "# Public key: {} alice\n{}",
-            key.public_str(),
-            key.secret_str()
+            "{}",
+            private.to_key_file(std::time::SystemTime::now())
         )
         .unwrap();
         assert_eq!(
@@ -207,15 +233,45 @@ mod tests {
         );
 
         let mut authorized = NamedTempFile::new().unwrap();
-        writeln!(authorized, "# clients\n{} alice laptop", key.public_str()).unwrap();
+        let entry = authorized_key_entry(&key.public_key());
+        writeln!(authorized, "# clients\n{entry} alice laptop").unwrap();
         let keys = load_authorized_keys(authorized.path()).unwrap();
         assert!(keys.contains(&key.public_key()));
         assert_eq!(keys.comment(&key.public_key()), Some("alice laptop"));
 
-        // A secret key pasted into the authorized-keys file is rejected.
-        let mut wrong = NamedTempFile::new().unwrap();
-        writeln!(wrong, "{}", key.secret_str()).unwrap();
-        assert!(load_authorized_keys(wrong.path()).is_err());
+        // A secret key, a full public key or a server fingerprint pasted into
+        // the authorized-keys file is rejected.
+        for wrong_line in [
+            key.secret_str(),
+            key.public_str(),
+            key.public_key().fingerprint().to_string(),
+        ] {
+            let mut wrong = NamedTempFile::new().unwrap();
+            writeln!(wrong, "{wrong_line}").unwrap();
+            assert!(load_authorized_keys(wrong.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn one_authorized_key_entry_parses_with_its_comment() {
+        let key = ClientKey::generate().unwrap();
+        let entry = authorized_key_entry(&key.public_key());
+        assert!(entry.starts_with(flexaccess_keys::AUTHORIZED_KEY_PREFIX));
+
+        let parsed = parse_authorized_key(&format!("  {entry}  alice laptop \n")).unwrap();
+        assert!(parsed.fingerprint().matches(&key.public_key()));
+        assert_eq!(parsed.comment(), "alice laptop");
+        assert_eq!(parse_authorized_key(&entry).unwrap().to_string(), entry);
+
+        for bad in [
+            String::new(),
+            "# only a comment".to_string(),
+            format!("{entry}\n{entry}"),
+            key.public_str(),
+            key.public_key().fingerprint().to_string(),
+        ] {
+            assert!(parse_authorized_key(&bad).is_err(), "{bad:.40}");
+        }
     }
 
     #[test]
@@ -226,26 +282,33 @@ mod tests {
         let parsed = parse_fingerprint(&format!("  {printed}\n")).unwrap();
         assert!(parsed.matches(&key.public_key()));
 
-        // Not a fingerprint: another hash, a public key, an endpoint id.
+        // Not a fingerprint: another hash, a public key, the key's
+        // authorized-keys entry, an endpoint id.
         assert!(parse_fingerprint("SHA256:abc").is_err());
         assert!(parse_fingerprint(&key.public_str()).is_err());
+        assert!(parse_fingerprint(&authorized_key_entry(&key.public_key())).is_err());
         assert!(parse_fingerprint(&iroh::SecretKey::generate().public().to_string()).is_err());
     }
 
     #[test]
-    fn a_server_admits_its_authorized_keys_or_the_one_fingerprint() {
+    fn a_server_admits_its_authorized_keys_or_the_one_entry() {
         let alice = ClientKey::generate().unwrap();
         let mallory = ClientKey::generate().unwrap();
+        let alice_entry = authorized_key_entry(&alice.public_key());
 
         let keys = AuthorizedClients::Keys(
-            flexaccess_keys::parse_authorized_key_entries(&[alice.public_str()], "test").unwrap(),
+            flexaccess_keys::parse_authorized_key_entries(
+                std::slice::from_ref(&alice_entry),
+                "test",
+            )
+            .unwrap(),
         );
         assert!(keys.admits(&alice.public_key()));
         assert!(!keys.admits(&mallory.public_key()));
         assert!(!keys.is_empty());
         assert!(AuthorizedClients::Keys(AuthorizedKeys::default()).is_empty());
 
-        let quick = AuthorizedClients::Fingerprint(alice.public_key().fingerprint());
+        let quick = AuthorizedClients::Entry(parse_authorized_key(&alice_entry).unwrap());
         assert!(quick.admits(&alice.public_key()));
         assert!(!quick.admits(&mallory.public_key()));
         assert!(!quick.is_empty());

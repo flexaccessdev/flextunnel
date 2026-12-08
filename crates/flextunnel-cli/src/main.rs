@@ -112,8 +112,8 @@ enum ServerAction {
         /// client; clients pin its fingerprint, which is logged at startup.
         #[arg(long)]
         auth_key_file: Option<PathBuf>,
-        /// File of authorized client public keys (ssh authorized_keys style:
-        /// one `mldsa87-pub:...` per line, optional trailing comment).
+        /// File of authorized client keys (ssh authorized_keys style: one
+        /// `mldsa87-sha384:...` entry per line, optional trailing comment).
         #[arg(long)]
         authorized_keys_file: Option<PathBuf>,
         /// Custom relay server URL(s) for failover (repeatable).
@@ -141,8 +141,9 @@ enum ServerAction {
         #[arg(long = "exclude-direct-path", value_name = "CIDR")]
         exclude_direct_paths: Vec<String>,
         /// Ephemeral one-off server. Run `client start --quick` FIRST — it
-        /// prints the fingerprint of the client's key for this session; enter
-        /// it at this server's prompt to make that key the only one admitted.
+        /// prints the authorized-keys entry of the client's key for this
+        /// session; enter it at this server's prompt to make that key the
+        /// only one admitted.
         /// Generates an in-memory identity and authentication key,
         /// full-tunnels all traffic, prints this server's EndpointId and key
         /// fingerprint to enter back at the client's prompts, and exits if
@@ -221,9 +222,9 @@ enum ClientAction {
         /// (default 300; 0 never closes an idle connection).
         #[arg(long, value_name = "SECS", conflicts_with = "quick")]
         idle_timeout: Option<u64>,
-        /// Ignore any saved config, print the fingerprint of a client key made
-        /// for this session (enter it on the quick server, which admits that
-        /// key alone), and prompt for the server's EndpointId and key
+        /// Ignore any saved config, print the authorized-keys entry of a
+        /// client key made for this session (enter it on the quick server,
+        /// which admits that key alone), and prompt for the server's EndpointId and key
         /// fingerprint (pairs with `server start --quick`). Nothing is
         /// persisted.
         #[arg(long, conflicts_with_all = ["config", "auth_key", "auth_key_file"])]
@@ -359,11 +360,11 @@ async fn run_async(command: Command) -> Result<()> {
         } => {
             log_version();
             if quick {
-                // Ephemeral one-off server: prompt for the fingerprint of the
-                // client's session key and admit that key alone, then mint an
-                // in-memory identity and authentication key, full-tunnel
-                // everything, print the bootstrap, and exit if no client
-                // connects within QUICK_IDLE_TIMEOUT. `--quick` conflicts with
+                // Ephemeral one-off server: prompt for the authorized-keys
+                // entry of the client's session key and admit that key alone,
+                // then mint an in-memory identity and authentication key,
+                // full-tunnel everything, print the bootstrap, and exit if no
+                // client connects within QUICK_IDLE_TIMEOUT. `--quick` conflicts with
                 // the config/key flags (clap-enforced), so the ephemeral
                 // values are the whole configuration. The prompt needs a TTY,
                 // so a piped `--quick` fails fast.
@@ -375,11 +376,11 @@ async fn run_async(command: Command) -> Result<()> {
                 );
                 println!(
                     "Start the client first if you haven't: `flextunnel client start --quick` \
-                     prints the client key fingerprint to enter below."
+                     prints the client key to enter below."
                 );
-                let client_fingerprint = tokio::task::spawn_blocking(|| {
-                    prompt::prompt_fingerprint(
-                        "Client key fingerprint (shown by `flextunnel client start --quick`)",
+                let client_entry = tokio::task::spawn_blocking(|| {
+                    prompt::prompt_authorized_key(
+                        "Client key (shown by `flextunnel client start --quick`)",
                     )
                 })
                 .await??;
@@ -400,7 +401,7 @@ async fn run_async(command: Command) -> Result<()> {
                 return run_server(
                     config::resolve_server(cli, None)?,
                     Some(QuickServer {
-                        client_fingerprint,
+                        client_entry,
                         secret,
                         auth_key,
                     }),
@@ -444,8 +445,8 @@ async fn run_async(command: Command) -> Result<()> {
             log_version();
             // `--quick` is a self-contained ephemeral session: it ignores any
             // saved config, mints a client key for the session (its
-            // fingerprint is printed here for the user to enter on the quick
-            // server, which admits that key alone), prompts for the remaining
+            // authorized-keys entry is printed here for the user to enter on
+            // the quick server, which admits that key alone), prompts for the remaining
             // connection details, and then runs a live control panel in this terminal
             // (pairs with `server start --quick`). Both the prompt and the
             // panel need a TTY, so a piped `--quick` fails fast instead of
@@ -459,8 +460,8 @@ async fn run_async(command: Command) -> Result<()> {
                 let client_key = auth::ClientKey::generate()?;
                 println!("Quick mode. Enter connection details (nothing will be saved):");
                 println!(
-                    "  Your client key fingerprint: {}",
-                    client_key.public_key().fingerprint()
+                    "  Your client key: {}",
+                    auth::authorized_key_entry(&client_key.public_key())
                 );
                 println!(
                     "Enter it at the `flextunnel server start --quick` prompt — the server \
@@ -516,11 +517,12 @@ const QUICK_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Quick-mode (`server start --quick`) parameters for [`run_server`]: `Some`
 /// arms the idle-exit grace timer, skips the single-instance lock and the
-/// key files, and admits the one client key whose fingerprint was entered.
+/// key files, and admits the one client key whose authorized-keys entry was
+/// entered.
 struct QuickServer {
-    /// The fingerprint of the single client key admitted, entered at the
-    /// prompt.
-    client_fingerprint: auth::Fingerprint,
+    /// The authorized-keys entry of the single client key admitted, entered
+    /// at the prompt.
+    client_entry: auth::AuthorizedKey,
     /// The server's ephemeral in-memory identity. Carried here — never through
     /// the config, which quick mode does not use for keys.
     secret: SecretKey,
@@ -538,8 +540,8 @@ const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// routed set (`routed_domains = ["*"]`, `routed_cidrs = ["0.0.0.0/0", "::/0"]`)
 /// plus a freshly generated in-memory identity, returned *alongside* the config —
 /// quick mode never goes through config files, so no key rides in the config.
-/// No authorized-keys file — the one client key whose fingerprint was entered
-/// is the sole credential. Nothing is written to disk. The transport flags stay compatible with
+/// No authorized-keys file — the one client key whose authorized-keys entry
+/// was entered is the sole credential. Nothing is written to disk. The transport flags stay compatible with
 /// `--quick` and arrive in `flags`, which is kept as given: any relays, with
 /// their token and QUIC address discovery setting, and the direct paths to
 /// keep off.
@@ -585,11 +587,11 @@ async fn run_server(r: config::ResolvedServer, quick: Option<QuickServer>) -> Re
 
     // Likewise its authentication key, and the client keys it admits: a quick
     // server has no key files, only the key it made and the one client key
-    // whose fingerprint was entered.
+    // whose authorized-keys entry was entered.
     let (auth_key, authorized_clients) = match &quick {
         Some(q) => (
             q.auth_key.clone(),
-            auth::AuthorizedClients::Fingerprint(q.client_fingerprint),
+            auth::AuthorizedClients::Entry(q.client_entry.clone()),
         ),
         None => (
             resolve_server_auth_key(r.auth_key_file.as_deref())?,
@@ -1164,8 +1166,8 @@ mod cli_tests {
             cli.exclude_direct_paths.as_deref(),
             Some(["10.147.0.0/16".to_string()].as_slice())
         );
-        // No key files in quick mode: the one client key whose fingerprint was
-        // entered is the sole credential. The ephemeral identity is returned
+        // No key files in quick mode: the one client key whose authorized-keys
+        // entry was entered is the sole credential. The ephemeral identity is returned
         // alongside — never through the config, which carries no key at all.
         assert_eq!(cli.authorized_keys_file, None);
         assert_eq!(cli.auth_key_file, None);

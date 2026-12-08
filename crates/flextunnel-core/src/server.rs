@@ -40,8 +40,8 @@ pub struct ServerOptions {
     /// it proves to every client. Clients pin its fingerprint.
     pub auth_key: crate::auth::ServerKey,
     /// The client keys admitted: an authorized-keys document (an empty one
-    /// admits no one), or in quick mode the one key whose fingerprint was
-    /// entered.
+    /// admits no one), or in quick mode the one key whose authorized-keys
+    /// entry was entered.
     pub authorized_clients: crate::auth::AuthorizedClients,
     /// Fired on the first client connection (quick mode's idle-exit timer).
     pub first_client: Option<Arc<Notify>>,
@@ -137,15 +137,15 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
             "No authorized client keys: every client is refused until one is added and the \
              server restarted.\n\
              Each client generates a keypair with: flexaccess-keys generate-auth-key -o <FILE>\n\
-             Put each key's authorized-key entry (one `mldsa87-pub:...` per line, from \
+             Put each key's authorized-keys entry (one `mldsa87-sha384:...` per line, from \
              `flexaccess-keys show-auth-key --private-key-file <FILE>`) in the server's \
              authorized keys."
         ),
         crate::auth::AuthorizedClients::Keys(keys) => {
             log::info!("Loaded {} authorized client key(s)", keys.len())
         }
-        crate::auth::AuthorizedClients::Fingerprint(fingerprint) => {
-            log::info!("Quick mode: the one client key admitted is {fingerprint}")
+        crate::auth::AuthorizedClients::Entry(entry) => {
+            log::info!("Quick mode: the one client key admitted is {entry}")
         }
     }
     let fingerprint = auth_key.fingerprint();
@@ -345,7 +345,7 @@ impl RunningServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{AuthorizedClients, ClientKey};
+    use crate::auth::{AuthorizedClients, AuthorizedKey, ClientKey};
     use flexaccess_iroh::flexaccess_keys::{self, PrivateKey};
 
     fn options(dir: &std::path::Path) -> ServerOptions {
@@ -354,8 +354,11 @@ mod tests {
             secret_key: SecretKey::generate(),
             auth_key: PrivateKey::generate().unwrap().into(),
             authorized_clients: AuthorizedClients::Keys(
-                flexaccess_keys::parse_authorized_key_entries(&[client.public_str()], "test")
-                    .unwrap(),
+                flexaccess_keys::parse_authorized_key_entries(
+                    &[crate::auth::authorized_key_entry(&client.public_key())],
+                    "test",
+                )
+                .unwrap(),
             ),
             first_client: None,
             relay_urls: Vec::new(),
@@ -391,9 +394,9 @@ mod tests {
         );
 
         let mut quick = options(dir.path());
-        quick.authorized_clients = AuthorizedClients::Fingerprint(
+        quick.authorized_clients = AuthorizedClients::Entry(AuthorizedKey::from(
             ClientKey::generate().unwrap().public_key().fingerprint(),
-        );
+        ));
         assert!(
             prepare(quick).is_ok(),
             "quick mode needs no authorized-keys document"

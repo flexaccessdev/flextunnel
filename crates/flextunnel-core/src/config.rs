@@ -30,9 +30,9 @@ pub struct ServerConfig {
     /// client; each client pins its `SHA384:` fingerprint
     /// (`server_fingerprint`). Always a file — there is no inline variant.
     pub auth_key_file: Option<PathBuf>,
-    /// File of authorized client public keys (ssh-`authorized_keys` style: one
-    /// `mldsa87-pub:...` per line, optional trailing comment). Always a
-    /// file — there is no inline list.
+    /// File of authorized client keys (ssh-`authorized_keys` style: one
+    /// `mldsa87-sha384:...` entry per line, optional trailing comment).
+    /// Always a file — there is no inline list.
     pub authorized_keys_file: Option<PathBuf>,
     /// Custom relay URL(s) for failover.
     pub relay_urls: Option<Vec<String>>,

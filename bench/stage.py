@@ -108,14 +108,15 @@ def keys(out, linux_bin, versions, ed25519):
         keygen = ed25519.get(name, "flexaccess-keys")
         ck = os.path.join(k, f"client-{name}.key")
         if not os.path.exists(ck):
-            sh([keygen, "generate-auth-key", "bench", "-o", ck])
-        pub = re.search(r"(ed25519|mldsa87)-pub:\S+", sh([keygen, "show-auth-key", "--private-key-file", ck]))[0]
+            sh([keygen, "generate-auth-key", "-o", ck])
+        entry = re.search(r"(ed25519-pub|mldsa87-pub|mldsa87-sha384):\S+",
+                          sh([keygen, "show-auth-key", "--private-key-file", ck]))[0]
         with open(os.path.join(k, f"authorized_keys-{name}"), "w") as f:
-            f.write(f"{pub} bench\n")
+            f.write(f"{entry} bench\n")
         if name not in ed25519:
             ak = os.path.join(k, f"server-auth-{name}.key")
             if not os.path.exists(ak):
-                sh(["flexaccess-keys", "generate-auth-key", "bench server", "-o", ak])
+                sh(["flexaccess-keys", "generate-auth-key", "-o", ak])
             fingerprints[name] = re.search(r"SHA384:\S+", sh(["flexaccess-keys", "show-auth-key", "--fingerprint",
                                                               "--private-key-file", ak]))[0]
     return k, node, fingerprints
