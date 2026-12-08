@@ -383,8 +383,8 @@ pub async fn fetch_server_routes(query: RoutesQuery) -> Result<ServerRoutes, Str
         // client's.
         Ok(Err(ProxyError::AuthenticationFailed(reason))) => Err(format!(
             "No answer from the server: {reason}. It answers a client whose auth key's \
-             public half it authorizes, and only a server that proves the key with the \
-             fingerprint above is asked."
+             authorized key (mldsa87-sha384:…) it lists, and only a server that proves \
+             the key with the fingerprint above is asked."
         )),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("The request to the server could not be made".into()),
@@ -1188,7 +1188,7 @@ mod tests {
         AuthKey {
             id: id.into(),
             name: format!("key {id}"),
-            public_key: format!("mldsa87-pub:{id}"),
+            authorized_key: format!("mldsa87-sha384:{id}"),
             secret: secret.into(),
         }
     }

@@ -139,8 +139,8 @@ impl ServerProof {
 pub struct Hello {
     pub version: u16,
     /// The client's authentication public key (`mldsa87-pub:...`), which the
-    /// server must authorize: by its authorized-keys file, or in quick mode
-    /// by the fingerprint entered on it.
+    /// server must authorize: by its entry (`mldsa87-sha384:...`) in its
+    /// authorized-keys file, or in quick mode the entry entered on it.
     pub public_key: String,
     /// base64url ML-DSA-87 signature of the connection's TLS session under
     /// that key (see `auth::sign_client_proof`), so a captured `Hello` proves

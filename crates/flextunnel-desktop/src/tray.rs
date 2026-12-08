@@ -381,7 +381,9 @@ mod tests {
     fn snapshot(phase: ServerPhase, clients: usize) -> ServerSnapshot {
         ServerSnapshot {
             phase,
-            connected_clients: (0..clients).map(|i| format!("mldsa87-pub:{i}")).collect(),
+            connected_clients: (0..clients)
+                .map(|i| format!("mldsa87-sha384:{i}"))
+                .collect(),
             ..ServerSnapshot::default()
         }
     }
@@ -542,7 +544,7 @@ mod tests {
             .authorized_clients
             .push(crate::config::AuthorizedClient {
                 name: "laptop".into(),
-                public_key: "mldsa87-pub:0".into(),
+                authorized_key: "mldsa87-sha384:0".into(),
             });
         assert_eq!(
             server_line(Some((&with_client, &snapshot(ServerPhase::Running, 1)))),

@@ -57,8 +57,9 @@ struct ConnEntry {
     last_seen: Instant,
     /// Handle to the connection, so a confirmed duplicate can be torn down.
     connection: Connection,
-    /// The key (`mldsa87-pub:...`) the client authenticated with. Lets an
-    /// embedding app show which of its authorized clients are connected.
+    /// The authorized-keys entry (`mldsa87-sha384:...`) of the key the client
+    /// authenticated with. Lets an embedding app show which of its authorized
+    /// clients are connected.
     client_key: String,
 }
 
@@ -102,8 +103,8 @@ pub struct ProxyServer {
     /// before the client says anything about itself.
     server_key: crate::auth::ServerKey,
     /// The **client** keys this server admits: its authorized-keys file as
-    /// loaded at startup, or in quick mode the one key whose fingerprint was
-    /// entered.
+    /// loaded at startup, or in quick mode the one key whose authorized-keys
+    /// entry was entered.
     authorized_clients: crate::auth::AuthorizedClients,
     /// Host aliases rewritten before connecting. Keys are lowercased and may be an
     /// exact host or a `*.suffix` wildcard; see [`resolve_alias`]/[`apply_alias`].
@@ -174,8 +175,8 @@ impl ProxyServer {
         host_aliases
     }
 
-    /// The distinct keys (`mldsa87-pub:...`) of the clients connected right
-    /// now, sorted. A passive read of the duplicate-detection
+    /// The distinct authorized-keys entries (`mldsa87-sha384:...`) of the
+    /// keys of the clients connected right now, sorted. A passive read of the duplicate-detection
     /// registry, which holds exactly the authenticated live connections.
     pub fn connected_client_keys(&self) -> Vec<String> {
         let reg = self.registry.lock().expect("registry lock");
@@ -357,7 +358,7 @@ impl ProxyServer {
         if !self.authorized_clients.admits(&public) {
             log::warn!(
                 "Client {remote_id} presented a key this server does not authorize: {}",
-                public.fingerprint()
+                crate::auth::authorized_key_entry(&public)
             );
             return None;
         }
@@ -490,7 +491,7 @@ impl ProxyServer {
             conn_seq,
             hello.client_instance_nonce,
             connection.clone(),
-            client_key.to_token(),
+            crate::auth::authorized_key_entry(&client_key),
         ) {
             Ok(()) => ConnGuard {
                 registry: self.registry.clone(),

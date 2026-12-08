@@ -108,7 +108,7 @@ the server proves its own first:
    `Hello { version, public_key, signature, client_instance_nonce, duplicate_server_observed }`;
 5. the server checks that `signature` verifies under `public_key` and that the
    key is one it admits — on its authorized-keys file, or in quick mode the one
-   key whose fingerprint was entered — and replies
+   key whose authorized-keys entry was entered — and replies
    `HelloResponse { version, accepted, reject_reason, server_instance_nonce }`.
 
 All four are length-prefixed JSON via `signaling::write_message` /
@@ -564,9 +564,10 @@ catches accidental identity reuse.
   [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys). No
   authentication rests on iroh's Ed25519 endpoint ids, which only say where to
   dial.
-- Quick mode is the same exchange with keys made for the session: the two
-  users exchange fingerprints at the prompts. The ALPN label selects the
-  protocol and carries no credential.
+- Quick mode is the same exchange with keys made for the session: at the
+  prompts the client's user enters the client key's authorized-keys entry on
+  the server, and the server's user hands back the server key's fingerprint.
+  The ALPN label selects the protocol and carries no credential.
 - Every admitted client can reach the server's own loopback services (a
   loopback stream request, which a client sends for a destination's
   `<name>.localhost.flextunnel.internal`)
@@ -613,7 +614,7 @@ catches accidental identity reuse.
 | `MAX_CONTROL_MSG_SIZE` | 16 KiB | `proxy/signaling.rs` |
 | `MAX_HTTP_HEADER` | 64 KiB | `proxy/http.rs` |
 | `PROTOCOL_VERSION` | 15 | `proxy/signaling.rs` |
-| auth key encoding | ML-DSA-87, base64url (2592-byte public keys, 4627-byte signatures); fingerprints `SHA384:` | flexaccess-keys, flexaccess-iroh `auth` |
+| auth key encoding | ML-DSA-87, base64url (2592-byte public keys, 4627-byte signatures); authorized-keys entries `mldsa87-sha384:`, server fingerprints `SHA384:` | flexaccess-keys, flexaccess-iroh `auth` |
 | `ALPN` | `flextunnel/1` | `transport/mod.rs` |
 
 ## Relation to ezvpn

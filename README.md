@@ -191,7 +191,8 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
   (running your own iroh relay).
 - [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys) — the
   app-independent ML-DSA-87 key format and tooling shared with tunnel-rs: the
-  `mldsa87-sec:` / `mldsa87-pub:` tokens, fingerprints, key files, authorized-keys documents
+  `mldsa87-sec:` / `mldsa87-pub:` tokens, `mldsa87-sha384:` authorized-keys entries and
+  `SHA384:` server fingerprints, key files, authorized-keys documents
   ([key-format specification](https://github.com/flexaccessdev/flexaccess-keys/blob/main/docs/key-format.md)),
   and the `generate-auth-key` / `show-auth-key` CLI. flextunnel uses the same
   crate, through flexaccess-iroh, for parsing and verification and adds only
