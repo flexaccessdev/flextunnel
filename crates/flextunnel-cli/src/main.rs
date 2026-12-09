@@ -113,7 +113,7 @@ enum ServerAction {
         #[arg(long)]
         auth_key_file: Option<PathBuf>,
         /// The authorized-clients file (ssh authorized_keys style: one
-        /// client's `mldsa87-sha384:...` public key ID per line, optionally
+        /// client's `mldsa87-id:...` public key ID per line, optionally
         /// followed by a comment naming the client).
         #[arg(long)]
         authorized_clients_file: Option<PathBuf>,

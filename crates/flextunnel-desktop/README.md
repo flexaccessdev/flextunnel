@@ -83,6 +83,17 @@ development and tests:
   the real keychain and settings files are never touched. Any other value is
   refused, and it can't be combined with `FLEXTUNNEL_DEV_CONFIG`.
 
+Keys saved by v0.0.128 or earlier are not read or converted: an auth key and
+a public key ID now end in a checksum, and a public key ID starts with
+`mldsa87-id:`. Both roles' sealed-format versions changed with that, so a role
+that has saved secrets opens locked, on its "can't be read" warning (see
+Settings store under [Recovery](#recovery)), and the client keys and the
+authorized clients saved under `mldsa87-sha384:` IDs are left out. Generate
+the client keys and the server's authentication key again, and authorize each
+client by its new public key ID. The server's identity key is unchanged: quit
+at the warning, export it with the version that saved it, and import it after
+starting fresh to keep the endpoint id.
+
 Settings saved by v0.0.126 or earlier, in one `profiles.json`, are not read or
 converted: the app starts with empty settings and leaves that file where it
 is. As on any first launch, it registers itself to start at login, unless the

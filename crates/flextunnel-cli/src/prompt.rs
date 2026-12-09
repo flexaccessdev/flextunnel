@@ -75,13 +75,12 @@ fn prompt_fingerprint(label: &str) -> Result<Fingerprint> {
 
 /// Prompt for the one client the quick server admits, under `label`,
 /// re-asking until it parses: the client's public key ID
-/// (`mldsa87-sha384:...`), optionally followed by a name for the client, as
+/// (`mldsa87-id:...`), optionally followed by a name for the client, as
 /// one line of an authorized-clients file. Public key IDs are public, so no
 /// masking is needed.
 pub fn prompt_authorized_client(label: &str) -> Result<AuthorizedClient> {
     prompt_required(label, |value| {
-        parse_authorized_client(value)
-            .map_err(|err| format!("{err:#} (expected mldsa87-sha384:...)"))
+        parse_authorized_client(value).map_err(|err| format!("{err:#} (expected mldsa87-id:...)"))
     })
 }
 

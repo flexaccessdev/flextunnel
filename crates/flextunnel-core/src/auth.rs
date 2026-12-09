@@ -4,9 +4,11 @@
 //! The transcript — each side signing its connection's TLS exporter output,
 //! on ML-KEM-1024 sessions only — is the shared [`flexaccess_iroh::auth`] one,
 //! and the key format and files (`mldsa87-sec:` / `mldsa87-pub:` tokens, a
-//! public key's SHA-384 as a `mldsa87-sha384:` public key ID or a
-//! `SHA384:` server fingerprint, authorized-clients files) are
-//! [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys)'. This
+//! public key's SHA-384 as a `mldsa87-id:` public key ID or a `SHA384:`
+//! server fingerprint, authorized-clients files) are
+//! [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys)'. A
+//! private token and a public key ID each end in a checksum, so a mistyped
+//! one is refused where it is read: by the loaders and parsers here. This
 //! module owns only what makes it flextunnel's: the context, the key-file
 //! loaders, and which clients a server admits ([`AuthorizedClients`]).
 //!
@@ -149,13 +151,13 @@ pub fn load_server_key_from_file(path: &Path) -> Result<ServerKey> {
 }
 
 /// Load the server's authorized-clients file (the shared format: one
-/// `mldsa87-sha384:...` public key ID per line, optional trailing comment,
+/// `mldsa87-id:...` public key ID per line, optional trailing comment,
 /// `#` lines and blank lines ignored).
 pub fn load_authorized_clients(path: &Path) -> Result<flexaccess_keys::AuthorizedClients> {
     flexaccess_keys::load_authorized_clients(path).map_err(anyhow::Error::from)
 }
 
-/// The public key ID (`mldsa87-sha384:...`) of `public`: what a client's
+/// The public key ID (`mldsa87-id:...`) of `public`: what a client's
 /// owner adds to the server's authorized-clients file to have it admitted, as
 /// `flexaccess-keys show-auth-key` prints it.
 pub fn public_key_id(public: &PublicKey) -> String {
@@ -163,7 +165,7 @@ pub fn public_key_id(public: &PublicKey) -> String {
 }
 
 /// Parse one authorized-clients entry, a line of an authorized-clients file:
-/// a public key ID (`mldsa87-sha384:...`), optionally followed by a comment
+/// a public key ID (`mldsa87-id:...`), optionally followed by a comment
 /// naming the client.
 pub fn parse_authorized_client(entry: &str) -> Result<AuthorizedClient> {
     let entry = entry.trim();
@@ -274,6 +276,46 @@ mod tests {
         ] {
             assert!(parse_authorized_client(&bad).is_err(), "{bad:.40}");
         }
+    }
+
+    /// `token` with the first character after its prefix replaced by another.
+    fn mistyped(token: &str) -> String {
+        let at = token.find(':').unwrap() + 1;
+        let wrong = if token[at..].starts_with('A') {
+            'B'
+        } else {
+            'A'
+        };
+        format!("{}{wrong}{}", &token[..at], &token[at + 1..])
+    }
+
+    /// A private key or a public key ID with one character mistyped is
+    /// refused by whatever reads it, with an error that says so and never
+    /// repeats a private key.
+    #[test]
+    fn a_mistyped_key_or_public_key_id_is_refused_where_it_is_read() {
+        let key = ClientKey::generate().unwrap();
+        let id = public_key_id(&key.public_key());
+        let (bad_secret, bad_id) = (mistyped(&key.secret_str()), mistyped(&id));
+        let refusal = |error: anyhow::Error| {
+            let error = format!("{error:#}");
+            assert!(error.contains("checksum does not match"), "{error}");
+            assert!(!error.contains(&bad_secret), "{error}");
+            error
+        };
+
+        refusal(ClientKey::from_secret_str(&bad_secret).unwrap_err());
+        refusal(server_key_from_secret_str(&bad_secret).unwrap_err());
+        let mut key_file = NamedTempFile::new().unwrap();
+        writeln!(key_file, "{bad_secret}").unwrap();
+        refusal(load_client_key_from_file(key_file.path()).unwrap_err());
+        refusal(load_server_key_from_file(key_file.path()).unwrap_err());
+
+        refusal(parse_authorized_client(&format!("{bad_id} alice laptop")).unwrap_err());
+        let mut authorized = NamedTempFile::new().unwrap();
+        writeln!(authorized, "{id} alice laptop\n{bad_id} bob desktop").unwrap();
+        let error = refusal(load_authorized_clients(authorized.path()).unwrap_err());
+        assert!(error.contains(":2"), "{error}");
     }
 
     #[test]

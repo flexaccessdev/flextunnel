@@ -383,7 +383,7 @@ pub async fn fetch_server_routes(query: RoutesQuery) -> Result<ServerRoutes, Str
         // client's.
         Ok(Err(ProxyError::AuthenticationFailed(reason))) => Err(format!(
             "No answer from the server: {reason}. It answers a client whose auth key's \
-             public key ID (mldsa87-sha384:…) is among its authorized clients, and only \
+             public key ID (mldsa87-id:…) is among its authorized clients, and only \
              a server that proves the key with the fingerprint above is asked."
         )),
         Ok(Err(e)) => Err(e.to_string()),
@@ -1188,7 +1188,7 @@ mod tests {
         AuthKey {
             id: id.into(),
             name: format!("key {id}"),
-            public_key_id: format!("mldsa87-sha384:{id}"),
+            public_key_id: format!("mldsa87-id:{id}"),
             secret: secret.into(),
         }
     }

@@ -1493,7 +1493,7 @@ impl ClientForm {
     }
 
     /// Take the public key ID field's new value. An authorized-clients entry
-    /// with a comment (`mldsa87-sha384:... alice laptop`, as it is written in
+    /// with a comment (`mldsa87-id:... alice laptop`, as it is written in
     /// an authorized-clients file) is split: the public key ID stays in the
     /// field, and the comment names the client unless a name was typed
     /// already. A name that came from an earlier entry's comment is not a
@@ -1531,7 +1531,7 @@ impl ClientForm {
             return Err(format!("Another client is already named \"{name}\""));
         }
         if self.public_key_id.trim().is_empty() {
-            return Err("Paste the client's public key ID (mldsa87-sha384:…)".into());
+            return Err("Paste the client's public key ID (mldsa87-id:…)".into());
         }
         let public_key_id = config::parse_public_key_id(&self.public_key_id)?;
         if let Some(other) = clients.iter().find(|c| c.public_key_id == public_key_id) {
@@ -3733,7 +3733,7 @@ mod tests {
         vec![AuthKey {
             id: "k1".into(),
             name: "work laptop".into(),
-            public_key_id: "mldsa87-sha384:abc".into(),
+            public_key_id: "mldsa87-id:abc".into(),
             secret: "mldsa87-sec:xyz".into(),
         }]
     }
@@ -4229,7 +4229,7 @@ mod tests {
         form.server_node_id = "  ".into();
         assert!(form.validate(&[], &keys).is_err());
         // Anything the session could not dial is refused here, not at start.
-        for bad in ["!", "node-id", "mldsa87-sha384:abc", &node_id("form")[1..]] {
+        for bad in ["!", "node-id", "mldsa87-id:abc", &node_id("form")[1..]] {
             let mut form = valid_form();
             form.server_node_id = bad.into();
             let err = form.validate(&[], &keys).unwrap_err();
@@ -4901,7 +4901,7 @@ mod tests {
         assert!(no_key.validate(&[]).is_err());
         let bad_key = ClientForm {
             name: "phone".into(),
-            public_key_id: "mldsa87-sha384:nope".into(),
+            public_key_id: "mldsa87-id:nope".into(),
             ..ClientForm::default()
         };
         assert!(bad_key.validate(&[]).is_err());

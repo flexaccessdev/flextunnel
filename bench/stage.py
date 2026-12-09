@@ -12,7 +12,9 @@ ar51an/iperf3-win-builds) in target/bench/tools/iperf3-win. The VMs need passwor
 sudo, and Tailscale for the control rows. Each version gets keys and configs of its own, since
 two versions need not share a key format: a version from before v0.0.117 takes ed25519 client
 keys and has no server key, so name it with --ed25519 NAME=KEYGEN, KEYGEN being a
-flexaccess-keys v0.0.2 binary, the last that makes such keys. A version from before v0.0.126 names
+flexaccess-keys v0.0.2 binary, the last that makes such keys. Every other version's keys are made
+by the flexaccess-keys on PATH, which must be the one those versions read: v0.2.0 from v0.0.129,
+whose keys no earlier version takes. A version from before v0.0.126 names
 its authorized-clients file with another config key, which is read off its own --help. The session's keys, configs, addresses and results go to
 target/bench/LABEL (session.json). Host addresses are read off the machines, never stored
 in the repo. Hosts are the ssh aliases test1 (server), test2 (client), macvm and
@@ -110,7 +112,7 @@ def keys(out, linux_bin, versions, ed25519):
         ck = os.path.join(k, f"client-{name}.key")
         if not os.path.exists(ck):
             sh([keygen, "generate-auth-key", "-o", ck])
-        entry = re.search(r"(ed25519-pub|mldsa87-pub|mldsa87-sha384):\S+",
+        entry = re.search(r"(ed25519-pub|mldsa87-pub|mldsa87-sha384|mldsa87-id):\S+",
                           sh([keygen, "show-auth-key", "--private-key-file", ck]))[0]
         with open(os.path.join(k, f"authorized_clients-{name}"), "w") as f:
             f.write(f"{entry} bench\n")

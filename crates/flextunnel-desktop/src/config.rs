@@ -81,13 +81,17 @@ const SAFE_STORAGE_USER: &str = "Flextunnel";
 /// [`SERVER_SEALED_VERSION`], so that a change to one role's never discards
 /// the other's. The master key is not versioned: it is random bytes whatever
 /// the format.
-const CLIENT_SEALED_VERSION: u32 = 1;
+///
+/// Version 2: the auth-key secrets end in a checksum (flexaccess-keys
+/// v0.2.0), and one sealed without it is no longer a key.
+const CLIENT_SEALED_VERSION: u32 = 2;
 
 /// [`CLIENT_SEALED_VERSION`] for the server's sealed secrets: its identity
 /// key under [`SERVER_IDENTITY_SECRET_ID`], its authentication key under
 /// [`SERVER_AUTH_SECRET_ID`] and its relay auth token under
-/// [`SERVER_RELAY_SECRET_ID`].
-const SERVER_SEALED_VERSION: u32 = 1;
+/// [`SERVER_RELAY_SECRET_ID`]. Version 2 for the same change as the
+/// client's: the authentication key ends in a checksum.
+const SERVER_SEALED_VERSION: u32 = 2;
 
 /// Set this (to `1`/`true` for the default dev directory, or to an explicit
 /// directory path) to store the settings with their secrets in plaintext,
@@ -152,7 +156,7 @@ impl Backend {
 pub struct AuthKey {
     pub id: String,
     pub name: String,
-    /// The key's public key ID (`mldsa87-sha384:...`, canonical). Derived
+    /// The key's public key ID (`mldsa87-id:...`, canonical). Derived
     /// from the secret, but stored plaintext on purpose: it is not a secret
     /// (it's what goes in the server's authorized-clients file), and keeping
     /// it here lets the UI identify the key even when its keychain entry is
@@ -514,7 +518,7 @@ fn is_reserved_secret_id(id: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorizedClient {
     pub name: String,
-    /// `mldsa87-sha384:...`, in its canonical form.
+    /// `mldsa87-id:...`, in its canonical form.
     pub public_key_id: String,
 }
 
@@ -600,7 +604,7 @@ impl ServerConfig {
     }
 }
 
-/// The canonical form of a client key's public key ID (`mldsa87-sha384:...`,
+/// The canonical form of a client key's public key ID (`mldsa87-id:...`,
 /// without the comment a pasted authorized-clients entry may carry), or why
 /// it isn't one.
 pub fn parse_public_key_id(value: &str) -> Result<String, String> {
@@ -1519,7 +1523,7 @@ mod tests {
         AuthKey {
             id: "key1".into(),
             name: "work laptop".into(),
-            public_key_id: "mldsa87-sha384:abc".into(),
+            public_key_id: "mldsa87-id:abc".into(),
             // Distinctive sentinel so the leak-check assertions match the
             // secret *value* and don't collide with field names.
             secret: "ftc-secret-authtok".into(),
@@ -1539,7 +1543,7 @@ mod tests {
             auth_secret: "ftc-secret-serverauth".into(),
             authorized_clients: vec![AuthorizedClient {
                 name: "work laptop".into(),
-                public_key_id: "mldsa87-sha384:abc".into(),
+                public_key_id: "mldsa87-id:abc".into(),
             }],
             routed_domains: vec!["*.internal".into()],
             routed_cidrs: vec!["10.0.0.0/8".into()],
@@ -1723,7 +1727,7 @@ mod tests {
         // The non-secret halves of the key persist, as does the destination's
         // reference to it.
         assert!(
-            json.contains("mldsa87-sha384:abc"),
+            json.contains("mldsa87-id:abc"),
             "public key ID dropped: {json}"
         );
         assert!(
@@ -2212,7 +2216,7 @@ mod tests {
             // Dropped for its key, so it doesn't reserve "phone".
             client("phone", &a_key),
             client(" padded", &b_key),
-            client("garbage", "mldsa87-sha384:nope"),
+            client("garbage", "mldsa87-id:nope"),
             client("spaced", &format!(" {b_key}")),
             client("phone", &b_key),
         ]);
@@ -2644,7 +2648,7 @@ mod tests {
         // The client's file goes bad.
         std::fs::write(
             dir.join(CLIENT_FILE),
-            r#"{"keys":[{"id":"key1","name":"work laptop","authorized_key":"mldsa87-sha384:abc"}]}"#,
+            r#"{"keys":[{"id":"key1","name":"work laptop","authorized_key":"mldsa87-id:abc"}]}"#,
         )
         .unwrap();
         let e = load_client_from(dir, Some(&master)).unwrap_err();

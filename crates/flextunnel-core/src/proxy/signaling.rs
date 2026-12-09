@@ -139,7 +139,7 @@ impl ServerProof {
 pub struct Hello {
     pub version: u16,
     /// The client's authentication public key (`mldsa87-pub:...`), which the
-    /// server must authorize: by its public key ID (`mldsa87-sha384:...`) in
+    /// server must authorize: by its public key ID (`mldsa87-id:...`) in
     /// the server's authorized-clients file, or in quick mode the one entered
     /// on it.
     pub public_key: String,
