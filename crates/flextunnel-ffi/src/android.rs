@@ -214,9 +214,13 @@ pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_generateC
         .0
 }
 
-/// `clientPublicKeyId(secret: String): String` — the public key ID
-/// (`mldsa87-id:…`) of a secret key; throws for one that does not parse,
-/// which makes this the validator for a pasted key too.
+/// `clientPublicKeyId(secret: String): String` — what the core makes of a
+/// secret key, trimmed first, which makes this the validator for a pasted
+/// key too: `{"public_key_id":"mldsa87-id:…"}`, or `{"refused":"mistyped"}`
+/// (a secret key's shape whose checksum does not match) or
+/// `{"refused":"malformed"}` (not a secret key) for text that is not a key.
+/// Throws only when the key library fails on a well-formed key, which says
+/// nothing about the key.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_clientPublicKeyId<
     'caller,
@@ -228,8 +232,8 @@ pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_clientPub
     unowned_env
         .with_env(|env| -> NativeResult<RawString> {
             let secret = get_string(env, &secret, "secret")?;
-            let id = crate::client_public_key_id_str(&secret)?;
-            new_string(env, &id)
+            let document = crate::client_public_key_id_json(&secret)?;
+            new_string(env, &document)
         })
         .resolve::<ThrowIllegalState>()
         .0

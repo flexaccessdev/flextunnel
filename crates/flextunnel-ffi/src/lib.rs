@@ -308,12 +308,28 @@ fn generate_client_key_json() -> Result<String, String> {
     .to_string())
 }
 
+/// [`flextunnel_client_public_key_id`]'s return value for a secret key that
+/// was mistyped: it has a secret key's shape, and its checksum does not match.
+pub const FLEXTUNNEL_SECRET_KEY_MISTYPED: c_int = 2;
+
+/// [`flextunnel_client_public_key_id`]'s return value for text that is not a
+/// secret key: another prefix, characters that are not base64url (or not
+/// UTF-8), or another length.
+pub const FLEXTUNNEL_SECRET_KEY_MALFORMED: c_int = 3;
+
 /// Derive the public key ID (`mldsa87-id:...`) of a stored secret
-/// key, so the app can display it unmasked without persisting it separately.
-/// Writes the ID (81 bytes: give it 128) to `out_buf` on success (returns
-/// 1), or an error message (returns 0) for an invalid secret. A too-small
-/// `out_buf` also returns 0, but then holds the truncated output rather than a
-/// diagnostic.
+/// key, so the app can display it unmasked without persisting it separately:
+/// this is also the validator for a pasted key. The secret is trimmed first.
+/// Returns
+/// - 1 with the ID (81 bytes: give it 128) in `out_buf`;
+/// - [`FLEXTUNNEL_SECRET_KEY_MISTYPED`] or [`FLEXTUNNEL_SECRET_KEY_MALFORMED`]
+///   for text that is not a key, with a message in `out_buf` that repeats
+///   nothing of it. The return value alone says which, whatever fits in
+///   `out_buf`;
+/// - 0 for anything else, none of which says the secret is not a key: a null
+///   `secret_key`, the key library failing on a well-formed key (each with a
+///   message in `out_buf`), or an `out_buf` too small for the ID, which then
+///   holds the truncated ID rather than a diagnostic.
 ///
 /// # Safety
 /// - `secret_key` must be a valid, NUL-terminated UTF-8 C string.
@@ -333,23 +349,77 @@ pub unsafe extern "C" fn flextunnel_client_public_key_id(
         Ok(secret) => secret,
         Err(_) => {
             write_cstr(out_buf, out_len, "secret_key is not valid UTF-8");
-            return 0;
+            return FLEXTUNNEL_SECRET_KEY_MALFORMED;
         }
     };
-    match client_public_key_id_str(secret) {
+    match client_public_key_id(secret) {
         Ok(id) => c_int::from(write_cstr(out_buf, out_len, &id)),
-        Err(message) => {
-            write_cstr(out_buf, out_len, &message);
-            0
+        Err(error) => {
+            write_cstr(out_buf, out_len, error.message());
+            match error {
+                SecretKeyError::Mistyped(_) => FLEXTUNNEL_SECRET_KEY_MISTYPED,
+                SecretKeyError::Malformed(_) => FLEXTUNNEL_SECRET_KEY_MALFORMED,
+                SecretKeyError::Failed(_) => 0,
+            }
         }
     }
 }
 
-/// The public key ID (`mldsa87-id:...`) of the secret key `secret`.
-fn client_public_key_id_str(secret: &str) -> Result<String, String> {
-    flextunnel_core::auth::ClientKey::from_secret_str(secret.trim())
+/// Why [`client_public_key_id`] has no ID for a secret key, with a message
+/// that repeats nothing of the key. The first two say the text is not a key
+/// (flexaccess-keys' `TokenErrorKind`s); the last says nothing about it.
+#[derive(Debug, PartialEq, Eq)]
+enum SecretKeyError {
+    /// A secret key's shape whose checksum does not match: it was mistyped.
+    Mistyped(String),
+    /// Not a secret key: another prefix, characters that are not base64url,
+    /// or another length.
+    Malformed(String),
+    /// A well-formed secret key the key library failed to expand.
+    Failed(String),
+}
+
+impl SecretKeyError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Mistyped(message) | Self::Malformed(message) | Self::Failed(message) => message,
+        }
+    }
+}
+
+/// The public key ID (`mldsa87-id:...`) of the secret key `secret`, trimmed.
+fn client_public_key_id(secret: &str) -> Result<String, SecretKeyError> {
+    use flextunnel_core::flexaccess_keys::{PrivateKey, TokenErrorKind};
+
+    let secret = secret.trim();
+    PrivateKey::check_token(secret).map_err(|refusal| {
+        let message = format!("invalid secret key: {refusal}");
+        match refusal.kind() {
+            TokenErrorKind::Mistyped => SecretKeyError::Mistyped(message),
+            TokenErrorKind::Malformed => SecretKeyError::Malformed(message),
+        }
+    })?;
+    // Past the check, parsing fails only if the key library itself does.
+    flextunnel_core::auth::ClientKey::from_secret_str(secret)
         .map(|key| flextunnel_core::auth::public_key_id(&key.public_key()))
-        .map_err(|e| format!("invalid secret key: {e:#}"))
+        .map_err(|e| SecretKeyError::Failed(format!("could not read the secret key: {e:#}")))
+}
+
+/// What the Android surface's `clientPublicKeyId` returns for `secret`:
+/// `{"public_key_id":"mldsa87-id:..."}`, or `{"refused":"mistyped"}` or
+/// `{"refused":"malformed"}` for text that is not a key
+/// ([`FLEXTUNNEL_SECRET_KEY_MISTYPED`] and [`FLEXTUNNEL_SECRET_KEY_MALFORMED`]
+/// on the C surface). `Err` is the key library failing on a well-formed key,
+/// which says nothing about the key.
+#[cfg(any(target_os = "android", test))]
+fn client_public_key_id_json(secret: &str) -> Result<String, String> {
+    let document = match client_public_key_id(secret) {
+        Ok(id) => serde_json::json!({ "public_key_id": id }),
+        Err(SecretKeyError::Mistyped(_)) => serde_json::json!({ "refused": "mistyped" }),
+        Err(SecretKeyError::Malformed(_)) => serde_json::json!({ "refused": "malformed" }),
+        Err(SecretKeyError::Failed(message)) => return Err(message),
+    };
+    Ok(document.to_string())
 }
 
 /// Start the in-process client, optionally with a SOCKS5 front-end. Validates
@@ -1576,6 +1646,21 @@ mod tests {
         assert_eq!(public_key_id(&mut short), 0);
         assert_eq!(cstr(&short), &id[..id.len() - 1]);
 
+        // The core trims what it is handed, as a pasted key needs.
+        let padded = std::ffi::CString::new(format!(" {}\n", secret.to_str().unwrap())).unwrap();
+        let mut trimmed = vec![FILL; 128];
+        assert_eq!(
+            unsafe {
+                flextunnel_client_public_key_id(
+                    padded.as_ptr(),
+                    trimmed.as_mut_ptr(),
+                    trimmed.len(),
+                )
+            },
+            1
+        );
+        assert_eq!(cstr(&trimmed), id);
+
         let mut nul_only = vec![FILL; 1];
         assert_eq!(
             unsafe { flextunnel_generate_client_key(nul_only.as_mut_ptr(), nul_only.len()) },
@@ -1589,31 +1674,111 @@ mod tests {
         assert_eq!(public_key_id(&mut []), 0);
     }
 
+    /// A secret key with one character mistyped is told from text that is no
+    /// secret key, by the return value on the C surface and by the document
+    /// the Android surface returns, and neither message repeats the key.
+    #[test]
+    fn a_refused_secret_key_says_whether_it_was_mistyped() {
+        let doc: serde_json::Value =
+            serde_json::from_str(&generate_client_key_json().unwrap()).unwrap();
+        let secret = doc["secret_key"].as_str().unwrap();
+        let id = doc["public_key_id"].as_str().unwrap();
+        let body = secret.strip_prefix("mldsa87-sec:").unwrap();
+        // One wrong character: in the seed, and in the checksum that ends it.
+        let mistyped = |at: usize| {
+            let wrong = if body.as_bytes()[at] == b'A' {
+                "B"
+            } else {
+                "A"
+            };
+            format!("mldsa87-sec:{}{wrong}{}", &body[..at], &body[at + 1..])
+        };
+        let refused = |text: &str| {
+            let secret = std::ffi::CString::new(text).unwrap();
+            let mut out = vec![FILL; 128];
+            let status = unsafe {
+                flextunnel_client_public_key_id(secret.as_ptr(), out.as_mut_ptr(), out.len())
+            };
+            let message = cstr(&out).to_owned();
+            assert!(message.starts_with("invalid secret key: "), "{message}");
+            assert!(!message.contains(body), "{message}");
+            (status, client_public_key_id_json(text).unwrap())
+        };
+
+        assert_eq!(
+            client_public_key_id_json(&format!(" {secret}\n")).unwrap(),
+            serde_json::json!({ "public_key_id": id }).to_string()
+        );
+        for text in [mistyped(0), mistyped(20), mistyped(body.len() - 1)] {
+            assert_eq!(
+                refused(&text),
+                (
+                    FLEXTUNNEL_SECRET_KEY_MISTYPED,
+                    r#"{"refused":"mistyped"}"#.to_string()
+                )
+            );
+        }
+        for text in [
+            "",
+            "nope",
+            "mldsa87-sec:",
+            body,
+            // Another prefix, and a public key ID, which is not a secret.
+            &format!("ed25519-sec:{body}"),
+            id,
+            // A seed alone, with no checksum; too long; not base64url.
+            &format!("mldsa87-sec:{}", "A".repeat(43)),
+            &format!("{secret}AAAA"),
+            &format!("mldsa87-sec:{}", "!".repeat(48)),
+        ] {
+            assert_eq!(
+                refused(text),
+                (
+                    FLEXTUNNEL_SECRET_KEY_MALFORMED,
+                    r#"{"refused":"malformed"}"#.to_string()
+                ),
+                "{text}"
+            );
+        }
+    }
+
     /// A refused secret key through the same contracts: no secret at all, one
     /// that is not UTF-8, one that is no key — into a buffer with room, one
     /// too short for the message and none — so under Miri a write past
     /// `out_len` (or a read past the secret's NUL) is reported as undefined
-    /// behavior. No key is made here, so Miri can run it.
+    /// behavior. No key is made here, and none of these has a secret key's
+    /// shape, whose checksum only aws-lc computes, so Miri can run it.
     #[test]
     fn refused_secret_keys_keep_to_their_buffers() {
         let mut err = vec![FILL; 128];
-        let refused = |secret: *const c_char, err: &mut [c_char]| {
-            let status =
-                unsafe { flextunnel_client_public_key_id(secret, err.as_mut_ptr(), err.len()) };
-            assert_eq!(status, 0);
+        let refused = |secret: *const c_char, status: c_int, err: &mut [c_char]| {
+            assert_eq!(
+                unsafe { flextunnel_client_public_key_id(secret, err.as_mut_ptr(), err.len()) },
+                status
+            );
             cstr(err).to_owned()
         };
-        assert_eq!(refused(ptr::null(), &mut err), "secret_key is null");
+        // A null secret says nothing about a key; the rest are not keys.
+        assert_eq!(refused(ptr::null(), 0, &mut err), "secret_key is null");
         let not_utf8 = [0xffu8 as c_char, 0];
         assert_eq!(
-            refused(not_utf8.as_ptr(), &mut err),
+            refused(not_utf8.as_ptr(), FLEXTUNNEL_SECRET_KEY_MALFORMED, &mut err),
             "secret_key is not valid UTF-8"
         );
-        let message = refused(c"not-a-key".as_ptr(), &mut err);
+        let not_a_key = c"not-a-key".as_ptr();
+        let message = refused(not_a_key, FLEXTUNNEL_SECRET_KEY_MALFORMED, &mut err);
         assert!(message.starts_with("invalid secret key"), "{message}");
 
+        // The return value says which refusal, whatever fits in the buffer.
         let mut short = vec![FILL; 8];
-        assert_eq!(refused(c"not-a-key".as_ptr(), &mut short), "invalid");
+        assert_eq!(
+            refused(not_a_key, FLEXTUNNEL_SECRET_KEY_MALFORMED, &mut short),
+            "invalid"
+        );
+        assert_eq!(
+            unsafe { flextunnel_client_public_key_id(not_a_key, ptr::null_mut(), 0) },
+            FLEXTUNNEL_SECRET_KEY_MALFORMED
+        );
         assert_eq!(
             unsafe { flextunnel_client_public_key_id(ptr::null(), ptr::null_mut(), 0) },
             0
