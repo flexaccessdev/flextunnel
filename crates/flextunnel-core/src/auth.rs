@@ -219,13 +219,10 @@ mod tests {
     fn key_files_load_through_the_shared_format() {
         let private = flexaccess_keys::PrivateKey::generate().unwrap();
         let key = ClientKey::from(private.clone());
+        // A key file: the key's public key ID on a line above its private token.
         let mut file = NamedTempFile::new().unwrap();
-        write!(
-            file,
-            "{}",
-            private.to_key_file(std::time::SystemTime::now())
-        )
-        .unwrap();
+        writeln!(file, "{}", private.public_key().id()).unwrap();
+        writeln!(file, "{}", private.to_token()).unwrap();
         assert_eq!(
             load_client_key_from_file(file.path()).unwrap().public_str(),
             key.public_str()
