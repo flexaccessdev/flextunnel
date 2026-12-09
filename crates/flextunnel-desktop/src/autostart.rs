@@ -1,7 +1,7 @@
 //! "Start at login": registering the app as a per-user login item, and the
 //! hidden launch that results from it.
 //!
-//! The registration is OS-owned state with no copy in `profiles.json`: a
+//! The registration is OS-owned state with no copy in the settings store: a
 //! per-user LaunchAgent plist on macOS (`~/Library/LaunchAgents/<label>.plist`,
 //! `RunAtLoad` without `KeepAlive`, so quitting the app does not respawn it)
 //! and a `HKCU\…\CurrentVersion\Run` value on Windows. Both are what the OS's
@@ -40,6 +40,15 @@ pub fn refresh() -> Result<()> {
         register(&current_exe()?)?;
     }
     Ok(())
+}
+
+/// Register the login item for an install's first launch. Unlike
+/// [`set_enabled`], this leaves a switch-off recorded by the OS's own
+/// settings in force ([`reenable`] is not called): the app has no record of
+/// its own yet, so the OS's is the only word on what the user chose, and
+/// switching it back on is the tray checkbox's to do.
+pub fn set_up() -> Result<()> {
+    register(&current_exe()?)
 }
 
 /// Register or remove the login item.

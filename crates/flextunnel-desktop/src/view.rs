@@ -6,8 +6,8 @@
 
 use crate::app::{
     App, ClientForm, DestinationForm, DestinationLive, DirectPathsForm, ForwardForm,
-    IdentityChoice, KeyChoice, KeyForm, LogFilter, Message, ProxyForm, RoutesFetch, Selection,
-    ServerForm, ServerKeyChoice, StoreReset, format_duration,
+    IdentityChoice, KeyChoice, KeyForm, LogFilter, Message, ProxyForm, Role, RoutesFetch,
+    Selection, ServerForm, ServerKeyChoice, StoreReset, format_duration,
 };
 use crate::config::{
     self, AuthKey, AuthorizedClient, Destination, DirectPathSettings, ServerConfig,
@@ -227,10 +227,11 @@ fn form_open(app: &App) -> bool {
 
 pub fn root(app: &App) -> Element<'_, Message> {
     let base: Element<'_, Message> = row![sidebar(app), detail_pane(app)].into();
-    // The reset warning must be answered, so it sits above everything and
-    // its backdrop does nothing.
-    if let Some(reset) = &app.store_reset {
-        return modal(base, store_reset_modal(reset), None);
+    // A reset warning is answered with one of its buttons, so it sits above
+    // everything and its backdrop does nothing.
+    if let Some((role, reset)) = app.resets.warning() {
+        let failure = app.reset_error.as_deref();
+        return modal(base, store_reset_modal(role, reset, failure), None);
     }
     match &app.conn_path_modal {
         Some(snapshot) => modal(
@@ -269,49 +270,71 @@ fn modal<'a>(
     stack![base.into(), opaque(backdrop)].into()
 }
 
-/// The store reset warning (see [`App::store_reset`]): what could not be
-/// read and why, then quit with it left on disk, or start fresh without it.
-fn store_reset_modal(reset: &StoreReset) -> Element<'_, Message> {
-    const SECRETS: &str = "The auth-key secrets, the server's identity and authentication keys \
-                           and the relay auth tokens will all be empty and must be re-entered.";
+/// A role's store reset warning (see [`Resets`](crate::app::Resets)): what
+/// could not be read and why, then quit with it left on disk, start that role
+/// fresh without it, or put the warning away with the role locked. The other
+/// role's settings are in a file of their own, which no answer writes.
+/// `failure` is why starting fresh did not work, when
+/// it was tried: the warning stays, to try again.
+fn store_reset_modal<'a>(
+    role: Role,
+    reset: &'a StoreReset,
+    failure: Option<&'a str>,
+) -> Element<'a, Message> {
+    // The role's secrets, its file, what it runs with when that did not
+    // load, what starting fresh deletes then, and the role left alone.
+    let (whose, secrets, file, running_with, deletes, other) = match role {
+        Role::Client => (
+            "client",
+            "The auth-key secrets and the destinations' relay auth tokens",
+            "client.json",
+            "The client is running with none: no destinations, keys or forwards.",
+            "every destination, key and forward",
+            "server's",
+        ),
+        Role::Server => (
+            "server",
+            "The server's identity key, authentication key and relay auth token",
+            "server.json",
+            "There is no server set up meanwhile.",
+            "the server, with its identity and its authorized clients",
+            "client's",
+        ),
+    };
+    let empty = format!("{secrets} will all be empty and must be re-entered.");
     let (title, why, keep, lost) = match reset {
-        StoreReset::Version(version) => {
-            let sealed_by = match version {
-                0 => "an earlier version of flextunnel".to_string(),
-                v => format!("format version {v}"),
-            };
-            (
-                "Saved secrets can't be read",
-                format!(
-                    "Your secrets were saved by {sealed_by}, which this version stores \
-                     differently. {SECRETS}"
-                ),
-                "the previous version of flextunnel can still read them, for example to \
-                 export the keys first.",
-                "deletes them",
-            )
-        }
-        StoreReset::Unsealable => (
-            "Saved secrets can't be read",
+        StoreReset::Version(version) => (
+            format!("Saved {whose} secrets can't be read"),
             format!(
-                "Your secrets are sealed in profiles.json under a master key kept in the \
-                 system keychain (\"Flextunnel Safe Storage\"), and the key there no \
-                 longer opens them: the entry was deleted or replaced. {SECRETS}"
+                "The {whose}'s secrets were saved by format version {version}, which this \
+                 version stores differently. {empty}"
             ),
-            "they open again once the original keychain entry is restored, for example \
-             from a backup.",
-            "deletes them",
+            "the version of flextunnel that saved them can still read them, for example to \
+             export the keys first."
+                .to_string(),
+            "deletes them".to_string(),
+        ),
+        StoreReset::Unsealable => (
+            format!("Saved {whose} secrets can't be read"),
+            format!(
+                "The {whose}'s secrets are sealed in {file} under a master key kept in the \
+                 system keychain (\"Flextunnel Safe Storage\"), and the key there does not \
+                 open them: the file may be damaged, or the key may no longer be the one \
+                 that sealed them. {empty}"
+            ),
+            "if the keychain entry was deleted or replaced, they open again once the \
+             original entry is restored, for example from a backup."
+                .to_string(),
+            "deletes them".to_string(),
         ),
         StoreReset::Unreadable(error) => (
-            "Saved settings can't be read",
+            format!("Saved {whose} settings can't be read"),
+            format!("flextunnel couldn't load the {whose}'s settings: {error}. {running_with}"),
             format!(
-                "flextunnel couldn't load its settings: {error}. It is running with none: \
-                 no destinations, keys or server."
+                "fix the cause (for example, correct {file}, or allow flextunnel to read its \
+                 \"Flextunnel Safe Storage\" keychain entry) and open flextunnel again."
             ),
-            "fix the cause (for example, allow flextunnel to read its \"Flextunnel Safe \
-             Storage\" keychain entry) and open flextunnel again.",
-            "replaces them with empty settings, deleting every destination, key and the \
-             server",
+            format!("replaces them with empty settings, deleting {deletes}"),
         ),
     };
     let card = column![
@@ -319,20 +342,39 @@ fn store_reset_modal(reset: &StoreReset) -> Element<'_, Message> {
         text(why).size(12),
         text(format!(
             "Quit now to leave them on disk untouched — {keep} Starting fresh {lost} for \
-             good."
+             good. Not now leaves them untouched as well, with the {whose} locked until \
+             you decide. The {other} settings are kept in every case."
         ))
         .size(12)
         .color(AMBER),
+        failure.map(|error| {
+            text(format!(
+                "Starting fresh didn't work, and nothing was changed: {error}"
+            ))
+            .size(12)
+            .color(RED)
+        }),
         row![
             space().width(Fill),
             button(text("Quit").size(12))
                 .padding([5, 14])
                 .style(style::ghost)
                 .on_press(Message::StoreResetQuit),
-            button(text("Start fresh").size(12))
+            button(text("Not now").size(12))
                 .padding([5, 14])
-                .style(style::primary)
-                .on_press(Message::StoreResetContinue),
+                .style(style::ghost)
+                .on_press(Message::StoreResetLater(role)),
+            button(
+                text(if failure.is_some() {
+                    "Try again"
+                } else {
+                    "Start fresh"
+                })
+                .size(12)
+            )
+            .padding([5, 14])
+            .style(style::primary)
+            .on_press(Message::StoreResetContinue(role)),
         ]
         .spacing(8)
         .align_y(Center),
@@ -693,31 +735,84 @@ fn sidebar_server_row<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a,
 // Detail pane
 
 fn detail_pane(app: &App) -> Element<'_, Message> {
-    let content: Element<'_, Message> = if let Some(form) = &app.destination_form {
-        destination_form_view(app, form)
-    } else if let Some(form) = &app.server_form {
-        server_form_view(app, form)
+    // Which role the pane is about to show, if either: a locked one shows
+    // its notice in place of anything that could change it.
+    let role = if app.destination_form.is_some() {
+        Some(Role::Client)
+    } else if app.server_form.is_some() {
+        Some(Role::Server)
     } else {
         match &app.selection {
-            Selection::Empty => empty_state(),
-            Selection::Client => client_detail(app),
-            Selection::Keys => keys_pane(app),
-            Selection::Logs => logs_pane(app),
-            Selection::Destination(id) => match app.client.destination(id) {
-                Some(destination) => destination_detail(app, destination),
-                None => empty_state(),
-            },
-            Selection::Server => match &app.server {
-                Some(server) => server_detail(app, server),
-                None => server_welcome(),
-            },
+            Selection::Client | Selection::Keys | Selection::Destination(_) => Some(Role::Client),
+            Selection::Server => Some(Role::Server),
+            Selection::Empty | Selection::Logs => None,
         }
     };
+    let content: Element<'_, Message> =
+        if let Some(role) = role.filter(|role| app.resets.locked(*role)) {
+            locked_pane(role)
+        } else if let Some(form) = &app.destination_form {
+            destination_form_view(app, form)
+        } else if let Some(form) = &app.server_form {
+            server_form_view(app, form)
+        } else {
+            match &app.selection {
+                Selection::Empty => empty_state(),
+                Selection::Client => client_detail(app),
+                Selection::Keys => keys_pane(app),
+                Selection::Logs => logs_pane(app),
+                Selection::Destination(id) => match app.client.destination(id) {
+                    Some(destination) => destination_detail(app, destination),
+                    None => empty_state(),
+                },
+                Selection::Server => match &app.server {
+                    Some(server) => server_detail(app, server),
+                    None => server_welcome(),
+                },
+            }
+        };
     container(content)
         .padding(16)
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+/// A locked role's pane (see [`Resets`](crate::app::Resets)): its saved
+/// settings were not read whole and wait on disk for the user's choice, so
+/// nothing of it is shown to change; the button brings the warning back.
+fn locked_pane(role: Role) -> Element<'static, Message> {
+    let (title, body) = match role {
+        Role::Client => (
+            "The client's saved settings are waiting on your choice",
+            "They could not be read whole, and are left on disk untouched. Until you choose \
+             what becomes of them, the client stays off and its destinations, keys and \
+             forwards can't be changed. The server is not affected.",
+        ),
+        Role::Server => (
+            "The server's saved settings are waiting on your choice",
+            "They could not be read whole, and are left on disk untouched. Until you choose \
+             what becomes of them, the server stays off and can't be changed. The client \
+             is not affected.",
+        ),
+    };
+    container(
+        column![
+            text(title).size(14).font(semibold()),
+            text(body).size(12).style(style::dim_text),
+            button(text("Review…").size(12))
+                .padding([5, 14])
+                .style(style::primary)
+                .on_press(Message::StoreResetReview(role)),
+        ]
+        .spacing(10)
+        .max_width(420),
+    )
+    .width(Fill)
+    .height(Fill)
+    .align_x(Center)
+    .align_y(Center)
+    .into()
 }
 
 /// Nothing (or nothing existing) selected: point at the sidebar, where both
@@ -1912,7 +2007,7 @@ fn server_welcome() -> Element<'static, Message> {
             "1",
             "An identity",
             "This computer gets a permanent endpoint id — the address clients enter when \
-             adding a connection. Its key is sealed in profiles.json under a master \
+             adding a connection. Its key is sealed in server.json under a master \
              key kept in the system keychain.",
         ),
         step(
@@ -2349,7 +2444,7 @@ fn endpoint_card<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
         text(
             "Share this with your clients: they enter it as the server node id when \
              adding a connection. It is public — the identity key behind it is sealed in \
-             profiles.json under a master key kept in the system keychain, and never \
+             server.json under a master key kept in the system keychain, and never \
              shown.",
         )
         .size(11)
@@ -2433,7 +2528,7 @@ fn server_key_card<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Me
             text(
                 "Share this with your clients too: they enter it as the server key when \
                  adding a connection, and connect only to a server that proves the key \
-                 behind it. It is public — the key is sealed in profiles.json like the \
+                 behind it. It is public — the key is sealed in server.json like the \
                  identity key, and never shown.",
             )
             .size(11)
@@ -2835,7 +2930,7 @@ fn server_setup_card<'a>(app: &'a App, identity: &'a IdentityChoice) -> Element<
              too."
         } else {
             "A new identity for this computer, with a new authentication key to prove \
-             to its clients. Both are sealed in profiles.json under a master key kept \
+             to its clients. Both are sealed in server.json under a master key kept \
              in the system keychain."
         })
         .size(11)
