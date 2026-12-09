@@ -396,9 +396,6 @@ pub enum Message {
     AuthorizeClient,
     ClientNameChanged(String),
     ClientPublicKeyIdChanged(String),
-    /// Fill the client form with one of the app's own auth keys (for a client
-    /// on another of the user's machines that shares it).
-    ClientUseOwnKey(KeyChoice),
     ClientFormSave,
     ClientFormCancel,
     /// Two-click removal, by public key ID.
@@ -1481,23 +1478,44 @@ impl ServerForm {
 pub struct ClientForm {
     pub name: String,
     pub public_key_id: String,
+    /// The name is the comment of the entry pasted into the public key ID
+    /// field, not one typed: it belongs to that entry's key, and goes when
+    /// the field takes another.
+    name_from_paste: bool,
 }
 
 impl ClientForm {
+    /// Take the name field's new value: a typed name, which a pasted entry's
+    /// comment does not replace.
+    fn set_name(&mut self, value: String) {
+        self.name = value;
+        self.name_from_paste = false;
+    }
+
     /// Take the public key ID field's new value. An authorized-clients entry
     /// with a comment (`mldsa87-sha384:... alice laptop`, as it is written in
     /// an authorized-clients file) is split: the public key ID stays in the
     /// field, and the comment names the client unless a name was typed
-    /// already.
+    /// already. A name that came from an earlier entry's comment is not a
+    /// typed one: the next entry's comment replaces it, and a public key ID
+    /// with no comment clears it, so that no key is saved under the name of
+    /// another.
     fn set_public_key_id(&mut self, value: String) {
         match value.trim().split_once(char::is_whitespace) {
             Some((id, comment)) => {
-                if self.name.trim().is_empty() {
+                if self.name_from_paste || self.name.trim().is_empty() {
                     self.name = normalize_name(comment);
+                    self.name_from_paste = true;
                 }
                 self.public_key_id = id.into();
             }
-            None => self.public_key_id = value,
+            None => {
+                if self.name_from_paste && value.trim() != self.public_key_id.trim() {
+                    self.name.clear();
+                    self.name_from_paste = false;
+                }
+                self.public_key_id = value;
+            }
         }
     }
 
@@ -2466,22 +2484,13 @@ impl App {
             }
             Message::ClientNameChanged(value) => {
                 if let Some(form) = &mut self.client_form {
-                    form.name = value;
+                    form.set_name(value);
                 }
                 Task::none()
             }
             Message::ClientPublicKeyIdChanged(value) => {
                 if let Some(form) = &mut self.client_form {
                     form.set_public_key_id(value);
-                }
-                Task::none()
-            }
-            Message::ClientUseOwnKey(choice) => {
-                if let Some(form) = &mut self.client_form
-                    && let Some(key) = config::find_key(&self.keys, &choice.id)
-                {
-                    form.name = key.name.clone();
-                    form.public_key_id = key.public_key_id.clone();
                 }
                 Task::none()
             }
@@ -4871,6 +4880,7 @@ mod tests {
         let form = ClientForm {
             name: "  work   laptop ".into(),
             public_key_id: format!(" {key} "),
+            ..ClientForm::default()
         };
         let client = form.validate(&[]).expect("valid");
         assert_eq!(client.name, "work laptop");
@@ -4886,12 +4896,13 @@ mod tests {
         );
         let no_key = ClientForm {
             name: "phone".into(),
-            public_key_id: String::new(),
+            ..ClientForm::default()
         };
         assert!(no_key.validate(&[]).is_err());
         let bad_key = ClientForm {
             name: "phone".into(),
             public_key_id: "mldsa87-sha384:nope".into(),
+            ..ClientForm::default()
         };
         assert!(bad_key.validate(&[]).is_err());
         // The full public key and the server fingerprint are refused where
@@ -4904,6 +4915,7 @@ mod tests {
             let form = ClientForm {
                 name: "phone".into(),
                 public_key_id: wrong,
+                ..ClientForm::default()
             };
             assert!(form.validate(&[]).is_err());
         }
@@ -4912,11 +4924,13 @@ mod tests {
         let same_name = ClientForm {
             name: "work laptop".into(),
             public_key_id: client_key(),
+            ..ClientForm::default()
         };
         assert!(same_name.validate(&existing).is_err(), "duplicate name");
         let same_key = ClientForm {
             name: "phone".into(),
             public_key_id: key.clone(),
+            ..ClientForm::default()
         };
         assert!(same_key.validate(&existing).is_err(), "duplicate key");
     }
@@ -4932,15 +4946,56 @@ mod tests {
         );
 
         // A name already typed wins over the comment.
-        let mut named = ClientForm {
-            name: "phone".into(),
-            ..ClientForm::default()
-        };
+        let mut named = ClientForm::default();
+        named.set_name("phone".into());
         named.set_public_key_id(format!("{key} alice laptop"));
         assert_eq!(
             (named.name.as_str(), named.public_key_id.as_str()),
             ("phone", key.as_str())
         );
         assert!(named.validate(&[]).is_ok());
+    }
+
+    #[test]
+    fn a_pasted_name_does_not_outlive_its_key() {
+        let (alice, bob) = (client_key(), client_key());
+        let pasted = |form: &ClientForm| (form.name.clone(), form.public_key_id.clone());
+
+        // Another entry pasted over the first brings its own name.
+        let mut form = ClientForm::default();
+        form.set_public_key_id(format!("{alice} alice laptop"));
+        form.set_public_key_id(format!("{bob} bob phone"));
+        assert_eq!(pasted(&form), ("bob phone".into(), bob.clone()));
+
+        // A public key ID with no comment has no name to bring: the first
+        // entry's is dropped, and the form asks for one.
+        let mut form = ClientForm::default();
+        form.set_public_key_id(format!("{alice} alice laptop"));
+        form.set_public_key_id(bob.clone());
+        assert_eq!(pasted(&form), (String::new(), bob.clone()));
+        assert!(form.validate(&[]).is_err());
+
+        // Whitespace around the same public key ID changes nothing.
+        let mut form = ClientForm::default();
+        form.set_public_key_id(format!("{alice} alice laptop"));
+        form.set_public_key_id(format!("{alice} "));
+        assert_eq!(form.name, "alice laptop");
+
+        // A pasted name that was then edited is a typed one, and stays.
+        let mut form = ClientForm::default();
+        form.set_public_key_id(format!("{alice} alice laptop"));
+        form.set_name("alice's laptop".into());
+        form.set_public_key_id(format!("{bob} bob phone"));
+        assert_eq!(pasted(&form), ("alice's laptop".into(), bob.clone()));
+        form.set_public_key_id(alice.clone());
+        assert_eq!(pasted(&form), ("alice's laptop".into(), alice));
+
+        // A typed name cleared again leaves the next entry free to name the
+        // client.
+        let mut form = ClientForm::default();
+        form.set_name("phone".into());
+        form.set_name(String::new());
+        form.set_public_key_id(format!("{bob} bob phone"));
+        assert_eq!(pasted(&form), ("bob phone".into(), bob));
     }
 }
