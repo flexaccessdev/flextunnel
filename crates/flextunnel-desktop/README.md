@@ -52,23 +52,40 @@ Requires a recent Rust toolchain (edition 2024).
 
 ## Settings store for development
 
-The app keeps its settings in `profiles.json` in the platform's local data
-directory, with auth-key secrets, the server's identity and authentication
-keys and relay auth tokens sealed (AES-256-GCM) under a random master key held in the system keychain
-("Flextunnel Safe Storage"). Two environment variables change that for
+The app keeps its settings in the `flextunnel` folder of the platform's local
+data directory, one file per role, so that a file that can't be read costs the
+other role nothing:
+
+| File | Holds |
+| --- | --- |
+| `client.json` | the auth keys and the client: its proxy ports, destinations and forwards |
+| `server.json` | the server: its identity, authorized clients and tunnel set |
+| `app.json` | whether the first-launch login-item registration has happened |
+
+A change to one role writes that role's file only. Each role's secrets ride
+in its own file — the auth-key secrets and the destinations' relay auth
+tokens in `client.json`, the server's identity key, authentication key and
+relay auth token in `server.json` — sealed (AES-256-GCM) under a random
+master key held in the system keychain ("Flextunnel Safe Storage"), with a
+sealed-format version per role. Two environment variables change that for
 development and tests:
 
-- **`FLEXTUNNEL_DEV_CONFIG`** (`1` or an explicit file path) stores everything,
-  secrets included, in a single plaintext JSON file, so an unsigned rebuild
-  loop doesn't trigger the keychain access prompt on every launch. **Never set
-  it for a real install** — the secrets are stored unencrypted.
+- **`FLEXTUNNEL_DEV_CONFIG`** (`1` for the `dev` folder inside the settings
+  folder, or an explicit directory path) keeps the same three files there with
+  their secrets in plaintext, so an unsigned rebuild loop doesn't trigger the
+  keychain access prompt on every launch. **Never set it for a real install**
+  — the secrets are stored unencrypted.
 - **`FLEXTUNNEL_KEYCHAIN=mock`** keeps the real sealed store but holds its
   master key in an in-memory keychain instead of the system one, so an e2e or
   QA run never blocks on a keychain prompt (macOS asks again after every
   unsigned rebuild). The key is gone when the app quits, so the run uses a
-  `mock-profiles.json` of its own, emptied at every start; the real keychain
-  and `profiles.json` are never touched. Any other value is refused, and it
-  can't be combined with `FLEXTUNNEL_DEV_CONFIG`.
+  `mock` folder of its own inside the settings folder, emptied at every start;
+  the real keychain and settings files are never touched. Any other value is
+  refused, and it can't be combined with `FLEXTUNNEL_DEV_CONFIG`.
+
+Settings saved by v0.0.126 or earlier, in one `profiles.json`, are not read or
+converted: the app starts with empty settings and leaves that file where it
+is.
 
 A dev store (either variable) never touches the login item, so a debug or test
 binary neither registers itself to start at login nor re-points a real
@@ -89,16 +106,19 @@ install's login item at itself.
   way under the key fingerprint in the server pane: *Replace key…* generates
   or imports another (clients must then enter the new fingerprint), *Export
   key…* copies the current one to move the server with its identity, and a
-  server without one (lost from the keychain, or emptied with the other
-  secrets by a settings-store reset) offers *Import key…* or *Generate new
-  key…*.
-- **Settings store.** If `profiles.json` cannot be loaded or unsealed, or its
-  sealed format version differs, the app blocks saves and offers **Quit** or
-  **Start fresh**. Quit preserves the file for recovery; Start fresh saves the
-  reset state. A sealed-format mismatch clears secrets and requires
-  re-entering them; to keep them, quit and run the build that wrote the file.
-  If the store does not unseal because the "Flextunnel Safe Storage" keychain
-  entry was deleted or replaced, quit and restore that entry.
+  server without one (lost from the keychain, or emptied with the server's
+  other secrets by a reset of its settings) offers *Import key…* or *Generate
+  new key…*.
+- **Settings store.** If a role's file (`client.json` or `server.json`)
+  cannot be loaded or unsealed, or its sealed format version differs, the app
+  blocks saves of that role and offers **Quit** or **Start fresh** for it.
+  Quit preserves the file for recovery; Start fresh saves that role's reset
+  state. The other role's file is not written either way, and it keeps
+  running meanwhile; if both roles are affected, each is asked about in turn.
+  A sealed-format mismatch clears the role's secrets and requires re-entering
+  them; to keep them, quit and run the build that wrote the file. If a file
+  does not unseal because the "Flextunnel Safe Storage" keychain entry was
+  deleted or replaced, quit and restore that entry.
 
 ## How it fits together
 
@@ -110,7 +130,7 @@ src/main.rs     entry point; boots the iced daemon and the tray
    server_session.rs  the in-process server: one session, connected clients
    autostart.rs login-item registration (LaunchAgent / Run key)
    tunnel.rs    background controller: the client session + the server session
-   config.rs    settings persistence (profiles.json + the keychain master key)
+   config.rs    settings persistence (a file per role + the keychain master key)
    icon.rs      tray glyph rendered at runtime
    style.rs     iced theme
    logging.rs   log ring + file, lines attributed to client or server

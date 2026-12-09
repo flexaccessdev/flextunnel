@@ -43,21 +43,63 @@ use std::time::Duration;
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
 
-/// Why the saved store could not be used whole at launch (see
-/// [`App::store_reset`]).
+/// One of the app's two roles. Each has its own part of the store — its own
+/// file, loaded, reset and saved without the other's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    /// The client: its settings, destinations and forwards, and the auth keys.
+    Client,
+    /// The server the app hosts.
+    Server,
+}
+
+impl Role {
+    /// The role as a sentence names it.
+    fn name(self) -> &'static str {
+        match self {
+            Role::Client => "client",
+            Role::Server => "server",
+        }
+    }
+}
+
+/// Why a role's saved part of the store could not be used whole at launch
+/// (see [`App::pending_reset`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum StoreReset {
-    /// Sealed under another sealed format version (see
-    /// `config::Store::sealed_reset_from`), which this build discards.
+    /// The role's secrets were sealed under another sealed format version
+    /// (see `config::SecretsLost::Version`), which this build discards.
     Version(u32),
-    /// The blob does not open under the keychain's current master key (see
-    /// `config::Store::unseal_failed`): the Safe Storage entry was deleted or
-    /// replaced. Restoring it makes them readable again.
+    /// The role's sealed secrets do not open under the keychain's current
+    /// master key (see `config::SecretsLost::Unsealable`): the Safe Storage
+    /// entry was deleted or replaced. Restoring it makes them readable again.
     Unsealable,
-    /// The store did not load at all (the keychain could not be read, or
-    /// `profiles.json` is unreadable): the app runs on an empty one, which a
+    /// The role's file did not load at all (it does not parse, or the
+    /// keychain could not be read): the role runs on empty settings, which a
     /// save would write over the whole file. The error, for the warning.
     Unreadable(String),
+}
+
+/// A role's part of the store as [`App::boot`] takes it: what loaded — its
+/// empty default when the file did not load at all — and why that is not
+/// what is on disk, if it isn't.
+fn loaded_or_reset<T: Default>(
+    role: Role,
+    loaded: anyhow::Result<config::Loaded<T>>,
+) -> (T, Option<StoreReset>) {
+    match loaded {
+        Ok(loaded) => {
+            let reset = loaded.secrets_lost.map(|lost| match lost {
+                config::SecretsLost::Version(version) => StoreReset::Version(version),
+                config::SecretsLost::Unsealable => StoreReset::Unsealable,
+            });
+            (loaded.value, reset)
+        }
+        Err(e) => {
+            log::error!("The {}'s settings did not load: {e:#}", role.name());
+            (T::default(), Some(StoreReset::Unreadable(format!("{e:#}"))))
+        }
+    }
 }
 
 /// What the detail pane shows (the sidebar's selected row).
@@ -123,11 +165,12 @@ pub enum Message {
     ShowConnPath,
     /// Close the connection-path modal.
     DismissConnPath,
-    /// Answers to the store reset warning (see [`App::store_reset`]): quit
-    /// with what is on disk left untouched, or start fresh, saving the store
-    /// without what could not be read.
+    /// Answers to a role's store reset warning (see [`App::pending_reset`]):
+    /// quit with what is on disk left untouched, or start that role fresh,
+    /// saving its part of the store without what could not be read. The
+    /// other role's part is not written either way.
     StoreResetQuit,
-    StoreResetContinue,
+    StoreResetContinue(Role),
     // Client
     /// The client pane's Enabled switch and the tray's Enable/Disable item —
     /// the client's only on/off control: enabled, it runs (starting with the
@@ -1496,7 +1539,7 @@ pub struct App {
     tray: Option<Tray>,
     window: Option<window::Id>,
     /// The client — its proxy ports, forwards and destinations (in sidebar
-    /// order); persisted via `config::save_store`.
+    /// order); persisted via `config::save_client`.
     pub client: ClientSettings,
     /// The shared auth keys destinations reference into; persisted alongside.
     pub keys: Vec<AuthKey>,
@@ -1547,12 +1590,16 @@ pub struct App {
     pub conn_path_modal: Option<ConnectionSnapshot>,
     /// Transient export/import result shown in the sidebar.
     pub io_notice: Option<String>,
-    /// Why this launch's store is not what is on disk — its sealed secrets
-    /// all empty, or the whole store — until the user answers the warning
-    /// modal. Nothing is saved meanwhile — a save would replace what is on
-    /// disk with only what was entered since — so quitting leaves it there,
-    /// for the build that sealed it or for once the cause is fixed.
-    pub store_reset: Option<StoreReset>,
+    /// Why this launch's client (its settings and the auth keys) is not what
+    /// is on disk — its sealed secrets all empty, or all of it — until the
+    /// user answers the warning modal. The client's file is not saved
+    /// meanwhile — a save would replace what is on disk with only what was
+    /// entered since — so quitting leaves it there, for the build that sealed
+    /// it or for once the cause is fixed. The server is not held up: it
+    /// loaded from its own file, runs, and saves there.
+    client_reset: Option<StoreReset>,
+    /// The same for the server, which holds up nothing of the client's.
+    server_reset: Option<StoreReset>,
     /// Setup-failure reason per forward id, retained after the failed forward
     /// is auto-stopped (see [`disable_failed_forwards`]) so the row can keep
     /// showing why; cleared when the forward is started again or removed.
@@ -1580,7 +1627,7 @@ pub struct App {
     /// (`autostart::is_enabled`), re-read every tick so a change made in the
     /// system settings shows in the tray checkbox.
     pub launch_at_login: bool,
-    /// Persisted with the store; see `config::Store::login_item_set_up`.
+    /// Persisted on its own; see `config::AppState::login_item_set_up`.
     login_item_set_up: bool,
 }
 
@@ -1588,32 +1635,34 @@ impl App {
     pub fn boot() -> (Self, Task<Message>) {
         let controller = Controller::start();
 
-        // A store that fails to load is replaced by an empty one, one whose
-        // secrets failed to unseal or were sealed under another version runs
-        // without them: nothing may be written back over what is on disk —
-        // still recoverable, once the cause is fixed — until the user
-        // chooses to start fresh (see `store_reset`).
-        let (store, store_reset) = match config::load_store() {
-            Ok(store) => {
-                let reset = match (store.sealed_reset_from, store.unseal_failed) {
-                    (Some(version), _) => Some(StoreReset::Version(version)),
-                    (None, true) => Some(StoreReset::Unsealable),
-                    (None, false) => None,
-                };
-                (store, reset)
-            }
+        // Each role loads from its own file, so one that cannot be used
+        // costs the other nothing. A role whose file fails to load runs on
+        // empty settings, one whose secrets failed to unseal or were sealed
+        // under another version runs without them: nothing may be written
+        // back over what is on disk for that role — still recoverable, once
+        // the cause is fixed — until the user chooses to start it fresh (see
+        // `pending_reset`).
+        let (store, client_reset) = loaded_or_reset(Role::Client, config::load_client());
+        let (server, server_reset) = loaded_or_reset(Role::Server, config::load_server());
+        // The app's own state is one flag, with nothing in it to keep: read
+        // as set when it cannot be read, so that the login item is left as
+        // the user has it, and written back so the next launch reads it.
+        let login_item_set_up = match config::load_app_state() {
+            Ok(state) => state.login_item_set_up,
             Err(e) => {
-                log::error!("{e:#}");
-                (
-                    config::Store::default(),
-                    Some(StoreReset::Unreadable(format!("{e:#}"))),
-                )
+                log::error!("The app's state did not load; leaving the login item alone: {e:#}");
+                let state = config::AppState {
+                    login_item_set_up: true,
+                };
+                if let Err(e) = config::save_app_state(state) {
+                    log::error!("Failed to save the app's state: {e:#}");
+                }
+                true
             }
         };
-        let store_intact = store_reset.is_none();
         // The client once it has somewhere to go, else the server — or, with
         // neither, the empty pane pointing at the sidebar.
-        let selection = match (store.client.destinations.is_empty(), &store.server) {
+        let selection = match (store.client.destinations.is_empty(), &server) {
             (false, _) => Selection::Client,
             (true, Some(_)) => Selection::Server,
             (true, None) => Selection::Empty,
@@ -1625,7 +1674,7 @@ impl App {
             window: None,
             client: store.client,
             keys: store.keys,
-            server: store.server,
+            server,
             selection,
             destination_form: None,
             routes_fetch_seq: 0,
@@ -1647,7 +1696,8 @@ impl App {
             notice: None,
             conn_path_modal: None,
             io_notice: None,
-            store_reset,
+            client_reset,
+            server_reset,
             forward_errors: HashMap::new(),
             routed_cache: view::RoutedCache::default(),
             running_routed_cache: view::RoutedCache::default(),
@@ -1659,7 +1709,7 @@ impl App {
             client_snapshot: ClientSnapshot::default(),
             server_snapshot: ServerSnapshot::default(),
             launch_at_login: false,
-            login_item_set_up: store.login_item_set_up,
+            login_item_set_up,
         };
         // First launch of an install: start at login by default, as tray
         // apps do on both platforms. The OS registration is the truth from
@@ -1670,20 +1720,19 @@ impl App {
         if config::dev_store() {
             log::info!("Dev store: leaving the login item alone");
         } else if !app.login_item_set_up {
-            if !store_intact {
-                log::warn!(
-                    "The store did not load intact: login-item setup waits for a launch that does"
-                );
-            } else {
-                // Recorded only once it worked, so a failure is retried next launch.
-                match autostart::set_enabled(true) {
-                    Ok(()) => {
-                        log::info!("First launch: registered as a login item");
-                        app.login_item_set_up = true;
-                        app.persist_store();
+            // Recorded only once it worked, so a failure is retried next launch.
+            match autostart::set_enabled(true) {
+                Ok(()) => {
+                    log::info!("First launch: registered as a login item");
+                    app.login_item_set_up = true;
+                    let state = config::AppState {
+                        login_item_set_up: true,
+                    };
+                    if let Err(e) = config::save_app_state(state) {
+                        log::error!("Failed to save the app's state: {e:#}");
                     }
-                    Err(e) => log::error!("Failed to register as a login item: {e:#}"),
                 }
+                Err(e) => log::error!("Failed to register as a login item: {e:#}"),
             }
         } else if let Err(e) = autostart::refresh() {
             log::warn!("Failed to refresh the login item: {e:#}");
@@ -1709,8 +1758,8 @@ impl App {
             app.apply_client();
         }
         // Launched as a login item, the app stays in the tray; the window is
-        // a click away — unless the store reset warning needs answering.
-        let open = if autostart::launched_at_login() && app.store_reset.is_none() {
+        // a click away — unless a store reset warning needs answering.
+        let open = if autostart::launched_at_login() && app.pending_reset().is_none() {
             Task::none()
         } else {
             app.open_window()
@@ -1830,9 +1879,17 @@ impl App {
                 self.controller.shutdown();
                 iced::exit()
             }
-            Message::StoreResetContinue => {
-                self.store_reset = None;
-                self.persist_store();
+            Message::StoreResetContinue(role) => {
+                match role {
+                    Role::Client => {
+                        self.client_reset = None;
+                        self.persist_client();
+                    }
+                    Role::Server => {
+                        self.server_reset = None;
+                        self.persist_server();
+                    }
+                }
                 Task::none()
             }
             Message::SetClientEnabled(enabled) => self.set_client_enabled(enabled),
@@ -2539,7 +2596,7 @@ impl App {
         if self.client.enabled != enabled {
             self.client.enabled = enabled;
             self.notice = None;
-            self.persist_store();
+            self.persist_client();
         }
         if !enabled {
             self.controller.stop_client();
@@ -2573,7 +2630,7 @@ impl App {
         // pane. So do the forwards: one that pointed here now shows "no route".
         let removed = self.client.destinations.remove(pos);
         self.notice = None;
-        if !self.persist_store() {
+        if !self.persist_client() {
             // Not on disk: the destination stays, and so does the client.
             self.client.destinations.insert(pos, removed);
             return;
@@ -2658,7 +2715,7 @@ impl App {
         if server.enabled != enabled {
             server.enabled = enabled;
             self.notice = None;
-            self.persist_store();
+            self.persist_server();
         }
         if !enabled {
             self.controller.stop_server();
@@ -2695,9 +2752,9 @@ impl App {
             self.log_filter = LogFilter::All;
             self.rebuild_log_text();
         }
-        // The sealed blob is rebuilt without the server, so this also erases
-        // its identity secret.
-        self.persist_store();
+        // The server's file is rewritten without it, so this also erases
+        // its secrets.
+        self.persist_server();
         if self.selection == Selection::Server {
             self.selection = if self.client.destinations.is_empty() {
                 Selection::Empty
@@ -2725,7 +2782,7 @@ impl App {
         self.notice = None;
         // Not on disk, not applied: the server would run settings the next
         // launch forgets. The form stays open, under the failure's notice.
-        if !self.persist_store() {
+        if !self.persist_server() {
             self.server = previous;
             return;
         }
@@ -2778,7 +2835,7 @@ impl App {
         // A grant that is not on disk is not applied: the server would let the
         // client in until the next launch forgets it. The form stays open,
         // with what was typed into it, under the failure's notice.
-        if !self.persist_store() {
+        if !self.persist_server() {
             if let Some(server) = &mut self.server {
                 server.authorized_clients.pop();
             }
@@ -2814,7 +2871,7 @@ impl App {
             return;
         }
         self.notice = None;
-        self.persist_store();
+        self.persist_server();
         // Restarted without the client: with none left it refuses everyone.
         self.apply_server();
     }
@@ -2887,7 +2944,7 @@ impl App {
         // Not on disk, not applied: a server proving a key the next launch
         // forgets would have its clients pin a fingerprint that goes away.
         // The form stays open, under the failure's notice.
-        if !self.persist_store() {
+        if !self.persist_server() {
             self.server = Some(previous);
             return;
         }
@@ -2921,7 +2978,7 @@ impl App {
         // Not on disk, not applied: a server under an identity the next
         // launch forgets would send its clients to the wrong endpoint id. The
         // form stays open, under the failure's notice.
-        if !self.persist_store() {
+        if !self.persist_server() {
             self.server = Some(previous);
             return;
         }
@@ -3001,7 +3058,7 @@ impl App {
         if !failed.is_empty() {
             self.forward_errors.extend(failed);
             self.controller.set_forwards(self.client.forwards.clone());
-            self.persist_store();
+            self.persist_client();
         }
         view::refresh_routed_cache(&mut self.routed_cache, &self.client.destinations);
         let running = self.client_snapshot.spec.as_deref();
@@ -3051,7 +3108,7 @@ impl App {
         self.notice = None;
         // A change that is not on disk is not applied: the form stays open,
         // with what was typed into it, under the failure's notice.
-        if !self.persist_store() {
+        if !self.persist_client() {
             self.client.destinations = previous;
             return;
         }
@@ -3107,7 +3164,7 @@ impl App {
         let previous = std::mem::replace(&mut self.client.direct_paths, direct_paths);
         self.notice = None;
         // Not on disk, not applied: the form stays open for another try.
-        if !self.persist_store() {
+        if !self.persist_client() {
             self.client.direct_paths = previous;
             return;
         }
@@ -3130,7 +3187,7 @@ impl App {
         self.client.http_port = http_port;
         self.notice = None;
         // Not on disk, not applied: the form stays open for another try.
-        if !self.persist_store() {
+        if !self.persist_client() {
             (self.client.socks_port, self.client.http_port) = previous;
             return;
         }
@@ -3181,7 +3238,7 @@ impl App {
         }
         self.notice = None;
         // Not on disk, not applied: the form stays open for another try.
-        if !self.persist_store() {
+        if !self.persist_client() {
             self.keys = previous;
             return;
         }
@@ -3230,7 +3287,7 @@ impl App {
         self.key_form = None;
         // The sealed blob is rebuilt from the retained keys, so this also
         // erases the deleted key's secret.
-        self.persist_store();
+        self.persist_client();
     }
 
     /// Two-click export: the second click puts the key's secret on the
@@ -3283,7 +3340,7 @@ impl App {
 
     /// Persist the forwards and push them to the client session (live apply).
     fn commit_forwards(&mut self) {
-        self.persist_store();
+        self.persist_client();
         self.controller.set_forwards(self.client.forwards.clone());
     }
 
@@ -3304,7 +3361,7 @@ impl App {
         // An open form stays open then, with what was typed into it: nothing
         // it was editing has changed.
         let previous = std::mem::replace(&mut self.client, client);
-        if !self.persist_store() {
+        if !self.persist_client() {
             self.client = previous;
             self.io_notice = Some("Import failed: the settings could not be saved.".into());
             return;
@@ -3366,25 +3423,55 @@ impl App {
         }
     }
 
-    /// Save the settings, returning whether they are on disk now. A failure
-    /// leaves its reason in `notice`.
-    fn persist_store(&mut self) -> bool {
+    /// The store reset warning waiting for an answer, if any, and whose it
+    /// is: the client's first, then the server's. Each is answered on its
+    /// own, and starting one role fresh writes that role's file only.
+    pub fn pending_reset(&self) -> Option<(Role, &StoreReset)> {
+        let client = self
+            .client_reset
+            .as_ref()
+            .map(|reset| (Role::Client, reset));
+        let server = self
+            .server_reset
+            .as_ref()
+            .map(|reset| (Role::Server, reset));
+        client.or(server)
+    }
+
+    /// Save the client — its settings and the auth keys — to its own file,
+    /// returning whether it is on disk now. A failure leaves its reason in
+    /// `notice`. The server's file is not written.
+    fn persist_client(&mut self) -> bool {
         // Backstop: the reset modal blocks the window, but nothing may write
         // over what is on disk before the user chooses to.
-        if self.store_reset.is_some() {
-            log::warn!("Not saving: the store reset is not confirmed yet");
+        if self.client_reset.is_some() {
+            log::warn!("Not saving the client: its store reset is not confirmed yet");
             return false;
         }
-        match config::save_store(
-            &self.keys,
-            &self.client,
-            self.server.as_ref(),
-            self.login_item_set_up,
-        ) {
+        let saved = config::save_client(&self.keys, &self.client);
+        self.saved(Role::Client, saved)
+    }
+
+    /// Save the server — or that there is none — to its own file, as
+    /// [`Self::persist_client`] does the client.
+    fn persist_server(&mut self) -> bool {
+        if self.server_reset.is_some() {
+            log::warn!("Not saving the server: its store reset is not confirmed yet");
+            return false;
+        }
+        let saved = config::save_server(self.server.as_ref());
+        self.saved(Role::Server, saved)
+    }
+
+    /// Whether a save of `role`'s settings worked, its failure logged and
+    /// left in `notice`.
+    fn saved(&mut self, role: Role, saved: anyhow::Result<()>) -> bool {
+        match saved {
             Ok(()) => true,
             Err(e) => {
-                log::error!("Failed to save the settings: {e:#}");
-                self.notice = Some(format!("Failed to save the settings: {e:#}"));
+                let failure = format!("Failed to save the {}'s settings: {e:#}", role.name());
+                log::error!("{failure}");
+                self.notice = Some(failure);
                 false
             }
         }

@@ -1,7 +1,7 @@
 //! "Start at login": registering the app as a per-user login item, and the
 //! hidden launch that results from it.
 //!
-//! The registration is OS-owned state with no copy in `profiles.json`: a
+//! The registration is OS-owned state with no copy in the settings store: a
 //! per-user LaunchAgent plist on macOS (`~/Library/LaunchAgents/<label>.plist`,
 //! `RunAtLoad` without `KeepAlive`, so quitting the app does not respawn it)
 //! and a `HKCU\…\CurrentVersion\Run` value on Windows. Both are what the OS's

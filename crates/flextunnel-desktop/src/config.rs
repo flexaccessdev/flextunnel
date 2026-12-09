@@ -4,36 +4,44 @@
 //! Client auth keys live in a shared, named list so several destinations can
 //! authenticate with the same keypair; each destination references one by
 //! [`AuthKey::id`]. The optional [`ServerConfig`] runs the one flextunnel
-//! server the app hosts in-process. The non-secret data (key names and public
-//! halves, destination names, server ids, routes, ports, forwards, the
-//! server's tunnel set and authorized clients) lives in a plaintext
-//! `profiles.json` under the local data dir — same treatment as the iOS app's
-//! `forwards.json`. The secrets (auth-key secret halves, the server's identity
-//! and authentication keys, and the destinations' and server's custom relay auth tokens) ride in
-//! the same file, sealed the way Chrome/Slack/Notion store their secrets: a
+//! server the app hosts in-process.
+//!
+//! Each role has a file of its own in the store directory (`flextunnel` under
+//! the local data dir): `client.json` holds the key list and the client,
+//! `server.json` the server, and `app.json` what belongs to neither (see
+//! [`AppState`]). They are loaded, reset and saved one by one, so that a
+//! role's file that cannot be read — or whose secrets cannot — costs the
+//! other role nothing: a change to one role never writes the other's file.
+//!
+//! The non-secret data (key names and public halves, destination names,
+//! server ids, routes, ports, forwards, the server's tunnel set and
+//! authorized clients) is plaintext JSON — same treatment as the iOS app's
+//! `forwards.json`. The secrets (auth-key secret halves and the destinations'
+//! custom relay auth tokens in `client.json`; the server's identity key,
+//! authentication key and relay auth token in `server.json`) ride in their
+//! role's file, sealed the way Chrome/Slack/Notion store their secrets: a
 //! single keychain entry ("Flextunnel Safe Storage", macOS Keychain / Windows
-//! Credential Manager) holds a random 256-bit master key, and the id → secret
-//! map (key ids, the reserved [`SERVER_SECRET_ID`], [`SERVER_AUTH_SECRET_ID`]
-//! and [`SERVER_RELAY_SECRET_ID`], and a [`DESTINATION_RELAY_PREFIX`]ed id per
-//! destination relay token) is
-//! AES-256-GCM-encrypted with it into the file's `sealed_keys` blob. The
-//! keychain holds one small fixed-size entry regardless of how many keys
+//! Credential Manager) holds a random 256-bit master key, and each role's id →
+//! secret map is AES-256-GCM-encrypted with it into that file's
+//! [`StoredSecrets::Sealed`] blob, under a format version of the role's own.
+//! The keychain holds one small fixed-size entry regardless of how many keys
 //! exist, so a fresh install (or a rebuilt, differently-signed binary)
 //! triggers at most one macOS keychain prompt per run — and none at all
 //! until a secret actually needs sealing or unsealing.
 //!
-//! Development escape hatch: setting `FLEXTUNNEL_DEV_CONFIG` swaps all of the
-//! above for a single plaintext JSON file with the secrets inline, so a rebuild
-//! loop doesn't hit the macOS keychain access prompt on every unsigned binary.
-//! Never set it for a real install — the secrets are stored unencrypted.
+//! Development escape hatch: setting `FLEXTUNNEL_DEV_CONFIG` swaps the store
+//! directory for one whose files keep their secrets in plaintext
+//! ([`StoredSecrets::Plain`]), so a rebuild loop doesn't hit the macOS
+//! keychain access prompt on every unsigned binary. Never set it for a real
+//! install — the secrets are stored unencrypted.
 //!
 //! `FLEXTUNNEL_KEYCHAIN=mock` keeps the sealed store but puts the Safe Storage
 //! master key in keyring-core's in-memory store instead of the platform
 //! keychain, for an end-to-end test or a QA run on a machine whose keychain
 //! would answer with a system prompt (an unsigned build meets it again after
 //! every rebuild). The master key is generated at start and gone at exit, so
-//! the store is sealed into a `mock-profiles.json` of its own, emptied at start:
-//! the account's keychain and `profiles.json` are never read or written.
+//! the store is sealed into a `mock` directory of its own, emptied at start:
+//! the account's keychain and its real store are never read or written.
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit};
@@ -46,6 +54,7 @@ use flextunnel_core::proxy::{
     DestinationStatus, RouteSpec, RouteTable, RoutedSet, validate_destination_name,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -55,45 +64,85 @@ pub const DEFAULT_SOCKS_PORT: u16 = 1080;
 /// choice of 18080 for its SOCKS default).
 pub const DEFAULT_HTTP_PORT: u16 = 18080;
 
-/// The one keychain entry: it holds the random master key that seals the
-/// auth-key secrets in `profiles.json` — never the secrets themselves. Named
+/// The one keychain entry: it holds the random master key that seals both
+/// roles' secrets into their files — never the secrets themselves. Named
 /// after the "Chrome Safe Storage" / "Slack Safe Storage" convention so it's
 /// recognizable in Keychain Access.
 const SAFE_STORAGE_SERVICE: &str = "Flextunnel Safe Storage";
 const SAFE_STORAGE_USER: &str = "Flextunnel";
 
-/// The format of what is sealed into `sealed_keys`: which secrets it holds,
-/// their ids in the map, and their encoding. Bump it on any change a store
-/// sealed before would only half match, and a store sealed under another
-/// version (or none) then loads with every sealed secret empty, to be
-/// re-entered — one fresh start instead of some secrets loading and others
-/// silently missing. The master key is not versioned: it is random bytes
-/// whatever the format.
-const SEALED_VERSION: u32 = 2;
+/// The format of the client's sealed secrets: which secrets the map holds
+/// (each auth key's, under the key's id, and each destination's relay auth
+/// token, under [`DESTINATION_RELAY_PREFIX`] plus the destination's id) and
+/// their encoding. Bump it on any change a client file sealed before would
+/// only half match: one sealed under another version then loads with every
+/// client secret empty, to be re-entered — one fresh start instead of some
+/// secrets loading and others silently missing. The server's secrets have
+/// [`SERVER_SEALED_VERSION`], so that a change to one role's never discards
+/// the other's. The master key is not versioned: it is random bytes whatever
+/// the format.
+const CLIENT_SEALED_VERSION: u32 = 1;
 
-/// Set this (to `1`/`true` for the default dev path, or to an explicit file
-/// path) to store the settings as plaintext JSON instead of the system keychain.
-/// Development only — see the module docs.
+/// [`CLIENT_SEALED_VERSION`] for the server's sealed secrets: its identity
+/// key under [`SERVER_IDENTITY_SECRET_ID`], its authentication key under
+/// [`SERVER_AUTH_SECRET_ID`] and its relay auth token under
+/// [`SERVER_RELAY_SECRET_ID`].
+const SERVER_SEALED_VERSION: u32 = 1;
+
+/// Set this (to `1`/`true` for the default dev directory, or to an explicit
+/// directory path) to store the settings with their secrets in plaintext,
+/// away from the system keychain. Development only — see the module docs.
 const DEV_CONFIG_ENV: &str = "FLEXTUNNEL_DEV_CONFIG";
 
 /// The variable that, set to `mock`, keeps the Safe Storage master key in
 /// memory rather than in the platform keychain. See the module docs.
 const KEYCHAIN_ENV: &str = "FLEXTUNNEL_KEYCHAIN";
 
+/// The client's file in the store directory: the key list, the client and
+/// their secrets.
+const CLIENT_FILE: &str = "client.json";
+/// The server's file: the server and its secrets.
+const SERVER_FILE: &str = "server.json";
+/// What belongs to neither role (see [`AppState`]).
+const APP_FILE: &str = "app.json";
+
 /// Where the store lives, set once by `init_store`. Unset (a refused
-/// `FLEXTUNNEL_KEYCHAIN`, or both escape hatches at once), loads and saves fail
-/// rather than reach the account's real store.
+/// `FLEXTUNNEL_KEYCHAIN`, both escape hatches at once, or no local data
+/// directory), loads and saves fail rather than reach the account's real
+/// store.
 static BACKEND: OnceLock<Backend> = OnceLock::new();
 
-enum Backend {
-    /// `profiles.json`, its secrets sealed under the Safe Storage master key
-    /// held by the platform keychain via `keyring-core`.
+struct Backend {
+    /// The directory of [`CLIENT_FILE`], [`SERVER_FILE`] and [`APP_FILE`].
+    dir: PathBuf,
+    kind: BackendKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackendKind {
+    /// The store directory, its secrets sealed under the Safe Storage master
+    /// key held by the platform keychain via `keyring-core`.
     Keychain,
-    /// `mock-profiles.json`, sealed the same way under a master key kept in
+    /// The `mock` directory, sealed the same way under a master key kept in
     /// keyring-core's in-memory mock store (`FLEXTUNNEL_KEYCHAIN=mock`).
     MockKeychain,
-    /// The plaintext dev file (`FLEXTUNNEL_DEV_CONFIG`).
-    DevFile(PathBuf),
+    /// The plaintext dev directory (`FLEXTUNNEL_DEV_CONFIG`).
+    DevFiles,
+}
+
+/// How a store keeps its secrets: sealed under the master key this yields —
+/// asked for only when there is a secret to seal or a blob to open, so a
+/// store without secrets never touches the keychain — or, with none, in
+/// plaintext (the dev store).
+type Master<'a> = Option<&'a dyn Fn() -> Result<[u8; 32]>>;
+
+impl Backend {
+    fn master(&self) -> Master<'static> {
+        match self.kind {
+            BackendKind::Keychain | BackendKind::MockKeychain => Some(&safe_storage_key),
+            BackendKind::DevFiles => None,
+        }
+    }
 }
 
 /// One named client auth keypair, shared across destinations: any number of
@@ -109,9 +158,8 @@ pub struct AuthKey {
     /// it here lets the UI identify the key even when its keychain entry is
     /// lost.
     pub public_key_id: String,
-    /// The secret half. Never serialized here: in keychain mode it rides in
-    /// the store's encrypted `sealed_keys` blob; the dev file backend re-adds
-    /// it via [`StoredKey`].
+    /// The secret half. Never serialized here: it rides in the client file's
+    /// [`StoredSecrets`], under the key's id.
     #[serde(skip)]
     pub secret: String,
 }
@@ -180,9 +228,8 @@ pub struct Destination {
     #[serde(default)]
     pub relay_urls: Vec<String>,
     /// Shared bearer token sent to every custom relay (custom relays only).
-    /// A secret, so never serialized here: in keychain mode it rides in the
-    /// store's encrypted `sealed_keys` blob; the dev file keeps it in
-    /// [`DevFile::destination_relay_tokens`]. Never exported or imported.
+    /// A secret, so never serialized here: it rides in the client file's
+    /// [`StoredSecrets`]. Never exported or imported.
     #[serde(skip)]
     pub relay_auth_token: Option<String>,
     /// Whether the custom relays serve QUIC address discovery, all of them or
@@ -440,28 +487,26 @@ pub fn server_coverage(
     status?.server_coverage.get(&rule).copied()
 }
 
-/// The server's entry in the sealed id → secret map. Key ids are 16 hex
-/// digits (see `random_id`), so this and the other reserved ids below can only
-/// clash with a hand-edited key id, which `drop_invalid_keys` rejects.
-const SERVER_SECRET_ID: &str = "server";
-/// The server's custom relay auth token in the sealed map.
-const SERVER_RELAY_SECRET_ID: &str = "server-relay";
-/// The server's authentication key secret is sealed under this id.
-const SERVER_AUTH_SECRET_ID: &str = "server-auth";
-/// A destination's custom relay auth token is sealed under this prefix plus
-/// the destination id.
+/// The server's iroh identity secret in the server's secret map.
+const SERVER_IDENTITY_SECRET_ID: &str = "identity";
+/// The server's authentication key secret in that map.
+const SERVER_AUTH_SECRET_ID: &str = "auth";
+/// The server's custom relay auth token in that map.
+const SERVER_RELAY_SECRET_ID: &str = "relay";
+/// In the client's secret map, a destination's custom relay auth token is
+/// under this prefix plus the destination id. Key ids are 16 hex digits (see
+/// `random_id`), so it can only clash with a hand-edited key id, which
+/// `drop_invalid_keys` rejects.
 const DESTINATION_RELAY_PREFIX: &str = "relay:";
 
 fn destination_relay_secret_id(destination_id: &str) -> String {
     format!("{DESTINATION_RELAY_PREFIX}{destination_id}")
 }
 
-/// Whether a key id would collide with a non-key entry of the sealed map.
+/// Whether a key id would collide with a non-key entry of the client's
+/// secret map.
 fn is_reserved_secret_id(id: &str) -> bool {
-    id == SERVER_SECRET_ID
-        || id == SERVER_AUTH_SECRET_ID
-        || id == SERVER_RELAY_SECRET_ID
-        || id.starts_with(DESTINATION_RELAY_PREFIX)
+    id.starts_with(DESTINATION_RELAY_PREFIX)
 }
 
 /// One client the server lets in: the public key ID of the client's auth
@@ -483,9 +528,8 @@ pub struct ServerConfig {
     /// show it even when the secret is lost.
     pub endpoint_id: String,
     /// The iroh identity secret, base64 (the secret line of a
-    /// `flextunnel generate-iroh-key` file). Never serialized here: in
-    /// keychain mode it rides in the store's encrypted `sealed_keys` blob; the
-    /// dev file backend re-adds it via [`StoredServer`].
+    /// `flextunnel generate-iroh-key` file). Never serialized here: it rides
+    /// in the server file's [`StoredSecrets`].
     #[serde(skip)]
     pub secret: String,
     /// The fingerprint (`SHA384:...`) of the server's authentication key,
@@ -496,8 +540,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub fingerprint: String,
     /// The authentication key's secret (`mldsa87-sec:...`, the token of a
-    /// `flexaccess-keys generate-auth-key` file). Sealed like [`Self::secret`];
-    /// the dev file backend re-adds it via [`StoredServer`].
+    /// `flexaccess-keys generate-auth-key` file). Stored like
+    /// [`Self::secret`].
     #[serde(skip)]
     pub auth_secret: String,
     /// The clients allowed to connect. May be empty: the server is then set up
@@ -513,8 +557,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub relay_urls: Vec<String>,
     /// Shared bearer token sent to every custom relay (custom relays only).
-    /// Sealed like [`Destination::relay_auth_token`]; the dev file re-adds it via
-    /// [`StoredServer`].
+    /// Stored like [`Self::secret`].
     #[serde(skip)]
     pub relay_auth_token: Option<String>,
     /// Whether the custom relays serve QUIC address discovery, as
@@ -618,109 +661,117 @@ fn drop_invalid_clients(clients: Vec<AuthorizedClient>) -> Vec<AuthorizedClient>
         .collect()
 }
 
-/// Everything the app persists: the shared key list plus the client whose
-/// destinations reference into it, and the server. Saved as one JSON document
-/// so a destination can never be written without the key list it points into.
-#[derive(Default, Serialize, Deserialize)]
-pub struct Store {
-    #[serde(default)]
+/// A role's secrets as its file holds them: the id → secret map, sealed or —
+/// in the dev store only — as it is. A role without a secret has none.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredSecrets {
+    /// Sealed under the Safe Storage master key: `blob` is base64 of 12-byte
+    /// nonce ‖ AES-256-GCM ciphertext, and `version` the role's sealed format
+    /// version it was sealed under.
+    Sealed { version: u32, blob: String },
+    /// In plaintext (`FLEXTUNNEL_DEV_CONFIG`, development only).
+    Plain(BTreeMap<String, String>),
+}
+
+/// Why every secret of a role loaded empty.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SecretsLost {
+    /// They were sealed under this other format version of the role's (see
+    /// [`CLIENT_SEALED_VERSION`]), which this build discards. They are still
+    /// on disk until the role's next save, which drops them for good.
+    Version(u32),
+    /// The blob will not open under the keychain's current master key (the
+    /// keychain entry was replaced or lost). A save would replace it with
+    /// nothing — unrecoverable even once the keychain entry is restored.
+    Unsealable,
+}
+
+/// One role's part of the store as loaded from its file.
+#[derive(Debug)]
+pub struct Loaded<T> {
+    pub value: T,
+    /// Set when the role's secrets are all empty though its file has some:
+    /// nothing may be saved over them until the user chooses to.
+    pub secrets_lost: Option<SecretsLost>,
+}
+
+/// What [`CLIENT_FILE`] holds: the shared key list plus the client whose
+/// destinations reference into it. Saved as one JSON document so a
+/// destination can never be written without the key list it points into.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ClientStore {
     pub keys: Vec<AuthKey>,
-    #[serde(default)]
     pub client: ClientSettings,
+}
+
+/// [`CLIENT_FILE`] as read.
+#[derive(Default, Deserialize)]
+struct ClientFile {
     #[serde(default)]
-    pub server: Option<ServerConfig>,
+    keys: Vec<AuthKey>,
+    #[serde(default)]
+    client: ClientSettings,
+    #[serde(default)]
+    secrets: Option<StoredSecrets>,
+}
+
+/// Borrowing twin of [`ClientFile`] so saves don't clone the app state.
+#[derive(Serialize)]
+struct ClientFileRef<'a> {
+    keys: &'a [AuthKey],
+    client: &'a ClientSettings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secrets: Option<StoredSecrets>,
+}
+
+/// [`SERVER_FILE`] as read.
+#[derive(Default, Deserialize)]
+struct ServerFile {
+    #[serde(default)]
+    server: Option<ServerConfig>,
+    #[serde(default)]
+    secrets: Option<StoredSecrets>,
+}
+
+/// Borrowing twin of [`ServerFile`].
+#[derive(Serialize)]
+struct ServerFileRef<'a> {
+    server: Option<&'a ServerConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secrets: Option<StoredSecrets>,
+}
+
+/// What [`APP_FILE`] holds: the app's own state, which belongs to neither
+/// role and so is reset with neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppState {
     /// Whether the first-launch login-item registration has happened (see
     /// `App::boot`). Set once and never cleared: from then on the OS
     /// registration is the truth, so a user who switched it off is never
     /// re-registered.
     #[serde(default)]
     pub login_item_set_up: bool,
-    /// Set when the sealed secrets could not be unsealed (the keychain entry
-    /// was replaced or lost): the secrets above are empty, and a save would
-    /// replace the sealed blob with nothing — unrecoverable even once the
-    /// keychain entry is restored. Never persisted.
-    #[serde(skip)]
-    pub unseal_failed: bool,
-    /// Set when the sealed secrets were discarded for having been sealed under
-    /// another [`SEALED_VERSION`]: the version they were sealed under (0 for
-    /// before there was one). They are still on disk until the next save,
-    /// which drops them for good. Never persisted.
-    #[serde(skip)]
-    pub sealed_reset_from: Option<u32>,
-    /// The id → secret map (auth keys, the server identity and the relay auth
-    /// tokens), sealed under the Safe Storage master key: base64 of 12-byte nonce ‖ AES-256-GCM
-    /// ciphertext. Empty when nothing has a secret (and always in dev file
-    /// mode, where secrets are inline).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    sealed_keys: String,
-    /// The [`SEALED_VERSION`] `sealed_keys` was sealed under; 0 when absent.
-    #[serde(default)]
-    sealed_version: u32,
 }
 
-/// Borrowing twin of [`Store`] so saves don't clone the app state.
-#[derive(Serialize)]
-struct StoreRef<'a> {
-    keys: &'a [AuthKey],
-    client: &'a ClientSettings,
-    server: Option<&'a ServerConfig>,
-    login_item_set_up: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    sealed_keys: String,
-    sealed_version: u32,
+/// The store directory of the account: `flextunnel` under the local data dir.
+fn store_dir() -> Result<PathBuf> {
+    dirs::data_local_dir()
+        .map(|d| d.join("flextunnel"))
+        .ok_or_else(|| anyhow::anyhow!("no local data directory to store settings in"))
 }
 
-/// Serialization wrapper for the dev file backend only: the secret rides along
-/// inline (plaintext, development only) since there is no keychain to hold it.
-#[derive(Serialize, Deserialize)]
-struct StoredKey {
-    #[serde(default)]
-    secret: String,
-    #[serde(flatten)]
-    key: AuthKey,
-}
-
-/// Dev file twin of [`StoredKey`] for the server's identity secret,
-/// authentication key secret and relay auth token.
-#[derive(Serialize, Deserialize)]
-struct StoredServer {
-    #[serde(default)]
-    secret: String,
-    #[serde(default)]
-    auth_secret: String,
-    #[serde(default)]
-    relay_auth_token: Option<String>,
-    #[serde(flatten)]
-    server: ServerConfig,
-}
-
-/// The dev file's document shape: [`Store`] with secrets inlined.
-#[derive(Default, Serialize, Deserialize)]
-struct DevFile {
-    #[serde(default)]
-    keys: Vec<StoredKey>,
-    #[serde(default)]
-    client: ClientSettings,
-    /// Destination id → relay auth token, inline like the other secrets.
-    #[serde(default)]
-    destination_relay_tokens: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    server: Option<StoredServer>,
-    #[serde(default)]
-    login_item_set_up: bool,
-}
-
-/// Path to the plaintext dev settings file when `FLEXTUNNEL_DEV_CONFIG` is
-/// set, else `None`. `1`/`true` picks a default location under the local data
-/// dir; any other value is treated as an explicit file path.
-fn dev_config_path() -> Option<PathBuf> {
-    let val = std::env::var(DEV_CONFIG_ENV).ok()?;
+/// The plaintext dev store's directory when `FLEXTUNNEL_DEV_CONFIG` is set,
+/// else `None`. `1`/`true` picks `dev` under the store directory; any other
+/// value is taken as the directory's path.
+fn dev_config_dir() -> Result<Option<PathBuf>> {
+    let Ok(val) = std::env::var(DEV_CONFIG_ENV) else {
+        return Ok(None);
+    };
     match val.as_str() {
-        "" => None,
-        "1" | "true" => {
-            dirs::data_local_dir().map(|d| d.join("flextunnel").join("dev-profiles.json"))
-        }
-        path => Some(PathBuf::from(path)),
+        "" => Ok(None),
+        "1" | "true" => Ok(Some(store_dir()?.join("dev"))),
+        path => Ok(Some(PathBuf::from(path))),
     }
 }
 
@@ -737,75 +788,76 @@ fn mock_keychain(value: Option<&std::ffi::OsStr>) -> Result<bool> {
     }
 }
 
-/// The sealed store's file: `profiles.json`, or `mock-profiles.json` for the
-/// mock keychain, whose secrets no other run's master key opens.
-fn sealed_path(mock: bool) -> Result<PathBuf> {
-    let name = if mock {
-        "mock-profiles.json"
-    } else {
-        "profiles.json"
-    };
-    dirs::data_local_dir()
-        .map(|d| d.join("flextunnel").join(name))
-        .ok_or_else(|| anyhow::anyhow!("no local data directory to store settings in"))
-}
-
 fn backend() -> Result<&'static Backend> {
     BACKEND
         .get()
         .context("No settings store: see the startup error in the log")
 }
 
-/// Whether a development store is in use — the plaintext dev file
+/// Whether a development store is in use — the plaintext dev directory
 /// (`FLEXTUNNEL_DEV_CONFIG`) or the mock keychain (`FLEXTUNNEL_KEYCHAIN=mock`)
 /// — or none could be set up: no real install's state (its login item) is
 /// touched then.
 pub fn dev_store() -> bool {
-    !matches!(BACKEND.get(), Some(Backend::Keychain))
+    !matches!(BACKEND.get(), Some(backend) if backend.kind == BackendKind::Keychain)
 }
 
-/// Choose the storage backend: the dev file when `FLEXTUNNEL_DEV_CONFIG` is
-/// set, the mock keychain when `FLEXTUNNEL_KEYCHAIN=mock`, else the platform
+/// Choose the storage backend: the dev directory when `FLEXTUNNEL_DEV_CONFIG`
+/// is set, the mock keychain when `FLEXTUNNEL_KEYCHAIN=mock`, else the platform
 /// keychain (the macOS Keychain, Windows Credential Manager). Must run before
 /// any load/save.
 pub fn init_store() -> Result<()> {
     let mock = mock_keychain(std::env::var_os(KEYCHAIN_ENV).as_deref())?;
-    if let Some(path) = dev_config_path() {
+    if let Some(dir) = dev_config_dir()? {
         anyhow::ensure!(
             !mock,
             "{DEV_CONFIG_ENV} and {KEYCHAIN_ENV}=mock are both set; pick one"
         );
         log::warn!(
-            "{DEV_CONFIG_ENV} set: storing settings (secret keys included) UNENCRYPTED at {} \
+            "{DEV_CONFIG_ENV} set: storing settings (secret keys included) UNENCRYPTED in {} \
              (development only)",
-            path.display()
+            dir.display()
         );
-        let _ = BACKEND.set(Backend::DevFile(path));
+        let _ = BACKEND.set(Backend {
+            dir,
+            kind: BackendKind::DevFiles,
+        });
         return Ok(());
     }
     if mock {
-        // The master key dies with the process, so the last mock run's file
+        // The master key dies with the process, so the last mock run's files
         // could never be unsealed: every mock run starts empty.
-        let path = sealed_path(true)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("Failed to empty {}", path.display())),
+        let dir = store_dir()?.join("mock");
+        for file in [CLIENT_FILE, SERVER_FILE, APP_FILE] {
+            let path = dir.join(file);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("Failed to empty {}", path.display()));
+                }
+            }
         }
         log::warn!(
-            "{KEYCHAIN_ENV}=mock: the Safe Storage key lives in memory and the store at {} \
+            "{KEYCHAIN_ENV}=mock: the Safe Storage key lives in memory and the store in {} \
              is emptied each run (testing only)",
-            path.display()
+            dir.display()
         );
         keyring_core::set_default_store(
             keyring_core::mock::Store::new().context("Failed to open the mock keychain")?,
         );
-        let _ = BACKEND.set(Backend::MockKeychain);
+        let _ = BACKEND.set(Backend {
+            dir,
+            kind: BackendKind::MockKeychain,
+        });
         return Ok(());
     }
     // Set before the keychain opens: a store without secrets still loads and
-    // saves when it won't (see `load_store`).
-    let _ = BACKEND.set(Backend::Keychain);
+    // saves when it won't (see `open_stored`).
+    let _ = BACKEND.set(Backend {
+        dir: store_dir()?,
+        kind: BackendKind::Keychain,
+    });
     #[cfg(target_os = "macos")]
     let store = apple_native_keyring_store::keychain::Store::new();
     #[cfg(windows)]
@@ -847,72 +899,86 @@ fn safe_storage_key() -> Result<[u8; 32]> {
     Ok(key)
 }
 
-/// The `(id, secret)` pairs sealed into `sealed_keys`: every auth key, every
-/// destination's relay auth token, plus the server identity under
-/// [`SERVER_SECRET_ID`], its authentication key under
-/// [`SERVER_AUTH_SECRET_ID`] and its relay auth token under
-/// [`SERVER_RELAY_SECRET_ID`].
-fn secret_entries<'a>(
+/// The `(id, secret)` pairs of the client's secret map: every auth key's
+/// secret under the key's id, and every destination's relay auth token under
+/// its [`destination_relay_secret_id`].
+fn client_secret_entries<'a>(
     keys: &'a [AuthKey],
     destinations: &'a [Destination],
-    server: Option<&'a ServerConfig>,
 ) -> impl Iterator<Item = (String, &'a str)> {
-    let relay = |token: &'a Option<String>| token.as_deref().unwrap_or_default();
     keys.iter()
         .map(|k| (k.id.clone(), k.secret.as_str()))
-        .chain(destinations.iter().map(move |d| {
+        .chain(destinations.iter().map(|d| {
             (
                 destination_relay_secret_id(&d.id),
-                relay(&d.relay_auth_token),
+                d.relay_auth_token.as_deref().unwrap_or_default(),
             )
-        }))
-        .chain(server.into_iter().flat_map(move |s| {
-            [
-                (SERVER_SECRET_ID.to_owned(), s.secret.as_str()),
-                (SERVER_AUTH_SECRET_ID.to_owned(), s.auth_secret.as_str()),
-                (
-                    SERVER_RELAY_SECRET_ID.to_owned(),
-                    relay(&s.relay_auth_token),
-                ),
-            ]
         }))
 }
 
-/// Seal the id → secret map of `entries` into the `sealed_keys` blob.
-/// Secretless entries (lost secrets, destinations without a relay token) are left
-/// out so a later load warns about them again instead of loading an empty
-/// secret; an all-secretless list seals to the empty string, which
-/// `open_secrets` never sees.
-fn seal_secrets<'a>(
-    master: &[u8; 32],
+/// The `(id, secret)` pairs of the server's secret map: its identity key, its
+/// authentication key and its relay auth token.
+fn server_secret_entries(server: &ServerConfig) -> impl Iterator<Item = (String, &str)> {
+    [
+        (SERVER_IDENTITY_SECRET_ID, server.secret.as_str()),
+        (SERVER_AUTH_SECRET_ID, server.auth_secret.as_str()),
+        (
+            SERVER_RELAY_SECRET_ID,
+            server.relay_auth_token.as_deref().unwrap_or_default(),
+        ),
+    ]
+    .into_iter()
+    .map(|(id, secret)| (id.to_owned(), secret))
+}
+
+/// A role's secrets for its file: the id → secret map of `entries`, sealed
+/// under `master` and tagged with the role's sealed `version`, or as it is
+/// for the dev store. Secretless entries (lost secrets, destinations without
+/// a relay token) are left out so a later load warns about them again instead
+/// of loading an empty secret; with nothing left there is nothing to store,
+/// and the keychain is not asked for the master key.
+fn store_secrets<'a>(
     entries: impl Iterator<Item = (String, &'a str)>,
-) -> Result<String> {
-    let map: std::collections::BTreeMap<String, &str> =
-        entries.filter(|(_, secret)| !secret.is_empty()).collect();
+    master: Master<'_>,
+    version: u32,
+) -> Result<Option<StoredSecrets>> {
+    let map: BTreeMap<String, &str> = entries.filter(|(_, secret)| !secret.is_empty()).collect();
     if map.is_empty() {
-        return Ok(String::new());
+        return Ok(None);
     }
+    Ok(Some(match master {
+        Some(master) => StoredSecrets::Sealed {
+            version,
+            blob: seal_secrets(&master()?, &map)?,
+        },
+        None => StoredSecrets::Plain(
+            map.into_iter()
+                .map(|(id, secret)| (id, secret.to_owned()))
+                .collect(),
+        ),
+    }))
+}
+
+/// Seal an id → secret map into a [`StoredSecrets::Sealed`] blob.
+fn seal_secrets(master: &[u8; 32], map: &BTreeMap<String, &str>) -> Result<String> {
     let cipher = Aes256Gcm::new(master.into());
     let nonce: [u8; 12] = rand::random();
     let ciphertext = cipher
-        .encrypt((&nonce).into(), serde_json::to_vec(&map)?.as_slice())
+        .encrypt((&nonce).into(), serde_json::to_vec(map)?.as_slice())
         .map_err(|_| anyhow::anyhow!("Failed to encrypt the secrets"))?;
     Ok(BASE64.encode([&nonce[..], &ciphertext].concat()))
 }
 
-/// Decrypt a non-empty `sealed_keys` blob back into the id → secret map.
+/// Decrypt a [`StoredSecrets::Sealed`] blob back into the id → secret map.
 /// Fails when the blob is malformed or was sealed under a different master
 /// key (i.e. the Safe Storage keychain entry was lost and regenerated).
-fn open_secrets(
-    master: &[u8; 32],
-    sealed: &str,
-) -> Result<std::collections::HashMap<String, String>> {
+fn open_secrets(master: &[u8; 32], sealed: &str) -> Result<HashMap<String, String>> {
     let blob = BASE64
         .decode(sealed)
-        .context("The sealed_keys blob is not base64")?;
+        .context("The sealed blob is not base64")?;
     let (nonce, ciphertext) = blob
         .split_first_chunk::<12>()
-        .context("The sealed_keys blob is too short")?;
+        .context("The sealed blob is too short")?;
     let cipher = Aes256Gcm::new(master.into());
     let plain = cipher
         .decrypt(nonce.into(), ciphertext)
@@ -1062,100 +1128,96 @@ fn drop_invalid_forwards(forwards: Vec<PortForward>) -> Vec<PortForward> {
         .collect()
 }
 
-/// The id → secret map of a loaded sealed store. Empty with no keychain access
-/// when there is no blob (a store without secrets never prompts) or it was
-/// sealed under another [`SEALED_VERSION`]: those secrets are discarded
-/// whole (`sealed_reset_from` set), and the next save drops the blob. Empty with `unseal_failed` set
-/// when the blob will not open under the current master key.
-fn unseal_store(store: &mut Store) -> Result<std::collections::HashMap<String, String>> {
-    if store.sealed_keys.is_empty() {
-        return Ok(Default::default());
-    }
-    if store.sealed_version != SEALED_VERSION {
-        log::warn!(
-            "The stored secrets were sealed by format version {}, this build reads version \
-             {SEALED_VERSION}: starting fresh, every secret must be re-entered",
-            store.sealed_version
-        );
-        store.sealed_reset_from = Some(store.sealed_version);
-        return Ok(Default::default());
-    }
-    match open_secrets(&safe_storage_key()?, &store.sealed_keys) {
-        Ok(map) => Ok(map),
-        Err(e) => {
-            log::error!(
-                "Failed to unseal the stored secrets (was the \
-                 \"{SAFE_STORAGE_SERVICE}\" keychain entry replaced?): {e:#}"
+/// The id → secret map out of a role's stored secrets, and why it is empty
+/// if they could not be had. A role with none stored never touches the
+/// keychain (a store without secrets never prompts), nor does one sealed
+/// under another format version than the role's `version`: those are
+/// discarded whole, and the role's next save drops the blob. `role` names it
+/// in the log.
+fn open_stored(
+    stored: Option<StoredSecrets>,
+    master: Master<'_>,
+    version: u32,
+    role: &str,
+) -> Result<(HashMap<String, String>, Option<SecretsLost>)> {
+    match (stored, master) {
+        (None, _) => Ok(Default::default()),
+        (Some(StoredSecrets::Plain(map)), None) => Ok((map.into_iter().collect(), None)),
+        (
+            Some(StoredSecrets::Sealed {
+                version: sealed, ..
+            }),
+            Some(_),
+        ) if sealed != version => {
+            log::warn!(
+                "The {role}'s stored secrets were sealed by format version {sealed}, this build \
+                 reads version {version}: starting fresh, every one of them must be re-entered"
             );
-            store.unseal_failed = true;
-            Ok(Default::default())
+            Ok((Default::default(), Some(SecretsLost::Version(sealed))))
         }
+        (Some(StoredSecrets::Sealed { blob, .. }), Some(master)) => {
+            match open_secrets(&master()?, &blob) {
+                Ok(map) => Ok((map, None)),
+                Err(e) => {
+                    log::error!(
+                        "Failed to unseal the {role}'s stored secrets (was the \
+                         \"{SAFE_STORAGE_SERVICE}\" keychain entry replaced?): {e:#}"
+                    );
+                    Ok((Default::default(), Some(SecretsLost::Unsealable)))
+                }
+            }
+        }
+        (Some(StoredSecrets::Plain(_)), Some(_)) => anyhow::bail!(
+            "the {role}'s secrets are stored in plaintext, which only a development store \
+             ({DEV_CONFIG_ENV}) reads"
+        ),
+        (Some(StoredSecrets::Sealed { .. }), None) => anyhow::bail!(
+            "the {role}'s secrets are sealed, which a development store ({DEV_CONFIG_ENV}) \
+             does not read"
+        ),
     }
 }
 
-/// Load the whole store; empty when nothing has been saved yet. In keychain
-/// mode each key's and the server's secret, and every relay auth token, is
-/// filled from the unsealed
-/// `sealed_keys` blob — a missing secret (or a blob the current Safe Storage
-/// key can't decrypt) loads as an empty secret with a warning instead of
-/// failing. Structurally invalid keys, destinations and forwards are ignored (see the
+/// Load the client's part of the store — the key list and the client — from
+/// its own file; empty when nothing has been saved yet. Nothing here reads
+/// the server's file, so neither can cost the other anything. Each key's
+/// secret and every relay auth token is filled from the file's stored
+/// secrets — a missing secret (or a blob the current Safe Storage key can't
+/// decrypt) loads as an empty secret with a warning instead of failing.
+/// Structurally invalid keys, destinations and forwards are ignored (see the
 /// `drop_invalid*` backstops); a destination referencing an unknown key is
 /// kept, and the client can't start until a key is picked for it.
-pub fn load_store() -> Result<Store> {
-    let mut store = match backend()? {
-        Backend::DevFile(path) => {
-            let mut store = load_dev_file(path)?;
-            store.keys = drop_invalid_keys(store.keys);
-            store
+pub fn load_client() -> Result<Loaded<ClientStore>> {
+    let backend = backend()?;
+    load_client_from(&backend.dir, backend.master())
+}
+
+fn load_client_from(dir: &Path, master: Master<'_>) -> Result<Loaded<ClientStore>> {
+    let file: ClientFile = read_json(&dir.join(CLIENT_FILE))?.unwrap_or_default();
+    let mut keys = drop_invalid_keys(file.keys);
+    let mut client = file.client;
+    let (secrets, secrets_lost) =
+        open_stored(file.secrets, master, CLIENT_SEALED_VERSION, "client")?;
+    for key in &mut keys {
+        match secrets.get(&key.id) {
+            Some(secret) => key.secret = secret.clone(),
+            None => log::warn!(
+                "No stored secret for key \"{}\"; its secret must be re-entered",
+                key.name
+            ),
         }
-        backend => {
-            let mock = matches!(backend, Backend::MockKeychain);
-            let mut store: Store = read_json(&sealed_path(mock)?)?.unwrap_or_default();
-            store.keys = drop_invalid_keys(store.keys);
-            let secrets = unseal_store(&mut store)?;
-            for key in &mut store.keys {
-                match secrets.get(&key.id) {
-                    Some(secret) => key.secret = secret.clone(),
-                    None => log::warn!(
-                        "No keychain secret for key \"{}\"; its secret must be re-entered",
-                        key.name
-                    ),
-                }
-            }
-            // A relay token is optional, so a missing one is not lost.
-            for destination in &mut store.client.destinations {
-                destination.relay_auth_token = secrets
-                    .get(&destination_relay_secret_id(&destination.id))
-                    .cloned();
-            }
-            if let Some(server) = &mut store.server {
-                match secrets.get(SERVER_SECRET_ID) {
-                    Some(secret) => server.secret = secret.clone(),
-                    None => log::warn!(
-                        "No keychain secret for the server; its identity key must be re-entered"
-                    ),
-                }
-                match secrets.get(SERVER_AUTH_SECRET_ID) {
-                    Some(secret) => server.auth_secret = secret.clone(),
-                    None => log::warn!(
-                        "No keychain secret for the server's authentication key; it must be \
-                         imported again or replaced"
-                    ),
-                }
-                server.relay_auth_token = secrets.get(SERVER_RELAY_SECRET_ID).cloned();
-            }
-            store
-        }
-    };
-    store.client.destinations = drop_invalid(std::mem::take(&mut store.client.destinations));
-    store.client.forwards = drop_invalid_forwards(std::mem::take(&mut store.client.forwards));
-    if let Some(server) = &mut store.server {
-        let clients = std::mem::take(&mut server.authorized_clients);
-        server.authorized_clients = drop_invalid_clients(clients);
     }
-    for destination in &store.client.destinations {
+    // A relay token is optional, so a missing one is not lost.
+    for destination in &mut client.destinations {
+        destination.relay_auth_token = secrets
+            .get(&destination_relay_secret_id(&destination.id))
+            .cloned();
+    }
+    client.destinations = drop_invalid(std::mem::take(&mut client.destinations));
+    client.forwards = drop_invalid_forwards(std::mem::take(&mut client.forwards));
+    for destination in &client.destinations {
         if !destination.auth_key_id.is_empty()
-            && find_key(&store.keys, &destination.auth_key_id).is_none()
+            && find_key(&keys, &destination.auth_key_id).is_none()
         {
             log::warn!(
                 "Destination \"{}\" references an unknown auth key; pick one to use it",
@@ -1163,42 +1225,110 @@ pub fn load_store() -> Result<Store> {
             );
         }
     }
-    Ok(store)
+    Ok(Loaded {
+        value: ClientStore { keys, client },
+        secrets_lost,
+    })
 }
 
-/// Persist the key list, client and server, secrets sealed. This is the
-/// whole save: one atomic file write covers adds, edits, and deletions alike.
-/// The Safe Storage key is cached after its first use, so routine saves after
-/// a forward toggle never touch the keychain (and a store holding no secrets
+/// Load the server from its own file; `None` when none is set up. Its
+/// identity key, authentication key and relay auth token are filled from the
+/// file's stored secrets, a missing one loading empty with a warning, and
+/// structurally invalid authorized clients are ignored (see
+/// `drop_invalid_clients`).
+pub fn load_server() -> Result<Loaded<Option<ServerConfig>>> {
+    let backend = backend()?;
+    load_server_from(&backend.dir, backend.master())
+}
+
+fn load_server_from(dir: &Path, master: Master<'_>) -> Result<Loaded<Option<ServerConfig>>> {
+    let file: ServerFile = read_json(&dir.join(SERVER_FILE))?.unwrap_or_default();
+    // No server, no secret to fill: whatever is stored is not asked for.
+    let Some(mut server) = file.server else {
+        return Ok(Loaded {
+            value: None,
+            secrets_lost: None,
+        });
+    };
+    let (secrets, secrets_lost) =
+        open_stored(file.secrets, master, SERVER_SEALED_VERSION, "server")?;
+    match secrets.get(SERVER_IDENTITY_SECRET_ID) {
+        Some(secret) => server.secret = secret.clone(),
+        None => log::warn!("No stored secret for the server; its identity key must be re-entered"),
+    }
+    match secrets.get(SERVER_AUTH_SECRET_ID) {
+        Some(secret) => server.auth_secret = secret.clone(),
+        None => log::warn!(
+            "No stored secret for the server's authentication key; it must be imported again or \
+             replaced"
+        ),
+    }
+    server.relay_auth_token = secrets.get(SERVER_RELAY_SECRET_ID).cloned();
+    server.authorized_clients =
+        drop_invalid_clients(std::mem::take(&mut server.authorized_clients));
+    Ok(Loaded {
+        value: Some(server),
+        secrets_lost,
+    })
+}
+
+/// Load the app's own state; a fresh install's when none has been saved yet.
+pub fn load_app_state() -> Result<AppState> {
+    Ok(read_json(&backend()?.dir.join(APP_FILE))?.unwrap_or_default())
+}
+
+/// Persist the key list and the client, secrets sealed, to the client's file
+/// — the whole save of that role: one atomic file write covers adds, edits,
+/// and deletions alike, and the server's file is not touched. The Safe
+/// Storage key is cached after its first use, so routine saves after a
+/// forward toggle never touch the keychain (and a client holding no secrets
 /// skips it entirely).
-pub fn save_store(
+pub fn save_client(keys: &[AuthKey], client: &ClientSettings) -> Result<()> {
+    let backend = backend()?;
+    save_client_to(&backend.dir, backend.master(), keys, client)
+}
+
+fn save_client_to(
+    dir: &Path,
+    master: Master<'_>,
     keys: &[AuthKey],
     client: &ClientSettings,
-    server: Option<&ServerConfig>,
-    login_item_set_up: bool,
 ) -> Result<()> {
-    match backend()? {
-        Backend::DevFile(path) => save_dev_file(path, keys, client, server, login_item_set_up),
-        backend => {
-            let entries = || secret_entries(keys, &client.destinations, server);
-            let sealed_keys = if entries().all(|(_, s)| s.is_empty()) {
-                String::new()
-            } else {
-                seal_secrets(&safe_storage_key()?, entries())?
-            };
-            write_json(
-                &sealed_path(matches!(backend, Backend::MockKeychain))?,
-                &StoreRef {
-                    keys,
-                    client,
-                    server,
-                    login_item_set_up,
-                    sealed_keys,
-                    sealed_version: SEALED_VERSION,
-                },
-            )
+    let secrets = store_secrets(
+        client_secret_entries(keys, &client.destinations),
+        master,
+        CLIENT_SEALED_VERSION,
+    )?;
+    write_json(
+        &dir.join(CLIENT_FILE),
+        &ClientFileRef {
+            keys,
+            client,
+            secrets,
+        },
+    )
+}
+
+/// Persist the server — or that there is none — to the server's file, its
+/// secrets sealed. The client's file is not touched.
+pub fn save_server(server: Option<&ServerConfig>) -> Result<()> {
+    let backend = backend()?;
+    save_server_to(&backend.dir, backend.master(), server)
+}
+
+fn save_server_to(dir: &Path, master: Master<'_>, server: Option<&ServerConfig>) -> Result<()> {
+    let secrets = match server {
+        Some(server) => {
+            store_secrets(server_secret_entries(server), master, SERVER_SEALED_VERSION)?
         }
-    }
+        None => None,
+    };
+    write_json(&dir.join(SERVER_FILE), &ServerFileRef { server, secrets })
+}
+
+/// Persist the app's own state.
+pub fn save_app_state(state: AppState) -> Result<()> {
+    write_json(&backend()?.dir.join(APP_FILE), &state)
 }
 
 /// What an export file carries and an import reads back: the client's
@@ -1283,68 +1413,6 @@ fn objects_of<'a>(
         .filter_map(|v| v.as_object_mut())
 }
 
-fn load_dev_file(path: &Path) -> Result<Store> {
-    let mut stored: DevFile = read_json(path)?.unwrap_or_default();
-    let mut client = std::mem::take(&mut stored.client);
-    for destination in &mut client.destinations {
-        destination.relay_auth_token = stored.destination_relay_tokens.remove(&destination.id);
-    }
-    Ok(Store {
-        keys: stored
-            .keys
-            .into_iter()
-            .map(|s| AuthKey {
-                secret: s.secret,
-                ..s.key
-            })
-            .collect(),
-        client,
-        server: stored.server.map(|s| ServerConfig {
-            secret: s.secret,
-            auth_secret: s.auth_secret,
-            relay_auth_token: s.relay_auth_token,
-            ..s.server
-        }),
-        login_item_set_up: stored.login_item_set_up,
-        unseal_failed: false,
-        sealed_reset_from: None,
-        sealed_keys: String::new(),
-        sealed_version: 0,
-    })
-}
-
-fn save_dev_file(
-    path: &Path,
-    keys: &[AuthKey],
-    client: &ClientSettings,
-    server: Option<&ServerConfig>,
-    login_item_set_up: bool,
-) -> Result<()> {
-    let stored = DevFile {
-        keys: keys
-            .iter()
-            .map(|k| StoredKey {
-                secret: k.secret.clone(),
-                key: k.clone(),
-            })
-            .collect(),
-        client: client.clone(),
-        destination_relay_tokens: client
-            .destinations
-            .iter()
-            .filter_map(|d| Some((d.id.clone(), d.relay_auth_token.clone()?)))
-            .collect(),
-        server: server.map(|s| StoredServer {
-            secret: s.secret.clone(),
-            auth_secret: s.auth_secret.clone(),
-            relay_auth_token: s.relay_auth_token.clone(),
-            server: s.clone(),
-        }),
-        login_item_set_up,
-    };
-    write_json(path, &stored)
-}
-
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match std::fs::read(path) {
         Ok(raw) => {
@@ -1419,8 +1487,31 @@ mod tests {
         }
     }
 
-    fn seal(master: &[u8; 32], keys: &[AuthKey]) -> String {
-        seal_secrets(master, secret_entries(keys, &[], None)).unwrap()
+    /// The master key of the tests' sealed stores, and the store that
+    /// yields it.
+    const MASTER: [u8; 32] = [7u8; 32];
+
+    fn master() -> Result<[u8; 32]> {
+        Ok(MASTER)
+    }
+
+    /// A keychain that must not be asked.
+    fn no_keychain() -> Result<[u8; 32]> {
+        panic!("the keychain was asked for the master key")
+    }
+
+    /// The blob `keys`' secrets seal into under `master`.
+    fn seal(master: [u8; 32], keys: &[AuthKey]) -> String {
+        match store_secrets(
+            client_secret_entries(keys, &[]),
+            Some(&move || Ok(master)),
+            CLIENT_SEALED_VERSION,
+        )
+        .unwrap()
+        {
+            Some(StoredSecrets::Sealed { blob, .. }) => blob,
+            other => panic!("not sealed: {other:?}"),
+        }
     }
 
     fn destination() -> Destination {
@@ -1472,21 +1563,21 @@ mod tests {
         assert!(d.auth_key_id.is_empty());
     }
 
-    /// A store written before there was a client loads with a fresh one:
+    /// A client file that says nothing of the client loads with a fresh one:
     /// enabled, SOCKS5 on its usual port, nothing to reach yet. A saved client
     /// keeps what it says, a switched-off proxy included.
     #[test]
     fn a_missing_client_is_a_fresh_one() {
-        let store: Store = serde_json::from_str("{}").unwrap();
-        assert_eq!(store.client, ClientSettings::default());
-        assert!(store.client.enabled);
-        assert_eq!(store.client.socks_port, Some(DEFAULT_SOCKS_PORT));
-        assert_eq!(store.client.http_port, None);
+        let file: ClientFile = serde_json::from_str("{}").unwrap();
+        assert_eq!(file.client, ClientSettings::default());
+        assert!(file.client.enabled);
+        assert_eq!(file.client.socks_port, Some(DEFAULT_SOCKS_PORT));
+        assert_eq!(file.client.http_port, None);
 
-        let store: Store =
+        let file: ClientFile =
             serde_json::from_str(r#"{"client":{"enabled":false,"socks_port":null}}"#).unwrap();
-        assert!(!store.client.enabled);
-        assert_eq!(store.client.socks_port, None);
+        assert!(!file.client.enabled);
+        assert_eq!(file.client.socks_port, None);
     }
 
     /// A store that says nothing of direct paths keeps VPN paths off and
@@ -1501,12 +1592,11 @@ mod tests {
             flextunnel_core::transport::endpoint::DirectPaths::default()
         );
 
-        let store: Store = serde_json::from_str(
-            r#"{"client":{"enabled":true},"server":{"endpoint_id":"endpoint"}}"#,
-        )
-        .unwrap();
-        assert_eq!(store.client.direct_paths, fresh);
-        assert_eq!(store.server.unwrap().direct_paths, fresh);
+        let file: ClientFile = serde_json::from_str(r#"{"client":{"enabled":true}}"#).unwrap();
+        assert_eq!(file.client.direct_paths, fresh);
+        let file: ServerFile =
+            serde_json::from_str(r#"{"server":{"endpoint_id":"endpoint"}}"#).unwrap();
+        assert_eq!(file.server.unwrap().direct_paths, fresh);
 
         let off: DirectPathSettings =
             serde_json::from_str(r#"{"exclude_vpn_paths":false}"#).unwrap();
@@ -1526,15 +1616,21 @@ mod tests {
 
     #[test]
     fn secret_never_serializes_in_store() {
-        let json = serde_json::to_string(&StoreRef {
+        let client_json = serde_json::to_string(&ClientFileRef {
             keys: &[key()],
             client: &client(),
-            server: Some(&server()),
-            login_item_set_up: false,
-            sealed_keys: String::new(),
-            sealed_version: SEALED_VERSION,
+            secrets: None,
         })
         .unwrap();
+        let server_json = serde_json::to_string(&ServerFileRef {
+            server: Some(&server()),
+            secrets: None,
+        })
+        .unwrap();
+        let client_doc: serde_json::Value = serde_json::from_str(&client_json).unwrap();
+        let server_doc: serde_json::Value = serde_json::from_str(&server_json).unwrap();
+        // Checked over both files at once.
+        let json = format!("{client_json}\n{server_json}");
         assert!(
             !json.contains("ftc-secret-authtok"),
             "secret leaked: {json}"
@@ -1569,22 +1665,27 @@ mod tests {
         );
         // `enabled` is runtime-only on forwards and must not leak either; the
         // server's is its persisted intent.
-        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let forward = &doc["client"]["forwards"][0];
+        let forward = &client_doc["client"]["forwards"][0];
         assert_eq!(forward["local_port"], 5432);
         assert!(
             forward.get("enabled").is_none(),
             "forward enabled leaked: {json}"
         );
         assert_eq!(
-            doc["server"]["enabled"], true,
+            server_doc["server"]["enabled"], true,
             "server enabled dropped: {json}"
         );
         assert_eq!(
-            doc["client"]["enabled"], true,
+            client_doc["client"]["enabled"], true,
             "client enabled dropped: {json}"
         );
-        assert_eq!(doc["client"]["destinations"][0]["name"], "prod");
+        assert_eq!(client_doc["client"]["destinations"][0]["name"], "prod");
+        // Each file holds its own role and nothing of the other.
+        assert!(client_doc.get("server").is_none(), "{client_json}");
+        assert!(
+            server_doc.get("client").is_none() && server_doc.get("keys").is_none(),
+            "{server_json}"
+        );
         // The relay tokens are secrets: sealed, never plaintext.
         assert!(
             !json.contains("relay_auth_token"),
@@ -1600,40 +1701,65 @@ mod tests {
         );
     }
 
+    /// Each role's secrets seal into a blob of its own, which holds nothing of
+    /// the other role's.
     #[test]
     fn sealed_secrets_roundtrip_without_leaking_plaintext() {
-        let master = [7u8; 32];
         let mut no_relay = destination();
         no_relay.id = "00000000feedface".into();
         no_relay.relay_auth_token = None;
         let (keys, destinations, server) = ([key()], [destination(), no_relay], server());
-        let sealed =
-            seal_secrets(&master, secret_entries(&keys, &destinations, Some(&server))).unwrap();
-        assert!(
-            !sealed.contains("ftc-secret-authtok"),
-            "secret leaked: {sealed}"
+        let sealed = |entries: Option<StoredSecrets>| match entries {
+            Some(StoredSecrets::Sealed { version, blob }) => (version, blob),
+            other => panic!("not sealed: {other:?}"),
+        };
+        let (client_version, client_blob) = sealed(
+            store_secrets(
+                client_secret_entries(&keys, &destinations),
+                Some(&master),
+                CLIENT_SEALED_VERSION,
+            )
+            .unwrap(),
         );
-        assert!(
-            !sealed.contains("ftc-secret-identity"),
-            "server secret leaked: {sealed}"
+        let (server_version, server_blob) = sealed(
+            store_secrets(
+                server_secret_entries(&server),
+                Some(&master),
+                SERVER_SEALED_VERSION,
+            )
+            .unwrap(),
         );
-        assert!(
-            !sealed.contains("ftc-secret-serverauth"),
-            "server authentication key leaked: {sealed}"
-        );
-        assert!(
-            !sealed.contains("ftc-secret-relaypsk"),
-            "relay token leaked: {sealed}"
-        );
-        let map = open_secrets(&master, &sealed).unwrap();
+        assert_eq!(client_version, CLIENT_SEALED_VERSION);
+        assert_eq!(server_version, SERVER_SEALED_VERSION);
+        for blob in [&client_blob, &server_blob] {
+            for secret in [
+                "ftc-secret-authtok",
+                "ftc-secret-identity",
+                "ftc-secret-serverauth",
+                "ftc-secret-relaypsk",
+                "ftc-secret-serverpsk",
+            ] {
+                assert!(!blob.contains(secret), "{secret} leaked: {blob}");
+            }
+        }
+
+        let map = open_secrets(&MASTER, &client_blob).unwrap();
         // The destination without a relay token seals nothing.
-        assert_eq!(map.len(), 5);
+        assert_eq!(map.len(), 2, "{map:?}");
         assert_eq!(
             map.get("key1").map(String::as_str),
             Some("ftc-secret-authtok")
         );
         assert_eq!(
-            map.get(SERVER_SECRET_ID).map(String::as_str),
+            map.get(&destination_relay_secret_id(&destination().id))
+                .map(String::as_str),
+            Some("ftc-secret-relaypsk")
+        );
+
+        let map = open_secrets(&MASTER, &server_blob).unwrap();
+        assert_eq!(map.len(), 3, "{map:?}");
+        assert_eq!(
+            map.get(SERVER_IDENTITY_SECRET_ID).map(String::as_str),
             Some("ftc-secret-identity")
         );
         assert_eq!(
@@ -1644,55 +1770,121 @@ mod tests {
             map.get(SERVER_RELAY_SECRET_ID).map(String::as_str),
             Some("ftc-secret-serverpsk")
         );
-        assert_eq!(
-            map.get(&destination_relay_secret_id(&destination().id))
-                .map(String::as_str),
-            Some("ftc-secret-relaypsk")
-        );
     }
 
     /// Secretless keys stay out of the seal (so a load warns about them),
-    /// and an all-secretless list seals to the no-blob marker.
+    /// and an all-secretless list stores no secrets at all, without the
+    /// keychain being asked for the master key.
     #[test]
     fn secretless_keys_are_not_sealed() {
-        let master = [7u8; 32];
         let mut lost = key();
         lost.secret = String::new();
 
-        assert_eq!(seal(&master, &[lost.clone()]), "");
+        let stored = store_secrets(
+            client_secret_entries(std::slice::from_ref(&lost), &[]),
+            Some(&no_keychain),
+            CLIENT_SEALED_VERSION,
+        )
+        .unwrap();
+        assert!(stored.is_none(), "{stored:?}");
 
         let mut other = key();
         other.id = "key2".into();
-        let sealed = seal(&master, &[lost, other]);
-        let map = open_secrets(&master, &sealed).unwrap();
+        let sealed = seal(MASTER, &[lost, other]);
+        let map = open_secrets(&MASTER, &sealed).unwrap();
         assert_eq!(map.keys().collect::<Vec<_>>(), ["key2"]);
     }
 
-    /// A blob sealed under another format version — or before there was one —
-    /// is discarded whole, before the keychain is asked for the master key:
-    /// no secret loads, and it is not an unseal failure.
+    /// A blob sealed under another format version of its role's is discarded
+    /// whole, before the keychain is asked for the master key: no secret
+    /// loads, and it is not an unseal failure.
     #[test]
     fn a_blob_of_another_sealed_version_starts_fresh() {
-        for version in [0, SEALED_VERSION + 1] {
-            let mut store = Store {
-                sealed_keys: seal(&[7u8; 32], &[key()]),
-                sealed_version: version,
-                ..Default::default()
+        for version in [0, CLIENT_SEALED_VERSION + 1] {
+            let stored = StoredSecrets::Sealed {
+                version,
+                blob: seal(MASTER, &[key()]),
             };
-            let secrets = unseal_store(&mut store).unwrap();
+            let (secrets, lost) = open_stored(
+                Some(stored),
+                Some(&no_keychain),
+                CLIENT_SEALED_VERSION,
+                "client",
+            )
+            .unwrap();
             assert!(secrets.is_empty(), "version {version}: {secrets:?}");
-            assert!(!store.unseal_failed, "version {version}");
-            assert_eq!(store.sealed_reset_from, Some(version));
+            assert_eq!(lost, Some(SecretsLost::Version(version)));
         }
-        let unversioned: Store = serde_json::from_str(r#"{"sealed_keys":"AAAA"}"#).unwrap();
-        assert_eq!(unversioned.sealed_version, 0);
+        // No secrets stored: nothing lost, and the keychain is left alone.
+        let (secrets, lost) =
+            open_stored(None, Some(&no_keychain), CLIENT_SEALED_VERSION, "client").unwrap();
+        assert!(secrets.is_empty() && lost.is_none());
+    }
+
+    /// A blob the master key does not open loads no secret and says so; one
+    /// stored for the other kind of store is refused rather than read.
+    #[test]
+    fn stored_secrets_open_only_as_they_were_stored() {
+        let sealed = || StoredSecrets::Sealed {
+            version: CLIENT_SEALED_VERSION,
+            blob: seal(MASTER, &[key()]),
+        };
+        let plain =
+            || StoredSecrets::Plain(BTreeMap::from([("key1".to_string(), "s".to_string())]));
+
+        let (secrets, lost) = open_stored(
+            Some(sealed()),
+            Some(&master),
+            CLIENT_SEALED_VERSION,
+            "client",
+        )
+        .unwrap();
+        assert_eq!(secrets["key1"], "ftc-secret-authtok");
+        assert_eq!(lost, None);
+
+        let other_master = || Ok([8u8; 32]);
+        let (secrets, lost) = open_stored(
+            Some(sealed()),
+            Some(&other_master),
+            CLIENT_SEALED_VERSION,
+            "client",
+        )
+        .unwrap();
+        assert!(secrets.is_empty());
+        assert_eq!(lost, Some(SecretsLost::Unsealable));
+
+        // A keychain that cannot be read is an error, not lost secrets.
+        let denied = || anyhow::bail!("keychain access denied");
+        let e = open_stored(
+            Some(sealed()),
+            Some(&denied),
+            CLIENT_SEALED_VERSION,
+            "client",
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("denied"), "{e:#}");
+
+        let (secrets, lost) =
+            open_stored(Some(plain()), None, CLIENT_SEALED_VERSION, "client").unwrap();
+        assert_eq!(secrets["key1"], "s");
+        assert_eq!(lost, None);
+        assert!(
+            open_stored(
+                Some(plain()),
+                Some(&master),
+                CLIENT_SEALED_VERSION,
+                "client"
+            )
+            .is_err()
+        );
+        assert!(open_stored(Some(sealed()), None, CLIENT_SEALED_VERSION, "client").is_err());
     }
 
     /// A blob sealed under a different master key (a replaced Safe Storage
     /// entry) or malformed base64 must fail loudly, not decrypt to garbage.
     #[test]
     fn unsealing_rejects_wrong_key_and_malformed_blobs() {
-        let sealed = seal(&[7u8; 32], &[key()]);
+        let sealed = seal(MASTER, &[key()]);
         assert!(
             open_secrets(&[8u8; 32], &sealed).is_err(),
             "wrong master key"
@@ -2000,20 +2192,7 @@ mod tests {
         after_dropped.id = not_a_key.id.clone();
         after_dropped.name = not_a_key.name.clone();
         after_dropped.public_key_id = client_public_key_id();
-        // The server's slot in the sealed secret map.
-        let mut reserved_id = a.clone();
-        reserved_id.id = SERVER_SECRET_ID.into();
-        reserved_id.name = "reserved".into();
-        reserved_id.public_key_id = client_public_key_id();
-        let mut server_auth_id = a.clone();
-        server_auth_id.id = SERVER_AUTH_SECRET_ID.into();
-        server_auth_id.name = "server auth".into();
-        server_auth_id.public_key_id = client_public_key_id();
-        // The relay tokens' slots: the server's and a destination's.
-        let mut server_relay_id = a.clone();
-        server_relay_id.id = SERVER_RELAY_SECRET_ID.into();
-        server_relay_id.name = "server relay".into();
-        server_relay_id.public_key_id = client_public_key_id();
+        // A destination's relay token's slot in the client's secret map.
         let mut destination_relay_id = a.clone();
         destination_relay_id.id = destination_relay_secret_id("00000000deadbeef");
         destination_relay_id.name = "destination relay".into();
@@ -2033,9 +2212,6 @@ mod tests {
             not_a_key,
             respelled,
             after_dropped.clone(),
-            reserved_id,
-            server_auth_id,
-            server_relay_id,
             destination_relay_id,
             unique.clone(),
         ]);
@@ -2203,48 +2379,236 @@ mod tests {
         assert!(!is_valid_name(&"a".repeat(65)));
     }
 
-    #[test]
-    fn dev_file_roundtrips_with_secrets_and_missing_is_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("dev-profiles.json");
+    /// What a save of both roles leaves in `dir`, by file name.
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
 
-        let empty = load_dev_file(&path).unwrap();
-        assert!(empty.keys.is_empty() && empty.server.is_none());
-        assert_eq!(empty.client, ClientSettings::default());
+    /// [`key`] with the public key ID of a real key, which a load keeps (see
+    /// `drop_invalid_keys`).
+    fn real_key() -> AuthKey {
+        AuthKey {
+            public_key_id: client_public_key_id(),
+            ..key()
+        }
+    }
 
-        let keys = vec![key()];
+    /// [`server`] with an authorized client a load keeps.
+    fn real_server() -> ServerConfig {
+        let mut server = server();
+        server.authorized_clients[0].public_key_id = client_public_key_id();
+        server
+    }
+
+    /// [`client`] under `key` as a load gives it back: a forward's `enabled`
+    /// is runtime-only, so it comes back off.
+    fn loaded_client(key: &AuthKey) -> ClientStore {
         let mut client = client();
-        let server = server();
-        save_dev_file(&path, &keys, &client, Some(&server), true).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
+        client.forwards[0].enabled = false;
+        ClientStore {
+            keys: vec![key.clone()],
+            client,
+        }
+    }
+
+    #[test]
+    fn the_dev_store_roundtrips_with_secrets_and_missing_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().join("nested").join("dev");
+
+        let empty = load_client_from(&dir, None).unwrap();
+        assert_eq!(empty.value, ClientStore::default());
+        assert_eq!(empty.secrets_lost, None);
+        let empty = load_server_from(&dir, None).unwrap();
+        assert!(empty.value.is_none() && empty.secrets_lost.is_none());
+
+        let (key, server) = (real_key(), real_server());
+        save_client_to(&dir, None, std::slice::from_ref(&key), &client()).unwrap();
+        save_server_to(&dir, None, Some(&server)).unwrap();
+        assert_eq!(files_in(&dir), [CLIENT_FILE, SERVER_FILE]);
+        let raw = std::fs::read_to_string(dir.join(CLIENT_FILE)).unwrap();
         assert!(
-            raw.contains("\"secret\": \"ftc-secret-authtok\""),
+            raw.contains("\"key1\": \"ftc-secret-authtok\""),
             "secret missing: {raw}"
         );
         assert!(
-            raw.contains("\"secret\": \"ftc-secret-identity\""),
+            raw.contains("\"relay:00000000deadbeef\": \"ftc-secret-relaypsk\""),
+            "destination relay token missing: {raw}"
+        );
+        assert!(!raw.contains("ftc-secret-identity"), "{raw}");
+        let raw = std::fs::read_to_string(dir.join(SERVER_FILE)).unwrap();
+        assert!(
+            raw.contains("\"identity\": \"ftc-secret-identity\""),
             "server secret missing: {raw}"
         );
         assert!(
-            raw.contains("\"auth_secret\": \"ftc-secret-serverauth\""),
+            raw.contains("\"auth\": \"ftc-secret-serverauth\""),
             "server authentication key missing: {raw}"
         );
         assert!(
-            raw.contains("\"00000000deadbeef\": \"ftc-secret-relaypsk\""),
-            "destination relay token missing: {raw}"
-        );
-        assert!(
-            raw.contains("\"relay_auth_token\": \"ftc-secret-serverpsk\""),
+            raw.contains("\"relay\": \"ftc-secret-serverpsk\""),
             "server relay token missing: {raw}"
         );
+        assert!(!raw.contains("ftc-secret-authtok"), "{raw}");
 
-        // Forward `enabled` is runtime-only: comes back off.
-        client.forwards[0].enabled = false;
-        let loaded = load_dev_file(&path).unwrap();
-        assert_eq!(loaded.keys, keys);
-        assert_eq!(loaded.client, client);
-        assert_eq!(loaded.server, Some(server));
-        assert!(loaded.login_item_set_up);
+        let loaded = load_client_from(&dir, None).unwrap();
+        assert_eq!(loaded.value, loaded_client(&key));
+        assert_eq!(loaded.secrets_lost, None);
+        let loaded = load_server_from(&dir, None).unwrap();
+        assert_eq!(loaded.value, Some(server));
+        assert_eq!(loaded.secrets_lost, None);
+
+        // A server that is deleted leaves no secret behind.
+        save_server_to(&dir, None, None).unwrap();
+        let raw = std::fs::read_to_string(dir.join(SERVER_FILE)).unwrap();
+        assert!(!raw.contains("ftc-secret"), "{raw}");
+        assert!(load_server_from(&dir, None).unwrap().value.is_none());
+    }
+
+    #[test]
+    fn the_sealed_store_roundtrips_without_plaintext_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (key, server) = (real_key(), real_server());
+        save_client_to(dir, Some(&master), std::slice::from_ref(&key), &client()).unwrap();
+        save_server_to(dir, Some(&master), Some(&server)).unwrap();
+        for file in [CLIENT_FILE, SERVER_FILE] {
+            let raw = std::fs::read_to_string(dir.join(file)).unwrap();
+            assert!(!raw.contains("ftc-secret"), "{file} leaked a secret: {raw}");
+            assert!(raw.contains("\"sealed\""), "{file}: {raw}");
+        }
+        let loaded = load_client_from(dir, Some(&master)).unwrap();
+        assert_eq!(loaded.value, loaded_client(&key));
+        assert_eq!(loaded.secrets_lost, None);
+        let loaded = load_server_from(dir, Some(&master)).unwrap();
+        assert_eq!(loaded.value, Some(server));
+        assert_eq!(loaded.secrets_lost, None);
+
+        // A store without a secret never asks the keychain, to save or load.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut secretless = client();
+        secretless.destinations[0].relay_auth_token = None;
+        save_client_to(dir, Some(&no_keychain), &[], &secretless).unwrap();
+        save_server_to(dir, Some(&no_keychain), None).unwrap();
+        load_client_from(dir, Some(&no_keychain)).unwrap();
+        load_server_from(dir, Some(&no_keychain)).unwrap();
+    }
+
+    /// A client file that does not parse — here a key saved under a field
+    /// name this build does not know — fails the client's load alone: the
+    /// server loads whole, and resetting the client (saving an empty one)
+    /// leaves the server's file as it was. And the other way round.
+    #[test]
+    fn a_role_that_does_not_parse_leaves_the_other_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (key, server) = (real_key(), real_server());
+        save_client_to(dir, Some(&master), std::slice::from_ref(&key), &client()).unwrap();
+        save_server_to(dir, Some(&master), Some(&server)).unwrap();
+        let read = |file: &str| std::fs::read(dir.join(file)).unwrap();
+        let (client_saved, server_saved) = (read(CLIENT_FILE), read(SERVER_FILE));
+
+        // The client's file goes bad.
+        std::fs::write(
+            dir.join(CLIENT_FILE),
+            r#"{"keys":[{"id":"key1","name":"work laptop","authorized_key":"mldsa87-sha384:abc"}]}"#,
+        )
+        .unwrap();
+        let e = load_client_from(dir, Some(&master)).unwrap_err();
+        assert!(format!("{e:#}").contains(CLIENT_FILE), "{e:#}");
+        let loaded = load_server_from(dir, Some(&master)).unwrap();
+        assert_eq!(loaded.value.as_ref(), Some(&server));
+        assert_eq!(loaded.secrets_lost, None);
+        // Starting the client fresh writes its file only.
+        save_client_to(dir, Some(&master), &[], &ClientSettings::default()).unwrap();
+        assert_eq!(read(SERVER_FILE), server_saved);
+        assert_eq!(
+            load_client_from(dir, Some(&master)).unwrap().value,
+            ClientStore::default()
+        );
+
+        // The server's file goes bad.
+        std::fs::write(dir.join(CLIENT_FILE), &client_saved).unwrap();
+        std::fs::write(
+            dir.join(SERVER_FILE),
+            r#"{"server":{"endpoint_id":"endpoint","authorized_clients":[{"name":"laptop"}]}}"#,
+        )
+        .unwrap();
+        let e = load_server_from(dir, Some(&master)).unwrap_err();
+        assert!(format!("{e:#}").contains(SERVER_FILE), "{e:#}");
+        let loaded = load_client_from(dir, Some(&master)).unwrap();
+        assert_eq!(loaded.value, loaded_client(&key));
+        assert_eq!(loaded.secrets_lost, None);
+        // Starting the server fresh writes its file only.
+        save_server_to(dir, Some(&master), None).unwrap();
+        assert_eq!(read(CLIENT_FILE), client_saved);
+        assert!(
+            load_server_from(dir, Some(&master))
+                .unwrap()
+                .value
+                .is_none()
+        );
+
+        // Not even a file that is no JSON at all reaches the other role.
+        std::fs::write(dir.join(SERVER_FILE), "{").unwrap();
+        assert!(load_server_from(dir, Some(&master)).is_err());
+        assert_eq!(
+            load_client_from(dir, Some(&master)).unwrap().value,
+            loaded_client(&key)
+        );
+    }
+
+    /// One role's secrets sealed under another format version are lost to
+    /// that role alone: the other's still open.
+    #[test]
+    fn a_role_sealed_under_another_version_leaves_the_other_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (key, server) = (real_key(), real_server());
+        save_client_to(dir, Some(&master), std::slice::from_ref(&key), &client()).unwrap();
+        save_server_to(dir, Some(&master), Some(&server)).unwrap();
+        let reversion = |file: &str, version: u32| {
+            let path = dir.join(file);
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            doc["secrets"]["sealed"]["version"] = version.into();
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+
+        reversion(CLIENT_FILE, CLIENT_SEALED_VERSION + 1);
+        let loaded = load_client_from(dir, Some(&master)).unwrap();
+        assert_eq!(
+            loaded.secrets_lost,
+            Some(SecretsLost::Version(CLIENT_SEALED_VERSION + 1))
+        );
+        // The settings are there, without their secrets.
+        assert_eq!(loaded.value.keys[0].name, "work laptop");
+        assert!(loaded.value.keys[0].secret.is_empty());
+        assert_eq!(loaded.value.client.destinations[0].relay_auth_token, None);
+        let loaded = load_server_from(dir, Some(&master)).unwrap();
+        assert_eq!(loaded.value.as_ref(), Some(&server));
+        assert_eq!(loaded.secrets_lost, None);
+
+        reversion(CLIENT_FILE, CLIENT_SEALED_VERSION);
+        reversion(SERVER_FILE, SERVER_SEALED_VERSION + 1);
+        let loaded = load_server_from(dir, Some(&master)).unwrap();
+        assert_eq!(
+            loaded.secrets_lost,
+            Some(SecretsLost::Version(SERVER_SEALED_VERSION + 1))
+        );
+        let lost = loaded.value.unwrap();
+        assert_eq!(lost.endpoint_id, "endpoint");
+        assert!(lost.secret.is_empty() && lost.auth_secret.is_empty());
+        assert_eq!(lost.relay_auth_token, None);
+        let loaded = load_client_from(dir, Some(&master)).unwrap();
+        assert_eq!(loaded.value, loaded_client(&key));
+        assert_eq!(loaded.secrets_lost, None);
     }
 
     /// `FLEXTUNNEL_KEYCHAIN` takes `mock` or nothing: a typo is not the real
@@ -2273,7 +2637,7 @@ mod tests {
         let master = safe_storage_key().unwrap();
         let entry = keyring_core::Entry::new(SAFE_STORAGE_SERVICE, SAFE_STORAGE_USER).unwrap();
         assert_eq!(entry.get_password().unwrap(), BASE64.encode(master));
-        let sealed = seal(&master, &[key()]);
+        let sealed = seal(master, &[key()]);
         let opened = open_secrets(&safe_storage_key().unwrap(), &sealed).unwrap();
         assert_eq!(opened["key1"], "ftc-secret-authtok");
     }
