@@ -83,13 +83,28 @@ uint16_t flextunnel_protocol_version(void);
 int flextunnel_generate_client_key(char *out_buf, size_t out_len);
 
 /*
+ * flextunnel_client_public_key_id's return values for text that is not a
+ * secret key: one that was mistyped (it has a secret key's shape, and its
+ * checksum does not match), and anything else (another prefix, characters
+ * that are not base64url or not UTF-8, or another length).
+ */
+#define FLEXTUNNEL_SECRET_KEY_MISTYPED 2
+#define FLEXTUNNEL_SECRET_KEY_MALFORMED 3
+
+/*
  * Derive the public key ID ("mldsa87-id:...") of a stored secret
- * key, so the app can display it unmasked without persisting it separately.
- * On success writes the ID (81 bytes: give it 128) to out_buf and returns
- * 1. For an invalid secret it writes an error message and returns 0. If
- * out_buf is too small it also returns 0, but out_buf then holds the
- * truncated (NUL-terminated) output — no diagnostic text — so retry with a
- * larger buffer.
+ * key, so the app can display it unmasked without persisting it separately:
+ * this is also the validator for a pasted key. The secret is trimmed first.
+ * Returns
+ *   1  with the ID (81 bytes: give it 128) in out_buf;
+ *   FLEXTUNNEL_SECRET_KEY_MISTYPED or FLEXTUNNEL_SECRET_KEY_MALFORMED  for
+ *      text that is not a key, with a message in out_buf that repeats nothing
+ *      of it. The return value alone says which, whatever fits in out_buf;
+ *   0  for anything else, none of which says the secret is not a key: a null
+ *      secret_key, the key library failing on a well-formed key (each with a
+ *      message in out_buf), or an out_buf too small for the ID, which then
+ *      holds the truncated (NUL-terminated) ID — no diagnostic text — so
+ *      retry with a larger buffer.
  */
 int flextunnel_client_public_key_id(const char *secret_key, char *out_buf, size_t out_len);
 
