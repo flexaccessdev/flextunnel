@@ -681,9 +681,10 @@ pub enum SecretsLost {
     /// [`CLIENT_SEALED_VERSION`]), which this build discards. They are still
     /// on disk until the role's next save, which drops them for good.
     Version(u32),
-    /// The blob will not open under the keychain's current master key (the
-    /// keychain entry was replaced or lost). A save would replace it with
-    /// nothing — unrecoverable even once the keychain entry is restored.
+    /// The blob will not open under the keychain's current master key: it is
+    /// damaged, or the key is not the one that sealed it (the keychain entry
+    /// was replaced or lost). A save would replace it with nothing —
+    /// unrecoverable even once the keychain entry is restored.
     Unsealable,
 }
 
@@ -767,17 +768,19 @@ fn store_dir() -> Result<PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("no local data directory to store settings in"))
 }
 
-/// The plaintext dev store's directory when `FLEXTUNNEL_DEV_CONFIG` is set,
-/// else `None`. `1`/`true` picks `dev` under the store directory; any other
-/// value is taken as the directory's path.
-fn dev_config_dir() -> Result<Option<PathBuf>> {
-    let Ok(val) = std::env::var(DEV_CONFIG_ENV) else {
+/// The plaintext dev store's directory for `FLEXTUNNEL_DEV_CONFIG`'s `value`,
+/// `None` when it is unset or empty. `1`/`true` picks `dev` under the store
+/// directory; any other value is taken as the directory's path, as the OS
+/// gave it — one that is not Unicode is a path all the same, never read as
+/// unset, which would put a development run on the account's real store.
+fn dev_config_dir(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>> {
+    let Some(value) = value else {
         return Ok(None);
     };
-    match val.as_str() {
-        "" => Ok(None),
-        "1" | "true" => Ok(Some(store_dir()?.join("dev"))),
-        path => Ok(Some(PathBuf::from(path))),
+    match value.to_str() {
+        Some("") => Ok(None),
+        Some("1" | "true") => Ok(Some(store_dir()?.join("dev"))),
+        _ => Ok(Some(PathBuf::from(value))),
     }
 }
 
@@ -814,7 +817,7 @@ pub fn dev_store() -> bool {
 /// any load/save.
 pub fn init_store() -> Result<()> {
     let mock = mock_keychain(std::env::var_os(KEYCHAIN_ENV).as_deref())?;
-    if let Some(dir) = dev_config_dir()? {
+    if let Some(dir) = dev_config_dir(std::env::var_os(DEV_CONFIG_ENV))? {
         anyhow::ensure!(
             !mock,
             "{DEV_CONFIG_ENV} and {KEYCHAIN_ENV}=mock are both set; pick one"
@@ -1226,8 +1229,8 @@ fn open_stored(
                 Ok(map) => Ok((map, None)),
                 Err(e) => {
                     log::error!(
-                        "Failed to unseal the {role}'s stored secrets (was the \
-                         \"{SAFE_STORAGE_SERVICE}\" keychain entry replaced?): {e:#}"
+                        "Failed to unseal the {role}'s stored secrets (is the file damaged, or \
+                         was the \"{SAFE_STORAGE_SERVICE}\" keychain entry replaced?): {e:#}"
                     );
                     Ok((Default::default(), Some(SecretsLost::Unsealable)))
                 }
@@ -1296,11 +1299,19 @@ fn load_client_from(dir: &Path, master: Master<'_>) -> Result<Loaded<ClientStore
 /// identity key, authentication key and relay auth token are filled from the
 /// file's stored secrets, a missing one loading empty with a warning, and
 /// structurally invalid authorized clients are ignored (see
-/// `drop_invalid_clients`).
+/// `drop_invalid_clients`). A file with stored secrets and no server to hold
+/// them is refused: no save writes one, so the server's record was lost, and
+/// read as "no server" its keys would go with the next server set up.
 fn load_server_from(dir: &Path, master: Master<'_>) -> Result<Loaded<Option<ServerConfig>>> {
-    let file: ServerFile = read_json(&dir.join(SERVER_FILE))?.unwrap_or_default();
-    // No server, no secret to fill: whatever is stored is not asked for.
+    let path = dir.join(SERVER_FILE);
+    let file: ServerFile = read_json(&path)?.unwrap_or_default();
     let Some(mut server) = file.server else {
+        // Told from the file alone: the keychain is not asked.
+        anyhow::ensure!(
+            file.secrets.is_none(),
+            "{} holds a server's secrets but no server",
+            path.display()
+        );
         return Ok(Loaded {
             value: None,
             secrets_lost: None,
@@ -2524,6 +2535,66 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join(SERVER_FILE)).unwrap();
         assert!(!raw.contains("ftc-secret"), "{raw}");
         assert!(load_server_from(&dir, None).unwrap().value.is_none());
+    }
+
+    /// A server file whose server is gone while its secrets are still there
+    /// is refused, not read as "no server" — whose next save would drop the
+    /// keys. The keychain is not asked to tell. A deleted server's file, with
+    /// neither, loads as none.
+    #[test]
+    fn secrets_without_a_server_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        save_server_to(dir, Some(&master), Some(&real_server())).unwrap();
+        let path = dir.join(SERVER_FILE);
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        doc["server"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let e = load_server_from(dir, Some(&no_keychain)).unwrap_err();
+        assert!(format!("{e:#}").contains("but no server"), "{e:#}");
+
+        save_server_to(dir, Some(&no_keychain), None).unwrap();
+        let loaded = load_server_from(dir, Some(&no_keychain)).unwrap();
+        assert!(loaded.value.is_none() && loaded.secrets_lost.is_none());
+    }
+
+    /// `FLEXTUNNEL_DEV_CONFIG` unset or empty leaves the dev store off; any
+    /// other value turns it on — a path that is not Unicode included, as the
+    /// OS gave it, rather than read as unset and the real store used.
+    #[test]
+    fn the_dev_store_is_off_only_when_unset() {
+        use std::ffi::OsString;
+        assert_eq!(dev_config_dir(None).unwrap(), None);
+        assert_eq!(dev_config_dir(Some(OsString::new())).unwrap(), None);
+        assert_eq!(
+            dev_config_dir(Some("/tmp/dev store".into())).unwrap(),
+            Some(PathBuf::from("/tmp/dev store"))
+        );
+        if let Ok(dir) = store_dir() {
+            for default in ["1", "true"] {
+                assert_eq!(
+                    dev_config_dir(Some(default.into())).unwrap(),
+                    Some(dir.join("dev"))
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        let not_unicode = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"/tmp/dev-\xff".to_vec())
+        };
+        #[cfg(windows)]
+        let not_unicode = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800])
+        };
+        assert!(not_unicode.to_str().is_none());
+        assert_eq!(
+            dev_config_dir(Some(not_unicode.clone())).unwrap(),
+            Some(PathBuf::from(not_unicode))
+        );
     }
 
     #[test]

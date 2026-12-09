@@ -318,11 +318,12 @@ fn store_reset_modal<'a>(
             format!("Saved {whose} secrets can't be read"),
             format!(
                 "The {whose}'s secrets are sealed in {file} under a master key kept in the \
-                 system keychain (\"Flextunnel Safe Storage\"), and the key there no longer \
-                 opens them: the entry was deleted or replaced. {empty}"
+                 system keychain (\"Flextunnel Safe Storage\"), and the key there does not \
+                 open them: the file may be damaged, or the key may no longer be the one \
+                 that sealed them. {empty}"
             ),
-            "they open again once the original keychain entry is restored, for example \
-             from a backup."
+            "if the keychain entry was deleted or replaced, they open again once the \
+             original entry is restored, for example from a backup."
                 .to_string(),
             "deletes them".to_string(),
         ),

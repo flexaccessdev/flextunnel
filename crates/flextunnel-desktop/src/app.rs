@@ -71,13 +71,46 @@ pub enum StoreReset {
     /// (see `config::SecretsLost::Version`), which this build discards.
     Version(u32),
     /// The role's sealed secrets do not open under the keychain's current
-    /// master key (see `config::SecretsLost::Unsealable`): the Safe Storage
-    /// entry was deleted or replaced. Restoring it makes them readable again.
+    /// master key (see `config::SecretsLost::Unsealable`): the file is
+    /// damaged, or the Safe Storage entry was deleted or replaced — which
+    /// restoring it undoes.
     Unsealable,
     /// The role's file did not load at all (it does not parse, or the
     /// keychain could not be read): the role runs on empty settings, which a
     /// save would write over the whole file. The error, for the warning.
     Unreadable(String),
+}
+
+/// An install's first launch: register the app as a login item and record
+/// that it was done (`record(true)`), returning whether both happened. The
+/// record is written first and nothing is registered without it: a
+/// registration with no record would be made again at the next launch, over
+/// a switch-off the user made from the tray in between, which leaves no
+/// trace of its own. A registration that fails takes the record back, so
+/// that either failure is retried next launch.
+fn set_up_login_item(
+    record: impl Fn(bool) -> anyhow::Result<()>,
+    register: impl FnOnce() -> anyhow::Result<()>,
+) -> bool {
+    if let Err(e) = record(true) {
+        log::error!(
+            "Not registering as a login item: the app's state could not be saved first: {e:#}"
+        );
+        return false;
+    }
+    match register() {
+        Ok(()) => {
+            log::info!("First launch: registered as a login item");
+            true
+        }
+        Err(e) => {
+            log::error!("Failed to register as a login item: {e:#}");
+            if let Err(e) = record(false) {
+                log::error!("Failed to save the app's state: {e:#}");
+            }
+            false
+        }
+    }
 }
 
 /// A role's part of the store as [`App::boot`] takes it: what loaded — its
@@ -1804,21 +1837,15 @@ impl App {
         if config::dev_store() {
             log::info!("Dev store: leaving the login item alone");
         } else if !app.login_item_set_up {
-            // Recorded only once it worked, so a failure is retried next launch.
             // A login item the OS's own settings have switched off stays off.
-            match autostart::set_up() {
-                Ok(()) => {
-                    log::info!("First launch: registered as a login item");
-                    app.login_item_set_up = true;
-                    let state = config::AppState {
-                        login_item_set_up: true,
-                    };
-                    if let Err(e) = config::save_app_state(state) {
-                        log::error!("Failed to save the app's state: {e:#}");
-                    }
-                }
-                Err(e) => log::error!("Failed to register as a login item: {e:#}"),
-            }
+            app.login_item_set_up = set_up_login_item(
+                |set_up| {
+                    config::save_app_state(config::AppState {
+                        login_item_set_up: set_up,
+                    })
+                },
+                autostart::set_up,
+            );
         } else if let Err(e) = autostart::refresh() {
             log::warn!("Failed to refresh the login item: {e:#}");
         }
@@ -3617,6 +3644,38 @@ fn tray_events() -> impl Stream<Item = Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A first launch registers the login item only once its record is
+    /// written, so that a switch-off from the tray is never registered over
+    /// at the next launch; a registration that fails takes the record back.
+    #[test]
+    fn the_login_item_is_registered_only_with_its_record() {
+        use std::cell::RefCell;
+        let recorded = RefCell::new(Vec::new());
+        let record = |set_up: bool| {
+            recorded.borrow_mut().push(set_up);
+            Ok(())
+        };
+
+        assert!(set_up_login_item(record, || Ok(())));
+        assert_eq!(*recorded.borrow(), [true]);
+
+        // The record cannot be written: nothing is registered.
+        let registered = std::cell::Cell::new(false);
+        let set_up = set_up_login_item(
+            |_| anyhow::bail!("read-only"),
+            || {
+                registered.set(true);
+                Ok(())
+            },
+        );
+        assert!(!set_up && !registered.get());
+
+        // The registration fails: the record is taken back, to try again.
+        recorded.borrow_mut().clear();
+        assert!(!set_up_login_item(record, || anyhow::bail!("no")));
+        assert_eq!(*recorded.borrow(), [true, false]);
+    }
 
     /// Each role's warning is answered on its own, the client's first; one
     /// put away leaves its role locked and the other's warning (or none) in
