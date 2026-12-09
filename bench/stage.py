@@ -13,8 +13,8 @@ sudo, and Tailscale for the control rows. Each version gets keys and configs of 
 two versions need not share a key format: a version from before v0.0.117 takes ed25519 client
 keys and has no server key, so name it with --ed25519 NAME=KEYGEN, KEYGEN being a
 flexaccess-keys v0.0.2 binary, the last that makes such keys. Every other version's keys are made
-by the flexaccess-keys on PATH, which must be the one those versions read: v0.2.0 from v0.0.129,
-whose keys no earlier version takes. A version from before v0.0.126 names
+by the flexaccess-keys on PATH, which must be v0.2.2 or later: its keys are the ones versions from
+v0.0.129 read, and no earlier version takes them. A version from before v0.0.126 names
 its authorized-clients file with another config key, which is read off its own --help. The session's keys, configs, addresses and results go to
 target/bench/LABEL (session.json). Host addresses are read off the machines, never stored
 in the repo. Hosts are the ssh aliases test1 (server), test2 (client), macvm and
@@ -108,19 +108,23 @@ def keys(out, linux_bin, versions, ed25519):
     node = re.search(r"\b[0-9a-f]{64}\b", sh([linux_bin, "show-iroh-id", "--secret-file", sk]))[0]
     fingerprints = {}
     for name in versions:
+        # The v0.0.2 keygen has one pair of commands for any key; the flexaccess-keys on PATH has
+        # a pair for a client's key and a pair for a server's.
         keygen = ed25519.get(name, "flexaccess-keys")
+        generate, show = (("generate-auth-key", "show-auth-key") if name in ed25519
+                          else ("generate-client-key", "show-client-key"))
         ck = os.path.join(k, f"client-{name}.key")
         if not os.path.exists(ck):
-            sh([keygen, "generate-auth-key", "-o", ck])
+            sh([keygen, generate, "-o", ck])
         entry = re.search(r"(ed25519-pub|mldsa87-pub|mldsa87-sha384|mldsa87-id):\S+",
-                          sh([keygen, "show-auth-key", "--private-key-file", ck]))[0]
+                          sh([keygen, show, "--private-key-file", ck]))[0]
         with open(os.path.join(k, f"authorized_clients-{name}"), "w") as f:
             f.write(f"{entry} bench\n")
         if name not in ed25519:
             ak = os.path.join(k, f"server-auth-{name}.key")
             if not os.path.exists(ak):
-                sh(["flexaccess-keys", "generate-auth-key", "-o", ak])
-            fingerprints[name] = re.search(r"SHA384:\S+", sh(["flexaccess-keys", "show-auth-key", "--fingerprint",
+                sh(["flexaccess-keys", "generate-server-key", "-o", ak])
+            fingerprints[name] = re.search(r"SHA384:\S+", sh(["flexaccess-keys", "show-server-key",
                                                               "--private-key-file", ak]))[0]
     return k, node, fingerprints
 
