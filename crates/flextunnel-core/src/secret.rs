@@ -139,7 +139,7 @@ pub fn generate_iroh_key(output: PathBuf, force: bool, json: bool) -> Result<()>
     let secret = SecretKey::generate();
     let secret_base64 = BASE64.encode(secret.to_bytes());
     let endpoint_id = secret_to_endpoint_id(&secret);
-    let created = crate::flexaccess_keys::rfc3339_utc(std::time::SystemTime::now());
+    let created = rfc3339_utc(std::time::SystemTime::now());
     let contents = format!("# created: {created}\n# public key: {endpoint_id}\n{secret_base64}\n");
     if output.as_os_str() == std::ffi::OsStr::new("-") {
         // Print the whole key file (comments + secret) to stdout, or one JSON
@@ -210,4 +210,56 @@ pub fn show_iroh_id(secret_file: Option<&Path>, json: bool) -> Result<()> {
         println!("{}", endpoint_id);
     }
     Ok(())
+}
+
+/// Format a timestamp as an RFC 3339 UTC instant, to the second: the
+/// `created` stamp of a generated key, the identity keys made here and the
+/// client auth keys the FFI crate makes.
+pub fn rfc3339_utc(time: std::time::SystemTime) -> String {
+    let seconds = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since_epoch| since_epoch.as_secs())
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
+    let seconds_of_day = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds_of_day / 3600,
+        (seconds_of_day % 3600) / 60,
+        seconds_of_day % 60
+    )
+}
+
+/// The proleptic Gregorian date of a day counted from 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    } as u32;
+    let year = year_of_era as i64 + era * 400;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_utc_instants() {
+        let at =
+            |seconds| rfc3339_utc(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+        assert_eq!(at(0), "1970-01-01T00:00:00Z");
+        // A leap day, and the last second of a year.
+        assert_eq!(at(1_709_210_096), "2024-02-29T12:34:56Z");
+        assert_eq!(at(1_735_689_599), "2024-12-31T23:59:59Z");
+    }
 }

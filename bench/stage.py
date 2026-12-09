@@ -13,7 +13,7 @@ sudo, and Tailscale for the control rows. Each version gets keys and configs of 
 two versions need not share a key format: a version from before v0.0.117 takes ed25519 client
 keys and has no server key, so name it with --ed25519 NAME=KEYGEN, KEYGEN being a
 flexaccess-keys v0.0.2 binary, the last that makes such keys. Every other version's keys are made
-by the flexaccess-keys on PATH, which must be v0.2.2 or later: its keys are the ones versions from
+by the flexaccess-keys on PATH, which must be v0.3.0 or later: its keys are the ones versions from
 v0.0.129 read, and no earlier version takes them. A version from before v0.0.126 names
 its authorized-clients file with another config key, which is read off its own --help. The session's keys, configs, addresses and results go to
 target/bench/LABEL (session.json). Host addresses are read off the machines, never stored
