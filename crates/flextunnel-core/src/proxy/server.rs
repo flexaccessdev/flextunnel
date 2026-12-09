@@ -57,7 +57,7 @@ struct ConnEntry {
     last_seen: Instant,
     /// Handle to the connection, so a confirmed duplicate can be torn down.
     connection: Connection,
-    /// The public key ID (`mldsa87-sha384:...`) of the key the client
+    /// The public key ID (`mldsa87-id:...`) of the key the client
     /// authenticated with. Lets an embedding app show which of its authorized
     /// clients are connected.
     client_key: String,
@@ -175,7 +175,7 @@ impl ProxyServer {
         host_aliases
     }
 
-    /// The distinct public key IDs (`mldsa87-sha384:...`) of the clients
+    /// The distinct public key IDs (`mldsa87-id:...`) of the clients
     /// connected right now, sorted. A passive read of the duplicate-detection
     /// registry, which holds exactly the authenticated live connections.
     pub fn connected_client_keys(&self) -> Vec<String> {

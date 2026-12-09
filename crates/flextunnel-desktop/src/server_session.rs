@@ -410,7 +410,7 @@ mod tests {
         assert!(options(&bad_auth_key).is_err());
 
         let mut bad_client = config();
-        bad_client.authorized_clients[0].public_key_id = "mldsa87-sha384:nope".into();
+        bad_client.authorized_clients[0].public_key_id = "mldsa87-id:nope".into();
         assert!(options(&bad_client).is_err());
     }
 }

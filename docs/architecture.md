@@ -614,7 +614,7 @@ catches accidental identity reuse.
 | `MAX_CONTROL_MSG_SIZE` | 16 KiB | `proxy/signaling.rs` |
 | `MAX_HTTP_HEADER` | 64 KiB | `proxy/http.rs` |
 | `PROTOCOL_VERSION` | 15 | `proxy/signaling.rs` |
-| auth key encoding | ML-DSA-87, base64url (2592-byte public keys, 4627-byte signatures); public key IDs `mldsa87-sha384:`, server fingerprints `SHA384:` | flexaccess-keys, flexaccess-iroh `auth` |
+| auth key encoding | ML-DSA-87, base64url (2592-byte public keys, 4627-byte signatures); public key IDs `mldsa87-id:`, server fingerprints `SHA384:`; a private token and a public key ID end in a 4-byte checksum | flexaccess-keys, flexaccess-iroh `auth` |
 | `ALPN` | `flextunnel/1` | `transport/mod.rs` |
 
 ## Relation to ezvpn

@@ -51,7 +51,7 @@
 //! ## Config JSON (input to `flextunnel_start`)
 //!
 //! `auth_key` (the client's `mldsa87-sec:...` secret key, whose public key
-//! ID, `mldsa87-sha384:...`, must be in each server's authorized-clients
+//! ID, `mldsa87-id:...`, must be in each server's authorized-clients
 //! file) and at least one entry in `destinations` are required; the rest is
 //! optional.
 //!
@@ -274,7 +274,7 @@ pub extern "C" fn flextunnel_protocol_version() -> u16 {
 }
 
 /// Generate a fresh client authentication keypair. Writes
-/// `{"created":"<UTC>","public_key_id":"mldsa87-sha384:...","secret_key":"mldsa87-sec:..."}`
+/// `{"created":"<UTC>","public_key_id":"mldsa87-id:...","secret_key":"mldsa87-sec:..."}`
 /// to `out_buf`. The app stores the secret key in the keychain and shows the
 /// public key ID (never a secret) for the user to add to the server's
 /// authorized-clients file. The document fits in 512 bytes. Returns 1 on
@@ -308,9 +308,9 @@ fn generate_client_key_json() -> Result<String, String> {
     .to_string())
 }
 
-/// Derive the public key ID (`mldsa87-sha384:...`) of a stored secret
+/// Derive the public key ID (`mldsa87-id:...`) of a stored secret
 /// key, so the app can display it unmasked without persisting it separately.
-/// Writes the ID (79 bytes: give it 128) to `out_buf` on success (returns
+/// Writes the ID (81 bytes: give it 128) to `out_buf` on success (returns
 /// 1), or an error message (returns 0) for an invalid secret. A too-small
 /// `out_buf` also returns 0, but then holds the truncated output rather than a
 /// diagnostic.
@@ -345,7 +345,7 @@ pub unsafe extern "C" fn flextunnel_client_public_key_id(
     }
 }
 
-/// The public key ID (`mldsa87-sha384:...`) of the secret key `secret`.
+/// The public key ID (`mldsa87-id:...`) of the secret key `secret`.
 fn client_public_key_id_str(secret: &str) -> Result<String, String> {
     flextunnel_core::auth::ClientKey::from_secret_str(secret.trim())
         .map(|key| flextunnel_core::auth::public_key_id(&key.public_key()))
@@ -567,7 +567,7 @@ fn start_inner(json: &str) -> Result<(FlextunnelHandle, String), String> {
 /// `exclude_vpn_paths` and `exclude_direct_paths` are
 /// optional, with the rules they have in a session's config. The server must
 /// prove the key with that fingerprint, as for a destination, and must
-/// already list the client key's public key ID (`mldsa87-sha384:...`) among
+/// already list the client key's public key ID (`mldsa87-id:...`) among
 /// its authorized clients. The server's answer is
 ///
 /// ```json
@@ -1562,7 +1562,7 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_str(cstr(&doc)).unwrap();
         let secret = std::ffi::CString::new(doc["secret_key"].as_str().unwrap()).unwrap();
         let id = doc["public_key_id"].as_str().unwrap();
-        assert!(id.starts_with("mldsa87-sha384:"), "{id}");
+        assert!(id.starts_with("mldsa87-id:") && id.len() == 81, "{id}");
         let public_key_id = |out: &mut [c_char]| unsafe {
             flextunnel_client_public_key_id(secret.as_ptr(), out.as_mut_ptr(), out.len())
         };

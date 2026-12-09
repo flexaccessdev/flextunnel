@@ -2358,7 +2358,7 @@ fn client_form_view<'a>(server: &'a ServerConfig, form: &'a ClientForm) -> Eleme
         form_row(
             "Public key ID",
             input(
-                "mldsa87-sha384:…",
+                "mldsa87-id:…",
                 &form.public_key_id,
                 Message::ClientPublicKeyIdChanged
             ),

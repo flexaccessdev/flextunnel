@@ -137,7 +137,7 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
             "No authorized clients: every client is refused until one is added and the \
              server restarted.\n\
              Each client generates a keypair with: flexaccess-keys generate-auth-key -o <FILE>\n\
-             Add each client's public key ID (one `mldsa87-sha384:...` per line, from \
+             Add each client's public key ID (one `mldsa87-id:...` per line, from \
              `flexaccess-keys show-auth-key --private-key-file <FILE>`) to the server's \
              authorized clients."
         ),

@@ -36,7 +36,7 @@
 
 # This client's authentication keypair — always a key file (generate with
 # `flexaccess-keys generate-auth-key -o ~/.config/flextunnel/client.key`;
-# add its public key ID, `mldsa87-sha384:...` from `flexaccess-keys
+# add its public key ID, `mldsa87-id:...` from `flexaccess-keys
 # show-auth-key --private-key-file ~/.config/flextunnel/client.key`, to each
 # server's authorized_clients_file). Used for every destination that does not name its
 # own. There is no inline variant in the config; `--auth-key` exists only as a
