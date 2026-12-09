@@ -75,7 +75,8 @@ defense).
 Connections are post-quantum resistant: TLS 1.3 with an ML-KEM-1024 key
 exchange, and ML-DSA-87 keypairs in the shared
 [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys) format
-(`flexaccess-keys generate-auth-key`) that authenticate both sides, each with a
+(`flexaccess-keys generate-client-key` and `generate-server-key`) that
+authenticate both sides, each with a
 signature bound to the connection's TLS session, so a captured handshake
 proves nothing on another connection:
 
@@ -195,7 +196,7 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
   `mldsa87-sec:` / `mldsa87-pub:` tokens, `mldsa87-id:` public key IDs and
   `SHA384:` server fingerprints, key files, authorized-clients files
   ([key-format specification](https://github.com/flexaccessdev/flexaccess-keys/blob/main/docs/key-format.md)),
-  and the `generate-auth-key` / `show-auth-key` CLI. flextunnel uses the same
+  and the client and server key CLI. flextunnel uses the same
   crate, through flexaccess-iroh, for parsing and verification and adds only
   its own authentication context.
 - [`docs/architecture.md`](docs/architecture.md) — how it works: connection

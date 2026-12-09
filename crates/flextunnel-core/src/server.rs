@@ -136,9 +136,9 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         crate::auth::AuthorizedClients::List(clients) if clients.is_empty() => log::warn!(
             "No authorized clients: every client is refused until one is added and the \
              server restarted.\n\
-             Each client generates a keypair with: flexaccess-keys generate-auth-key -o <FILE>\n\
+             Each client generates a keypair with: flexaccess-keys generate-client-key -o <FILE>\n\
              Add each client's public key ID (one `mldsa87-id:...` per line, from \
-             `flexaccess-keys show-auth-key --private-key-file <FILE>`) to the server's \
+             `flexaccess-keys show-client-key --private-key-file <FILE>`) to the server's \
              authorized clients."
         ),
         crate::auth::AuthorizedClients::List(clients) => {

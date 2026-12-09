@@ -108,7 +108,7 @@ enum ServerAction {
         #[arg(long)]
         secret_file: Option<PathBuf>,
         /// File containing the server's authentication key (from
-        /// `flexaccess-keys generate-auth-key`). The server proves it to every
+        /// `flexaccess-keys generate-server-key`). The server proves it to every
         /// client; clients pin its fingerprint, which is logged at startup.
         #[arg(long)]
         auth_key_file: Option<PathBuf>,
@@ -188,7 +188,7 @@ enum ClientAction {
         #[arg(long, conflicts_with = "auth_key_file")]
         auth_key: Option<String>,
         /// File containing the client secret key (from `flexaccess-keys
-        /// generate-auth-key`), for every destination that does not name its
+        /// generate-client-key`), for every destination that does not name its
         /// own.
         #[arg(long)]
         auth_key_file: Option<PathBuf>,
@@ -687,14 +687,14 @@ fn resolve_server_auth_key(auth_key_file: Option<&Path>) -> Result<auth::ServerK
         Some(path) => auth::load_server_key_from_file(path).with_context(|| {
             format!(
                 "Failed to load the server's authentication key file {}\n\
-                 Generate one with: flexaccess-keys generate-auth-key --output {}",
+                 Generate one with: flexaccess-keys generate-server-key --output {}",
                 path.display(),
                 path.display()
             )
         }),
         None => anyhow::bail!(
             "No server authentication key configured.\n\
-             Generate one with: flexaccess-keys generate-auth-key -o <FILE>\n\
+             Generate one with: flexaccess-keys generate-server-key -o <FILE>\n\
              Then pass --auth-key-file <FILE> or set auth_key_file in the config. Clients pin \
              its fingerprint (server_fingerprint), which the server logs at startup."
         ),

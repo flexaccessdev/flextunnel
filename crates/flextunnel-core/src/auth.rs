@@ -22,9 +22,10 @@
 //! session: the server admits the one client whose public key ID was entered
 //! on it, and the client pins the fingerprint the server shows.
 //!
-//! Generate keys with `flexaccess-keys generate-auth-key`; a key's public key
-//! ID is `flexaccess-keys show-auth-key`, its fingerprint
-//! `flexaccess-keys show-auth-key --fingerprint`.
+//! Generate a client's key with `flexaccess-keys generate-client-key` and a
+//! server's with `generate-server-key`; a client key's public key ID is
+//! `flexaccess-keys show-client-key`, a server key's fingerprint
+//! `flexaccess-keys show-server-key`.
 
 use anyhow::{Context, Result};
 use flexaccess_iroh::auth::{verify_client_session_signature, verify_server_session_signature};
@@ -127,7 +128,7 @@ pub fn server_key_from_secret_str(secret: &str) -> Result<ServerKey> {
 
 /// Parse the fingerprint of a server's authentication key, which a client pins
 /// (`SHA384:...`, as a server logs its own at startup and `flexaccess-keys
-/// show-auth-key --fingerprint` prints it).
+/// show-server-key` prints it).
 pub fn parse_fingerprint(fingerprint: &str) -> Result<Fingerprint> {
     fingerprint
         .trim()
@@ -159,7 +160,7 @@ pub fn load_authorized_clients(path: &Path) -> Result<flexaccess_keys::Authorize
 
 /// The public key ID (`mldsa87-id:...`) of `public`: what a client's
 /// owner adds to the server's authorized-clients file to have it admitted, as
-/// `flexaccess-keys show-auth-key` prints it.
+/// `flexaccess-keys show-client-key` prints it.
 pub fn public_key_id(public: &PublicKey) -> String {
     public.id().to_string()
 }

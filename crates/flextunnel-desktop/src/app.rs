@@ -1288,7 +1288,7 @@ impl IdentityChoice {
 }
 
 /// A fresh server authentication key: its secret token (`mldsa87-sec:...`,
-/// the token of a `flexaccess-keys generate-auth-key` file) and the
+/// the token of a `flexaccess-keys generate-server-key` file) and the
 /// fingerprint clients pin.
 pub fn generate_server_auth_key() -> (String, String) {
     let key =

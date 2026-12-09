@@ -124,7 +124,7 @@ int flextunnel_client_public_key_id(const char *secret_key, char *out_buf, size_
  *       "server_fingerprint":"SHA384:...",
  *       "routed_domains":["*.corp.example"],"routed_cidrs":["10.0.0.0/8"]}]}
  *   auth_key is this client's secret key (from flextunnel_generate_client_key
- *   or `flexaccess-keys generate-auth-key`); its public key ID
+ *   or `flexaccess-keys generate-client-key`); its public key ID
  *   ("mldsa87-id:...", flextunnel_client_public_key_id) must be in each
  *   server's authorized_clients_file.
  *   socks_port is optional; null/omitted disables SOCKS5, 0 requests an
