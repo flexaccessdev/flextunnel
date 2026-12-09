@@ -2168,7 +2168,7 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
         .align_y(Center),
     );
     if let Some(form) = &app.client_form {
-        col = col.push(client_form_view(app, server, form));
+        col = col.push(client_form_view(server, form));
     }
     if server.authorized_clients.is_empty() {
         if app.client_form.is_none() {
@@ -2307,8 +2307,8 @@ fn authorized_client_row<'a>(
                 .into()
         });
     }
-    // The app's own keys are recognizable: the user may be authorizing
-    // another of their machines that shares one.
+    // One of the app's own client keys among the authorized clients is
+    // marked as such.
     if let Some(key) = app
         .keys
         .iter()
@@ -2351,11 +2351,7 @@ fn authorized_client_row<'a>(
     .into()
 }
 
-fn client_form_view<'a>(
-    app: &'a App,
-    server: &'a ServerConfig,
-    form: &'a ClientForm,
-) -> Element<'a, Message> {
+fn client_form_view<'a>(server: &'a ServerConfig, form: &'a ClientForm) -> Element<'a, Message> {
     let validated = form.validate(&server.authorized_clients);
     let mut col = column![
         text("Authorize a client").size(13).font(semibold()),
@@ -2373,32 +2369,6 @@ fn client_form_view<'a>(
         ),
     ]
     .spacing(10);
-    // Offer only the app's own keys not authorized yet.
-    let own_keys: Vec<KeyChoice> = app
-        .keys
-        .iter()
-        .filter(|k| {
-            !server
-                .authorized_clients
-                .iter()
-                .any(|c| c.public_key_id == k.public_key_id)
-        })
-        .map(|k| KeyChoice {
-            id: k.id.clone(),
-            name: k.name.clone(),
-        })
-        .collect();
-    if !own_keys.is_empty() {
-        col = col.push(form_row(
-            "",
-            pick_list(own_keys, None::<KeyChoice>, Message::ClientUseOwnKey)
-                .placeholder("or use one of my keys…")
-                .text_size(12)
-                .padding([3, 8])
-                .style(style::picker)
-                .menu_style(style::picker_menu),
-        ));
-    }
     col = col.push(
         text(
             "Only the public key ID of the client's auth key is needed — never its \

@@ -396,9 +396,6 @@ pub enum Message {
     AuthorizeClient,
     ClientNameChanged(String),
     ClientPublicKeyIdChanged(String),
-    /// Fill the client form with one of the app's own auth keys (for a client
-    /// on another of the user's machines that shares it).
-    ClientUseOwnKey(KeyChoice),
     ClientFormSave,
     ClientFormCancel,
     /// Two-click removal, by public key ID.
@@ -2473,15 +2470,6 @@ impl App {
             Message::ClientPublicKeyIdChanged(value) => {
                 if let Some(form) = &mut self.client_form {
                     form.set_public_key_id(value);
-                }
-                Task::none()
-            }
-            Message::ClientUseOwnKey(choice) => {
-                if let Some(form) = &mut self.client_form
-                    && let Some(key) = config::find_key(&self.keys, &choice.id)
-                {
-                    form.name = key.name.clone();
-                    form.public_key_id = key.public_key_id.clone();
                 }
                 Task::none()
             }
