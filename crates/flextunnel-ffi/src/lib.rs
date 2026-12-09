@@ -301,7 +301,7 @@ pub unsafe extern "C" fn flextunnel_generate_client_key(
 fn generate_client_key_json() -> Result<String, String> {
     let key = flextunnel_core::auth::ClientKey::generate().map_err(|e| format!("{e:#}"))?;
     Ok(serde_json::json!({
-        "created": flextunnel_core::flexaccess_keys::rfc3339_utc(std::time::SystemTime::now()),
+        "created": flextunnel_core::secret::rfc3339_utc(std::time::SystemTime::now()),
         "public_key_id": flextunnel_core::auth::public_key_id(&key.public_key()),
         "secret_key": key.secret_str(),
     })
@@ -367,7 +367,8 @@ pub unsafe extern "C" fn flextunnel_client_public_key_id(
 
 /// Why [`client_public_key_id`] has no ID for a secret key, with a message
 /// that repeats nothing of the key. The first two say the text is not a key
-/// (flexaccess-keys' `TokenErrorKind`s); the last says nothing about it.
+/// (the key library's `Error::Token`, whose kind says which); the last says
+/// nothing about it.
 #[derive(Debug, PartialEq, Eq)]
 enum SecretKeyError {
     /// A secret key's shape whose checksum does not match: it was mistyped.
@@ -389,20 +390,24 @@ impl SecretKeyError {
 
 /// The public key ID (`mldsa87-id:...`) of the secret key `secret`, trimmed.
 fn client_public_key_id(secret: &str) -> Result<String, SecretKeyError> {
-    use flextunnel_core::flexaccess_keys::{PrivateKey, TokenErrorKind};
+    use flextunnel_core::auth::{AuthError, ClientKey};
+    use flextunnel_core::flexaccess_keys::{Error, TokenErrorKind};
 
-    let secret = secret.trim();
-    PrivateKey::check_token(secret).map_err(|refusal| {
-        let message = format!("invalid secret key: {refusal}");
-        match refusal.kind() {
-            TokenErrorKind::Mistyped => SecretKeyError::Mistyped(message),
-            TokenErrorKind::Malformed => SecretKeyError::Malformed(message),
+    match ClientKey::from_secret_str(secret.trim()) {
+        Ok(key) => Ok(flextunnel_core::auth::public_key_id(&key.public_key())),
+        // The text is not a key, and the key library says how.
+        Err(AuthError::PrivateKey(Error::Token(refusal))) => {
+            let message = format!("invalid secret key: {refusal}");
+            Err(match refusal.kind() {
+                TokenErrorKind::Mistyped => SecretKeyError::Mistyped(message),
+                _ => SecretKeyError::Malformed(message),
+            })
         }
-    })?;
-    // Past the check, parsing fails only if the key library itself does.
-    flextunnel_core::auth::ClientKey::from_secret_str(secret)
-        .map(|key| flextunnel_core::auth::public_key_id(&key.public_key()))
-        .map_err(|e| SecretKeyError::Failed(format!("could not read the secret key: {e:#}")))
+        // Anything else is the key library failing on a well-formed key.
+        Err(e) => Err(SecretKeyError::Failed(format!(
+            "could not read the secret key: {e}"
+        ))),
+    }
 }
 
 /// What the Android surface's `clientPublicKeyId` returns for `secret`:

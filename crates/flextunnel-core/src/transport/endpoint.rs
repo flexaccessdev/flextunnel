@@ -203,12 +203,12 @@ pub async fn create_server_endpoint(
     closes: &PendingCloses,
     setup: impl FnOnce(EndpointBuilder) -> EndpointBuilder,
 ) -> Result<CreatedEndpoint> {
-    create_endpoint(
+    Ok(create_endpoint(
         relay_config,
         setup(base_builder(relay_config, direct_paths, Side::Server)?),
         closes,
     )
-    .await
+    .await?)
 }
 
 /// Create a client endpoint (ephemeral identity) that can rebuild itself

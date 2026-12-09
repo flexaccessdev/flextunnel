@@ -33,7 +33,7 @@ use flexaccess_iroh::flexaccess_keys::{self, PublicKey};
 use iroh::endpoint::Connection;
 use std::path::Path;
 
-pub use flexaccess_iroh::auth::{ClientKey, ServerKey};
+pub use flexaccess_iroh::auth::{AuthError, ClientKey, ServerKey};
 pub use flexaccess_iroh::flexaccess_keys::{AuthorizedClient, Fingerprint, PublicKeyId};
 
 /// flextunnel's domain-separation context for both proofs, so a proof made
@@ -74,7 +74,7 @@ impl AuthorizedClients {
 /// The server's proof for `conn`, sent with its public key before anything
 /// else on the connection.
 pub fn sign_server_proof(key: &ServerKey, conn: &Connection) -> Result<String> {
-    key.sign_session(AUTH_CONTEXT, conn)
+    Ok(key.sign_session(AUTH_CONTEXT, conn)?)
 }
 
 /// Whether the server's `public_key` token is the key `pinned` names and
@@ -94,7 +94,7 @@ pub fn verify_server_proof(
 /// The client's proof for `conn`. Send it only once [`verify_server_proof`]
 /// passed.
 pub fn sign_client_proof(key: &ClientKey, conn: &Connection) -> Result<String> {
-    key.sign_session(AUTH_CONTEXT, conn)
+    Ok(key.sign_session(AUTH_CONTEXT, conn)?)
 }
 
 /// Whether `signature` proves `public` on `conn`. Whether `public` is a key
@@ -302,7 +302,7 @@ mod tests {
             error
         };
 
-        refusal(ClientKey::from_secret_str(&bad_secret).unwrap_err());
+        refusal(ClientKey::from_secret_str(&bad_secret).unwrap_err().into());
         refusal(server_key_from_secret_str(&bad_secret).unwrap_err());
         let mut key_file = NamedTempFile::new().unwrap();
         writeln!(key_file, "{bad_secret}").unwrap();
