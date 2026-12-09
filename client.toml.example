@@ -35,9 +35,9 @@
 # http_port = 8081
 
 # This client's authentication keypair — always a key file (generate with
-# `flexaccess-keys generate-auth-key -o ~/.config/flextunnel/client.key`;
+# `flexaccess-keys generate-client-key -o ~/.config/flextunnel/client.key`;
 # add its public key ID, `mldsa87-id:...` from `flexaccess-keys
-# show-auth-key --private-key-file ~/.config/flextunnel/client.key`, to each
+# show-client-key --private-key-file ~/.config/flextunnel/client.key`, to each
 # server's authorized_clients_file). Used for every destination that does not name its
 # own. There is no inline variant in the config; `--auth-key` exists only as a
 # CLI flag.
@@ -108,7 +108,7 @@ auth_key_file = "~/.config/flextunnel/client.key"
 #   server_fingerprint
 #                   The fingerprint of the server's authentication key
 #                   (`SHA384:...`; the server logs it at startup, and
-#                   `flexaccess-keys show-auth-key --fingerprint
+#                   `flexaccess-keys show-server-key
 #                   --private-key-file <the server's auth key file>` prints
 #                   it). The server has to prove that key on every connection
 #                   before this client sends it anything, its own key

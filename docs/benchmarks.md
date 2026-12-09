@@ -390,8 +390,8 @@ top. What follows is how to take a run by hand.
 Start a server on one machine with `iperf3 -s -B 127.0.0.1` beside it, and on
 the other a client whose config forwards a local port to it. The client needs
 a key the server authorizes: generate one with
-`flexaccess-keys generate-auth-key -o client.key`, and add the public key ID
-(`mldsa87-id:...`) that `flexaccess-keys show-auth-key
+`flexaccess-keys generate-client-key -o client.key`, and add the public key ID
+(`mldsa87-id:...`) that `flexaccess-keys show-client-key
 --private-key-file client.key` prints to the server's authorized-clients file (the
 [server guide](https://flexaccess.dev/flextunnel/server#config) and the CLI
 guide's [client](https://flexaccess.dev/flextunnel/cli#start-client) step have

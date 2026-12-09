@@ -2372,7 +2372,7 @@ fn client_form_view<'a>(server: &'a ServerConfig, form: &'a ClientForm) -> Eleme
     col = col.push(
         text(
             "Only the public key ID of the client's auth key is needed — never its \
-             secret. The flextunnel app shows it under Keys; `flexaccess-keys show-auth-key` \
+             secret. The flextunnel app shows it under Keys; `flexaccess-keys show-client-key` \
              prints it, and a line of an authorized-clients file can be pasted as is.",
         )
         .size(11)
@@ -3189,7 +3189,7 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
             "",
             text(
                 "Paste an existing key's secret (another flextunnel app's Export…, or a \
-                 `flexaccess-keys generate-auth-key` file's mldsa87-sec: line), or Generate \
+                 `flexaccess-keys generate-client-key` file's mldsa87-sec: line), or Generate \
                  a new one.",
             )
             .size(11)

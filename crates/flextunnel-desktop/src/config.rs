@@ -544,7 +544,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub fingerprint: String,
     /// The authentication key's secret (`mldsa87-sec:...`, the token of a
-    /// `flexaccess-keys generate-auth-key` file). Stored like
+    /// `flexaccess-keys generate-server-key` file). Stored like
     /// [`Self::secret`].
     #[serde(skip)]
     pub auth_secret: String,

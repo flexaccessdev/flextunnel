@@ -12,18 +12,18 @@
 secret_file = "./server.key"
 
 # Server authentication key — always a file (generate with `flexaccess-keys
-# generate-auth-key -o server-auth.key`). The server proves this key to every
+# generate-server-key -o server-auth.key`). The server proves this key to every
 # client before the client sends it anything, and each client pins its
 # fingerprint as the destination's server_fingerprint. The server logs the
-# fingerprint at startup; `flexaccess-keys show-auth-key --fingerprint
+# fingerprint at startup; `flexaccess-keys show-server-key
 # --private-key-file server-auth.key` prints it too.
 auth_key_file = "./server-auth.key"
 
 # Authorized clients — always a file (ssh authorized_keys style). One client's
 # `mldsa87-id:...` public key ID per line, optional trailing comment
 # naming the client; `#` lines ignored. Clients generate a keypair with
-# `flexaccess-keys generate-auth-key` and you paste its public key ID (the
-# `mldsa87-id:` line of the key file, or `flexaccess-keys show-auth-key
+# `flexaccess-keys generate-client-key` and you paste its public key ID (the
+# `mldsa87-id:` line of the key file, or `flexaccess-keys show-client-key
 # --private-key-file client.key`) here — the secret never leaves the client.
 # An empty file (or none set) still starts the server, which then refuses
 # every client; restart it after adding clients.
