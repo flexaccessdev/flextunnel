@@ -705,8 +705,12 @@ pub struct ClientStore {
     pub client: ClientSettings,
 }
 
-/// [`CLIENT_FILE`] as read.
+/// [`CLIENT_FILE`] as read. A top-level field that is not the client's fails
+/// the load: the server's file put in this one's place (files swapped in a
+/// restore) would otherwise read as a client with nothing saved, and the
+/// next save would write over it.
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ClientFile {
     #[serde(default)]
     keys: Vec<AuthKey>,
@@ -725,8 +729,10 @@ struct ClientFileRef<'a> {
     secrets: Option<StoredSecrets>,
 }
 
-/// [`SERVER_FILE`] as read.
+/// [`SERVER_FILE`] as read, refusing what is not the server's as
+/// [`ClientFile`] does: the client's file here would read as no server.
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ServerFile {
     #[serde(default)]
     server: Option<ServerConfig>,
@@ -1128,6 +1134,66 @@ fn drop_invalid_forwards(forwards: Vec<PortForward>) -> Vec<PortForward> {
         .collect()
 }
 
+/// A master key lookup asked at most once: its answer, a failure included, is
+/// every caller's. The two loads of a launch share one, so that one answer to
+/// the keychain's authorization prompt goes for both roles — a prompt denied
+/// for the first is not raised again for the second, which could then load
+/// while the first shows a reset warning over a key that is there after all.
+struct AskedOnce<'a> {
+    lookup: &'a dyn Fn() -> Result<[u8; 32]>,
+    answer: std::cell::OnceCell<Result<[u8; 32], String>>,
+}
+
+impl<'a> AskedOnce<'a> {
+    fn new(lookup: &'a dyn Fn() -> Result<[u8; 32]>) -> Self {
+        Self {
+            lookup,
+            answer: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> Result<[u8; 32]> {
+        self.answer
+            .get_or_init(|| (self.lookup)().map_err(|e| format!("{e:#}")))
+            .clone()
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+}
+
+/// Load both roles' parts of the store, each from its own file and each with
+/// its own outcome: neither load reads the other's file, so neither role can
+/// cost the other anything. They share one master key lookup (see
+/// [`AskedOnce`]).
+pub fn load_roles() -> (
+    Result<Loaded<ClientStore>>,
+    Result<Loaded<Option<ServerConfig>>>,
+) {
+    let backend = match backend() {
+        Ok(backend) => backend,
+        Err(e) => return (Err(anyhow::anyhow!("{e:#}")), Err(e)),
+    };
+    load_roles_from(&backend.dir, backend.master())
+}
+
+fn load_roles_from(
+    dir: &Path,
+    master: Master<'_>,
+) -> (
+    Result<Loaded<ClientStore>>,
+    Result<Loaded<Option<ServerConfig>>>,
+) {
+    let once = master.map(AskedOnce::new);
+    let lookup;
+    let master: Master<'_> = match &once {
+        Some(once) => {
+            lookup = || once.get();
+            Some(&lookup)
+        }
+        None => None,
+    };
+    (load_client_from(dir, master), load_server_from(dir, master))
+}
+
 /// The id → secret map out of a role's stored secrets, and why it is empty
 /// if they could not be had. A role with none stored never touches the
 /// keychain (a store without secrets never prompts), nor does one sealed
@@ -1187,11 +1253,6 @@ fn open_stored(
 /// Structurally invalid keys, destinations and forwards are ignored (see the
 /// `drop_invalid*` backstops); a destination referencing an unknown key is
 /// kept, and the client can't start until a key is picked for it.
-pub fn load_client() -> Result<Loaded<ClientStore>> {
-    let backend = backend()?;
-    load_client_from(&backend.dir, backend.master())
-}
-
 fn load_client_from(dir: &Path, master: Master<'_>) -> Result<Loaded<ClientStore>> {
     let file: ClientFile = read_json(&dir.join(CLIENT_FILE))?.unwrap_or_default();
     let mut keys = drop_invalid_keys(file.keys);
@@ -1236,11 +1297,6 @@ fn load_client_from(dir: &Path, master: Master<'_>) -> Result<Loaded<ClientStore
 /// file's stored secrets, a missing one loading empty with a warning, and
 /// structurally invalid authorized clients are ignored (see
 /// `drop_invalid_clients`).
-pub fn load_server() -> Result<Loaded<Option<ServerConfig>>> {
-    let backend = backend()?;
-    load_server_from(&backend.dir, backend.master())
-}
-
 fn load_server_from(dir: &Path, master: Master<'_>) -> Result<Loaded<Option<ServerConfig>>> {
     let file: ServerFile = read_json(&dir.join(SERVER_FILE))?.unwrap_or_default();
     // No server, no secret to fill: whatever is stored is not asked for.
@@ -2562,6 +2618,73 @@ mod tests {
             load_client_from(dir, Some(&master)).unwrap().value,
             loaded_client(&key)
         );
+    }
+
+    /// Each role's file put in the other's place (swapped in a restore) is
+    /// refused by both loads, rather than read as a client and a server with
+    /// nothing saved — which the next save would write over them.
+    #[test]
+    fn a_role_does_not_load_the_other_roles_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (key, server) = (real_key(), real_server());
+        save_client_to(dir, Some(&master), std::slice::from_ref(&key), &client()).unwrap();
+        save_server_to(dir, Some(&master), Some(&server)).unwrap();
+        let swap = dir.join("swap.json");
+        std::fs::rename(dir.join(CLIENT_FILE), &swap).unwrap();
+        std::fs::rename(dir.join(SERVER_FILE), dir.join(CLIENT_FILE)).unwrap();
+        std::fs::rename(&swap, dir.join(SERVER_FILE)).unwrap();
+
+        let e = load_client_from(dir, Some(&master)).unwrap_err();
+        assert!(format!("{e:#}").contains("unknown field `server`"), "{e:#}");
+        let e = load_server_from(dir, Some(&master)).unwrap_err();
+        assert!(format!("{e:#}").contains("unknown field"), "{e:#}");
+    }
+
+    /// The two loads of a launch ask the keychain for the master key once,
+    /// and a failure is both roles' answer: a prompt denied for the client is
+    /// not raised again for the server.
+    #[test]
+    fn both_loads_share_one_master_key_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (key, server) = (real_key(), real_server());
+        save_client_to(dir, Some(&master), std::slice::from_ref(&key), &client()).unwrap();
+        save_server_to(dir, Some(&master), Some(&server)).unwrap();
+
+        let asked = std::cell::Cell::new(0);
+        let granted = || {
+            asked.set(asked.get() + 1);
+            Ok(MASTER)
+        };
+        let (loaded_client_store, loaded_server) = load_roles_from(dir, Some(&granted));
+        assert_eq!(asked.get(), 1);
+        assert_eq!(loaded_client_store.unwrap().value, loaded_client(&key));
+        assert_eq!(loaded_server.unwrap().value, Some(server));
+
+        // Denied the first time, it would be granted the second.
+        asked.set(0);
+        let denied_once = || {
+            asked.set(asked.get() + 1);
+            anyhow::ensure!(asked.get() > 1, "keychain access denied");
+            Ok(MASTER)
+        };
+        let (loaded_client_store, loaded_server) = load_roles_from(dir, Some(&denied_once));
+        assert_eq!(asked.get(), 1);
+        for e in [
+            format!("{:#}", loaded_client_store.unwrap_err()),
+            format!("{:#}", loaded_server.unwrap_err()),
+        ] {
+            assert!(e.contains("denied"), "{e}");
+        }
+
+        // A store without a secret asks for nothing, and so does a plaintext one.
+        let dir = tempfile::tempdir().unwrap();
+        let (client_store, no_server) = load_roles_from(dir.path(), Some(&no_keychain));
+        assert_eq!(client_store.unwrap().value, ClientStore::default());
+        assert!(no_server.unwrap().value.is_none());
+        let (client_store, no_server) = load_roles_from(dir.path(), None);
+        assert!(client_store.is_ok() && no_server.is_ok());
     }
 
     /// One role's secrets sealed under another format version are lost to

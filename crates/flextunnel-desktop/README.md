@@ -85,7 +85,9 @@ development and tests:
 
 Settings saved by v0.0.126 or earlier, in one `profiles.json`, are not read or
 converted: the app starts with empty settings and leaves that file where it
-is.
+is. As on any first launch, it registers itself to start at login, unless the
+system's own settings have that switched off; a switch-off made from the
+app's tray menu is not remembered across that update.
 
 A dev store (either variable) never touches the login item, so a debug or test
 binary neither registers itself to start at login nor re-points a real
@@ -110,15 +112,21 @@ install's login item at itself.
   other secrets by a reset of its settings) offers *Import key…* or *Generate
   new key…*.
 - **Settings store.** If a role's file (`client.json` or `server.json`)
-  cannot be loaded or unsealed, or its sealed format version differs, the app
-  blocks saves of that role and offers **Quit** or **Start fresh** for it.
-  Quit preserves the file for recovery; Start fresh saves that role's reset
-  state. The other role's file is not written either way, and it keeps
-  running meanwhile; if both roles are affected, each is asked about in turn.
-  A sealed-format mismatch clears the role's secrets and requires re-entering
-  them; to keep them, quit and run the build that wrote the file. If a file
-  does not unseal because the "Flextunnel Safe Storage" keychain entry was
-  deleted or replaced, quit and restore that entry.
+  cannot be loaded or unsealed, or its sealed format version differs, that
+  role is locked — nothing of it is saved or can be changed — and the app
+  offers **Quit**, **Not now** or **Start fresh** for it. Quit preserves the
+  file for recovery. Not now puts the warning away until the next launch with
+  the role still locked, so the other role can be used meanwhile; the locked
+  role's panes offer **Review…** to bring the warning back. Start fresh saves
+  that role's reset state, and the warning stays up, with the error, until
+  that save works. The other role's file is not written in any case, and it
+  keeps running; if both roles are affected, each is asked about in turn. A
+  file holding the other role's settings (the two swapped in a restore) is
+  refused like one that does not parse. A sealed-format mismatch clears the
+  role's secrets and requires re-entering them; to keep them, quit and run
+  the build that wrote the file. If a file does not unseal because the
+  "Flextunnel Safe Storage" keychain entry was deleted or replaced, quit and
+  restore that entry.
 
 ## How it fits together
 

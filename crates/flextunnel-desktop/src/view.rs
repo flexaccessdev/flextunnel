@@ -227,10 +227,11 @@ fn form_open(app: &App) -> bool {
 
 pub fn root(app: &App) -> Element<'_, Message> {
     let base: Element<'_, Message> = row![sidebar(app), detail_pane(app)].into();
-    // The reset warning must be answered, so it sits above everything and
-    // its backdrop does nothing.
-    if let Some((role, reset)) = app.pending_reset() {
-        return modal(base, store_reset_modal(role, reset), None);
+    // A reset warning is answered with one of its buttons, so it sits above
+    // everything and its backdrop does nothing.
+    if let Some((role, reset)) = app.resets.warning() {
+        let failure = app.reset_error.as_deref();
+        return modal(base, store_reset_modal(role, reset, failure), None);
     }
     match &app.conn_path_modal {
         Some(snapshot) => modal(
@@ -269,11 +270,17 @@ fn modal<'a>(
     stack![base.into(), opaque(backdrop)].into()
 }
 
-/// A role's store reset warning (see [`App::pending_reset`]): what could not
-/// be read and why, then quit with it left on disk, or start that role fresh
-/// without it. The other role's settings are in a file of their own, which
-/// neither answer writes.
-fn store_reset_modal(role: Role, reset: &StoreReset) -> Element<'_, Message> {
+/// A role's store reset warning (see [`Resets`](crate::app::Resets)): what
+/// could not be read and why, then quit with it left on disk, start that role
+/// fresh without it, or put the warning away with the role locked. The other
+/// role's settings are in a file of their own, which no answer writes.
+/// `failure` is why starting fresh did not work, when
+/// it was tried: the warning stays, to try again.
+fn store_reset_modal<'a>(
+    role: Role,
+    reset: &'a StoreReset,
+    failure: Option<&'a str>,
+) -> Element<'a, Message> {
     // The role's secrets, its file, what it runs with when that did not
     // load, what starting fresh deletes then, and the role left alone.
     let (whose, secrets, file, running_with, deletes, other) = match role {
@@ -334,20 +341,39 @@ fn store_reset_modal(role: Role, reset: &StoreReset) -> Element<'_, Message> {
         text(why).size(12),
         text(format!(
             "Quit now to leave them on disk untouched — {keep} Starting fresh {lost} for \
-             good. The {other} settings are kept either way."
+             good. Not now leaves them untouched as well, with the {whose} locked until \
+             you decide. The {other} settings are kept in every case."
         ))
         .size(12)
         .color(AMBER),
+        failure.map(|error| {
+            text(format!(
+                "Starting fresh didn't work, and nothing was changed: {error}"
+            ))
+            .size(12)
+            .color(RED)
+        }),
         row![
             space().width(Fill),
             button(text("Quit").size(12))
                 .padding([5, 14])
                 .style(style::ghost)
                 .on_press(Message::StoreResetQuit),
-            button(text("Start fresh").size(12))
+            button(text("Not now").size(12))
                 .padding([5, 14])
-                .style(style::primary)
-                .on_press(Message::StoreResetContinue(role)),
+                .style(style::ghost)
+                .on_press(Message::StoreResetLater(role)),
+            button(
+                text(if failure.is_some() {
+                    "Try again"
+                } else {
+                    "Start fresh"
+                })
+                .size(12)
+            )
+            .padding([5, 14])
+            .style(style::primary)
+            .on_press(Message::StoreResetContinue(role)),
         ]
         .spacing(8)
         .align_y(Center),
@@ -708,31 +734,84 @@ fn sidebar_server_row<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a,
 // Detail pane
 
 fn detail_pane(app: &App) -> Element<'_, Message> {
-    let content: Element<'_, Message> = if let Some(form) = &app.destination_form {
-        destination_form_view(app, form)
-    } else if let Some(form) = &app.server_form {
-        server_form_view(app, form)
+    // Which role the pane is about to show, if either: a locked one shows
+    // its notice in place of anything that could change it.
+    let role = if app.destination_form.is_some() {
+        Some(Role::Client)
+    } else if app.server_form.is_some() {
+        Some(Role::Server)
     } else {
         match &app.selection {
-            Selection::Empty => empty_state(),
-            Selection::Client => client_detail(app),
-            Selection::Keys => keys_pane(app),
-            Selection::Logs => logs_pane(app),
-            Selection::Destination(id) => match app.client.destination(id) {
-                Some(destination) => destination_detail(app, destination),
-                None => empty_state(),
-            },
-            Selection::Server => match &app.server {
-                Some(server) => server_detail(app, server),
-                None => server_welcome(),
-            },
+            Selection::Client | Selection::Keys | Selection::Destination(_) => Some(Role::Client),
+            Selection::Server => Some(Role::Server),
+            Selection::Empty | Selection::Logs => None,
         }
     };
+    let content: Element<'_, Message> =
+        if let Some(role) = role.filter(|role| app.resets.locked(*role)) {
+            locked_pane(role)
+        } else if let Some(form) = &app.destination_form {
+            destination_form_view(app, form)
+        } else if let Some(form) = &app.server_form {
+            server_form_view(app, form)
+        } else {
+            match &app.selection {
+                Selection::Empty => empty_state(),
+                Selection::Client => client_detail(app),
+                Selection::Keys => keys_pane(app),
+                Selection::Logs => logs_pane(app),
+                Selection::Destination(id) => match app.client.destination(id) {
+                    Some(destination) => destination_detail(app, destination),
+                    None => empty_state(),
+                },
+                Selection::Server => match &app.server {
+                    Some(server) => server_detail(app, server),
+                    None => server_welcome(),
+                },
+            }
+        };
     container(content)
         .padding(16)
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+/// A locked role's pane (see [`Resets`](crate::app::Resets)): its saved
+/// settings were not read whole and wait on disk for the user's choice, so
+/// nothing of it is shown to change; the button brings the warning back.
+fn locked_pane(role: Role) -> Element<'static, Message> {
+    let (title, body) = match role {
+        Role::Client => (
+            "The client's saved settings are waiting on your choice",
+            "They could not be read whole, and are left on disk untouched. Until you choose \
+             what becomes of them, the client stays off and its destinations, keys and \
+             forwards can't be changed. The server is not affected.",
+        ),
+        Role::Server => (
+            "The server's saved settings are waiting on your choice",
+            "They could not be read whole, and are left on disk untouched. Until you choose \
+             what becomes of them, the server stays off and can't be changed. The client \
+             is not affected.",
+        ),
+    };
+    container(
+        column![
+            text(title).size(14).font(semibold()),
+            text(body).size(12).style(style::dim_text),
+            button(text("Review…").size(12))
+                .padding([5, 14])
+                .style(style::primary)
+                .on_press(Message::StoreResetReview(role)),
+        ]
+        .spacing(10)
+        .max_width(420),
+    )
+    .width(Fill)
+    .height(Fill)
+    .align_x(Center)
+    .align_y(Center)
+    .into()
 }
 
 /// Nothing (or nothing existing) selected: point at the sidebar, where both

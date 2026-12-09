@@ -64,7 +64,7 @@ impl Role {
 }
 
 /// Why a role's saved part of the store could not be used whole at launch
-/// (see [`App::pending_reset`]).
+/// (see [`Resets`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum StoreReset {
     /// The role's secrets were sealed under another sealed format version
@@ -99,6 +99,89 @@ fn loaded_or_reset<T: Default>(
             log::error!("The {}'s settings did not load: {e:#}", role.name());
             (T::default(), Some(StoreReset::Unreadable(format!("{e:#}"))))
         }
+    }
+}
+
+/// The roles whose part of the store is not what is on disk this launch,
+/// each until the user chooses what becomes of it. Such a role is locked: its
+/// file is not saved meanwhile — a save would replace what is on disk with
+/// only what was entered since — so it stays there, for the build that wrote
+/// it or for once the cause is fixed, and its panes offer nothing to change.
+/// The other role is not held up: it loaded from its own file, runs, and
+/// saves there.
+///
+/// A locked role's warning is a modal over the window, with three answers:
+/// quit, start the role fresh, or not now. Not now puts the warning away for
+/// this launch and leaves the role locked, so that the other role can be
+/// used without first deciding the fate of this one's settings.
+#[derive(Default)]
+pub struct Resets {
+    client: Option<PendingReset>,
+    server: Option<PendingReset>,
+}
+
+struct PendingReset {
+    why: StoreReset,
+    /// Put away with "Not now": the role stays locked, its warning hidden
+    /// until it is asked for again.
+    deferred: bool,
+}
+
+impl Resets {
+    fn new(client: Option<StoreReset>, server: Option<StoreReset>) -> Self {
+        let pending = |why| PendingReset {
+            why,
+            deferred: false,
+        };
+        Self {
+            client: client.map(pending),
+            server: server.map(pending),
+        }
+    }
+
+    fn of_mut(&mut self, role: Role) -> &mut Option<PendingReset> {
+        match role {
+            Role::Client => &mut self.client,
+            Role::Server => &mut self.server,
+        }
+    }
+
+    /// Whether `role`'s part of the store is not to be changed or saved.
+    pub fn locked(&self, role: Role) -> bool {
+        match role {
+            Role::Client => self.client.is_some(),
+            Role::Server => self.server.is_some(),
+        }
+    }
+
+    /// The warning waiting for an answer, if any, and whose it is: the
+    /// client's first, then the server's. Each is answered on its own.
+    pub fn warning(&self) -> Option<(Role, &StoreReset)> {
+        [(Role::Client, &self.client), (Role::Server, &self.server)]
+            .into_iter()
+            .find_map(|(role, reset)| match reset {
+                Some(reset) if !reset.deferred => Some((role, &reset.why)),
+                _ => None,
+            })
+    }
+
+    /// Put `role`'s warning away, the role staying locked.
+    fn defer(&mut self, role: Role) {
+        if let Some(reset) = self.of_mut(role) {
+            reset.deferred = true;
+        }
+    }
+
+    /// Bring `role`'s warning back, if the role is locked.
+    fn review(&mut self, role: Role) {
+        if let Some(reset) = self.of_mut(role) {
+            reset.deferred = false;
+        }
+    }
+
+    /// `role` was started fresh, its file written: unlock it.
+    fn clear(&mut self, role: Role) {
+        *self.of_mut(role) = None;
     }
 }
 
@@ -165,12 +248,16 @@ pub enum Message {
     ShowConnPath,
     /// Close the connection-path modal.
     DismissConnPath,
-    /// Answers to a role's store reset warning (see [`App::pending_reset`]):
-    /// quit with what is on disk left untouched, or start that role fresh,
-    /// saving its part of the store without what could not be read. The
-    /// other role's part is not written either way.
+    /// Answers to a role's store reset warning (see [`Resets`]): quit with
+    /// what is on disk left untouched, start that role fresh, saving its part
+    /// of the store without what could not be read, or put the warning away
+    /// with the role left locked. The other role's part is not written by
+    /// any of them.
     StoreResetQuit,
     StoreResetContinue(Role),
+    StoreResetLater(Role),
+    /// A locked role's pane asks for its warning back.
+    StoreResetReview(Role),
     // Client
     /// The client pane's Enabled switch and the tray's Enable/Disable item —
     /// the client's only on/off control: enabled, it runs (starting with the
@@ -1590,16 +1677,12 @@ pub struct App {
     pub conn_path_modal: Option<ConnectionSnapshot>,
     /// Transient export/import result shown in the sidebar.
     pub io_notice: Option<String>,
-    /// Why this launch's client (its settings and the auth keys) is not what
-    /// is on disk — its sealed secrets all empty, or all of it — until the
-    /// user answers the warning modal. The client's file is not saved
-    /// meanwhile — a save would replace what is on disk with only what was
-    /// entered since — so quitting leaves it there, for the build that sealed
-    /// it or for once the cause is fixed. The server is not held up: it
-    /// loaded from its own file, runs, and saves there.
-    client_reset: Option<StoreReset>,
-    /// The same for the server, which holds up nothing of the client's.
-    server_reset: Option<StoreReset>,
+    /// The roles locked because their part of this launch's store is not
+    /// what is on disk — its sealed secrets all empty, or all of it.
+    pub resets: Resets,
+    /// Why starting a role fresh did not work, for its warning, which stays
+    /// up until the role's file is written: the save's error.
+    pub reset_error: Option<String>,
     /// Setup-failure reason per forward id, retained after the failed forward
     /// is auto-stopped (see [`disable_failed_forwards`]) so the row can keep
     /// showing why; cleared when the forward is started again or removed.
@@ -1641,9 +1724,10 @@ impl App {
         // under another version runs without them: nothing may be written
         // back over what is on disk for that role — still recoverable, once
         // the cause is fixed — until the user chooses to start it fresh (see
-        // `pending_reset`).
-        let (store, client_reset) = loaded_or_reset(Role::Client, config::load_client());
-        let (server, server_reset) = loaded_or_reset(Role::Server, config::load_server());
+        // `Resets`).
+        let (client_loaded, server_loaded) = config::load_roles();
+        let (store, client_reset) = loaded_or_reset(Role::Client, client_loaded);
+        let (server, server_reset) = loaded_or_reset(Role::Server, server_loaded);
         // The app's own state is one flag, with nothing in it to keep: read
         // as set when it cannot be read, so that the login item is left as
         // the user has it, and written back so the next launch reads it.
@@ -1696,8 +1780,8 @@ impl App {
             notice: None,
             conn_path_modal: None,
             io_notice: None,
-            client_reset,
-            server_reset,
+            resets: Resets::new(client_reset, server_reset),
+            reset_error: None,
             forward_errors: HashMap::new(),
             routed_cache: view::RoutedCache::default(),
             running_routed_cache: view::RoutedCache::default(),
@@ -1721,7 +1805,8 @@ impl App {
             log::info!("Dev store: leaving the login item alone");
         } else if !app.login_item_set_up {
             // Recorded only once it worked, so a failure is retried next launch.
-            match autostart::set_enabled(true) {
+            // A login item the OS's own settings have switched off stays off.
+            match autostart::set_up() {
                 Ok(()) => {
                     log::info!("First launch: registered as a login item");
                     app.login_item_set_up = true;
@@ -1759,7 +1844,7 @@ impl App {
         }
         // Launched as a login item, the app stays in the tray; the window is
         // a click away — unless a store reset warning needs answering.
-        let open = if autostart::launched_at_login() && app.pending_reset().is_none() {
+        let open = if autostart::launched_at_login() && app.resets.warning().is_none() {
             Task::none()
         } else {
             app.open_window()
@@ -1880,16 +1965,28 @@ impl App {
                 iced::exit()
             }
             Message::StoreResetContinue(role) => {
-                match role {
-                    Role::Client => {
-                        self.client_reset = None;
-                        self.persist_client();
+                // The role's warning stays until its file is written: a save
+                // that failed left on disk what the warning is about, and
+                // the next warning, if any, waits behind this one.
+                match self.save(role) {
+                    Ok(()) => {
+                        self.resets.clear(role);
+                        self.reset_error = None;
                     }
-                    Role::Server => {
-                        self.server_reset = None;
-                        self.persist_server();
+                    Err(e) => {
+                        log::error!("Failed to start the {} fresh: {e:#}", role.name());
+                        self.reset_error = Some(format!("{e:#}"));
                     }
                 }
+                Task::none()
+            }
+            Message::StoreResetLater(role) => {
+                self.resets.defer(role);
+                self.reset_error = None;
+                Task::none()
+            }
+            Message::StoreResetReview(role) => {
+                self.resets.review(role);
                 Task::none()
             }
             Message::SetClientEnabled(enabled) => self.set_client_enabled(enabled),
@@ -3423,50 +3520,32 @@ impl App {
         }
     }
 
-    /// The store reset warning waiting for an answer, if any, and whose it
-    /// is: the client's first, then the server's. Each is answered on its
-    /// own, and starting one role fresh writes that role's file only.
-    pub fn pending_reset(&self) -> Option<(Role, &StoreReset)> {
-        let client = self
-            .client_reset
-            .as_ref()
-            .map(|reset| (Role::Client, reset));
-        let server = self
-            .server_reset
-            .as_ref()
-            .map(|reset| (Role::Server, reset));
-        client.or(server)
+    /// Write `role`'s part of the store to its own file: the client's
+    /// settings with the auth keys, or the server (or that there is none).
+    /// The other role's file is not written.
+    fn save(&self, role: Role) -> anyhow::Result<()> {
+        match role {
+            Role::Client => config::save_client(&self.keys, &self.client),
+            Role::Server => config::save_server(self.server.as_ref()),
+        }
     }
 
-    /// Save the client — its settings and the auth keys — to its own file,
-    /// returning whether it is on disk now. A failure leaves its reason in
-    /// `notice`. The server's file is not written.
-    fn persist_client(&mut self) -> bool {
-        // Backstop: the reset modal blocks the window, but nothing may write
-        // over what is on disk before the user chooses to.
-        if self.client_reset.is_some() {
-            log::warn!("Not saving the client: its store reset is not confirmed yet");
+    /// Save `role`'s settings, returning whether they are on disk now. A
+    /// failure leaves its reason in `notice`.
+    fn persist(&mut self, role: Role) -> bool {
+        // Backstop: a locked role's panes offer nothing to change, but the
+        // tray and an import still reach here, and nothing may write over
+        // what is on disk before the user chooses to. The warning comes back
+        // to say why the change did not stick.
+        if self.resets.locked(role) {
+            log::warn!(
+                "Not saving the {}: its store reset is not confirmed yet",
+                role.name()
+            );
+            self.resets.review(role);
             return false;
         }
-        let saved = config::save_client(&self.keys, &self.client);
-        self.saved(Role::Client, saved)
-    }
-
-    /// Save the server — or that there is none — to its own file, as
-    /// [`Self::persist_client`] does the client.
-    fn persist_server(&mut self) -> bool {
-        if self.server_reset.is_some() {
-            log::warn!("Not saving the server: its store reset is not confirmed yet");
-            return false;
-        }
-        let saved = config::save_server(self.server.as_ref());
-        self.saved(Role::Server, saved)
-    }
-
-    /// Whether a save of `role`'s settings worked, its failure logged and
-    /// left in `notice`.
-    fn saved(&mut self, role: Role, saved: anyhow::Result<()>) -> bool {
-        match saved {
+        match self.save(role) {
             Ok(()) => true,
             Err(e) => {
                 let failure = format!("Failed to save the {}'s settings: {e:#}", role.name());
@@ -3475,6 +3554,14 @@ impl App {
                 false
             }
         }
+    }
+
+    fn persist_client(&mut self) -> bool {
+        self.persist(Role::Client)
+    }
+
+    fn persist_server(&mut self) -> bool {
+        self.persist(Role::Server)
     }
 
     /// Copy `text` to the clipboard; false (with a log) when the clipboard is
@@ -3530,6 +3617,49 @@ fn tray_events() -> impl Stream<Item = Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each role's warning is answered on its own, the client's first; one
+    /// put away leaves its role locked and the other's warning (or none) in
+    /// front, and comes back when asked for.
+    #[test]
+    fn a_deferred_reset_keeps_its_role_locked() {
+        let unreadable = || StoreReset::Unreadable("bad".into());
+        let none = Resets::default();
+        assert!(none.warning().is_none());
+        assert!(!none.locked(Role::Client) && !none.locked(Role::Server));
+
+        let mut resets = Resets::new(Some(unreadable()), Some(StoreReset::Unsealable));
+        assert_eq!(resets.warning(), Some((Role::Client, &unreadable())));
+        resets.defer(Role::Client);
+        assert!(resets.locked(Role::Client), "deferred is not decided");
+        assert_eq!(
+            resets.warning(),
+            Some((Role::Server, &StoreReset::Unsealable))
+        );
+        resets.defer(Role::Server);
+        assert!(resets.warning().is_none());
+        assert!(resets.locked(Role::Client) && resets.locked(Role::Server));
+
+        resets.review(Role::Server);
+        assert_eq!(
+            resets.warning(),
+            Some((Role::Server, &StoreReset::Unsealable))
+        );
+        resets.clear(Role::Server);
+        assert!(!resets.locked(Role::Server));
+        assert!(resets.warning().is_none(), "the client's is still put away");
+        resets.review(Role::Client);
+        assert_eq!(resets.warning(), Some((Role::Client, &unreadable())));
+        resets.clear(Role::Client);
+        assert!(resets.warning().is_none() && !resets.locked(Role::Client));
+
+        // A role that is not locked has no warning to put away or bring back.
+        let mut server_only = Resets::new(None, Some(unreadable()));
+        server_only.defer(Role::Client);
+        server_only.review(Role::Client);
+        assert!(!server_only.locked(Role::Client));
+        assert_eq!(server_only.warning(), Some((Role::Server, &unreadable())));
+    }
 
     fn test_keys() -> Vec<AuthKey> {
         vec![AuthKey {

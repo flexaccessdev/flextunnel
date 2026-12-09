@@ -42,6 +42,15 @@ pub fn refresh() -> Result<()> {
     Ok(())
 }
 
+/// Register the login item for an install's first launch. Unlike
+/// [`set_enabled`], this leaves a switch-off recorded by the OS's own
+/// settings in force ([`reenable`] is not called): the app has no record of
+/// its own yet, so the OS's is the only word on what the user chose, and
+/// switching it back on is the tray checkbox's to do.
+pub fn set_up() -> Result<()> {
+    register(&current_exe()?)
+}
+
 /// Register or remove the login item.
 pub fn set_enabled(enabled: bool) -> Result<()> {
     if enabled {
