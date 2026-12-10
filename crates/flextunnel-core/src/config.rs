@@ -535,6 +535,17 @@ pub fn resolve_server(cli: ServerConfig, file: Option<ServerConfig>) -> Result<R
             );
         }
     }
+    // A value is dialed as a host with the requested port, so a bracketed IPv6
+    // address (`[::1]`, the form that embeds a port) would reach the resolver
+    // as a hostname and fail on every connection. Refuse it here instead.
+    for (key, value) in &host_aliases {
+        if value.starts_with('[') {
+            anyhow::bail!(
+                "alias '{key}' = '{value}': write an IPv6 address bare, without \
+                 brackets (the requested port is kept)"
+            );
+        }
+    }
 
     // Fixed at the default (~/.config/flextunnel/blocklist.json) and NOT
     // overridable via CLI or config: the blocklist is a security guard rail, and
@@ -1193,6 +1204,26 @@ mod tests {
             let err = resolve_server(ServerConfig::default(), Some(file)).unwrap_err();
             assert!(err.to_string().contains("IP address"), "{key}: {err}");
         }
+    }
+
+    #[test]
+    fn bracketed_alias_value_is_rejected() {
+        for value in ["[::1]", "[fd00::1]:22"] {
+            let toml = format!("[host_aliases]\n\"server6.internal\" = \"{value}\"\n");
+            let file: ServerConfig = toml::from_str(&toml).unwrap();
+            let err = resolve_server(ServerConfig::default(), Some(file)).unwrap_err();
+            assert!(
+                err.to_string().contains("without brackets"),
+                "{value}: {err}"
+            );
+        }
+        let toml = "[host_aliases]\n\"server6.internal\" = \"::1\"\n";
+        let file: ServerConfig = toml::from_str(toml).unwrap();
+        let r = resolve_server(ServerConfig::default(), Some(file)).unwrap();
+        assert_eq!(
+            r.host_aliases.get("server6.internal").map(String::as_str),
+            Some("::1")
+        );
     }
 
     #[test]
