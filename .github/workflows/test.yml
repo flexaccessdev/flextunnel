@@ -41,11 +41,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           # Must stay in sync with the release workflow's macOS and Windows
           # build jobs so both workflows restore/populate the same cache.
           shared-key: release-${{ matrix.target }}
 
+      - name: Restore the cargo target dir (self-hosted runner, restic)
+        # GitHub's cache is unreliable on a self-hosted runner, and GitHub's
+        # runners cannot reach the LAN restic repository: devtools'
+        # claude/github-runners.md, "Build cache".
+        if: runner.environment == 'self-hosted'
+        run: gha-cargo-cache restore release-${{ matrix.target }}
+
       - name: Test Release
         run: |
           cargo test --release ${{ matrix.packages }} --target ${{ matrix.target }}
+
+      - name: Save the cargo target dir (self-hosted runner, restic)
+        if: success() && runner.environment == 'self-hosted'
+        run: gha-cargo-cache save release-${{ matrix.target }}

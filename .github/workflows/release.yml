@@ -163,9 +163,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           # Shared with the standalone test workflow (test.yml).
           shared-key: release-aarch64-apple-darwin
+
+      - name: Restore the cargo target dir (self-hosted runner, restic)
+        # GitHub's cache is unreliable on a self-hosted runner, and GitHub's
+        # runners cannot reach the LAN restic repository: devtools'
+        # claude/github-runners.md, "Build cache".
+        if: runner.environment == 'self-hosted'
+        run: gha-cargo-cache restore release-aarch64-apple-darwin
 
       - name: Build Release
         run: |
@@ -199,6 +207,10 @@ jobs:
           name: release-desktop-macos-arm64
           path: target/release/flextunnel-desktop-macos-arm64.dmg
 
+      - name: Save the cargo target dir (self-hosted runner, restic)
+        if: success() && runner.environment == 'self-hosted'
+        run: gha-cargo-cache save release-aarch64-apple-darwin
+
   build-ios:
     needs: setup
     runs-on: ${{ inputs.mac_runner }}
@@ -206,6 +218,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+
+      - name: Restore the cargo target dir (self-hosted runner, restic)
+        # GitHub's cache is unreliable on a self-hosted runner, and GitHub's
+        # runners cannot reach the LAN restic repository: devtools'
+        # claude/github-runners.md, "Build cache".
+        if: runner.environment == 'self-hosted'
+        run: gha-cargo-cache restore release-ios
 
       - name: Build iOS xcframework + header
         # build-ios.sh installs the iOS Rust targets if missing, builds the
@@ -227,6 +247,10 @@ jobs:
           name: release-ios
           path: dist/ios/libflextunnel-ios.xcframework.zip
 
+      - name: Save the cargo target dir (self-hosted runner, restic)
+        if: success() && runner.environment == 'self-hosted'
+        run: gha-cargo-cache save release-ios
+
   # libflextunnel.so, each ABI on a runner with its own CPU (build-android.sh
   # builds no other). package-android merges the halves into one zip.
   build-android:
@@ -241,8 +265,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           key: android-${{ matrix.abi }}
+
+      - name: Restore the cargo target dir (self-hosted runner, restic)
+        # GitHub's cache is unreliable on a self-hosted runner, and GitHub's
+        # runners cannot reach the LAN restic repository: devtools'
+        # claude/github-runners.md, "Build cache".
+        if: runner.environment == 'self-hosted'
+        run: gha-cargo-cache restore release-android-${{ matrix.abi }}
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
@@ -256,6 +288,10 @@ jobs:
         with:
           name: android-jnilibs-${{ matrix.abi }}
           path: dist/android/jniLibs
+
+      - name: Save the cargo target dir (self-hosted runner, restic)
+        if: success() && runner.environment == 'self-hosted'
+        run: gha-cargo-cache save release-android-${{ matrix.abi }}
 
   # One jniLibs tree for every ABI: the release asset the Android app
   # (../flextunnel-android) pins and downloads.
