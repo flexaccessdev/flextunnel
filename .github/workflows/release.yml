@@ -2,6 +2,14 @@ name: Release (Manual)
 
 on:
   workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: "Runner for the macOS jobs: the self-hosted macvm runners, or GitHub's macos-latest when they are down or for a run from a branch other than main"
+        type: choice
+        options:
+          - macvm
+          - macos-latest
+        default: macvm
 
 permissions:
   contents: write
@@ -150,7 +158,7 @@ jobs:
 
   build-macos:
     needs: setup
-    runs-on: macvm
+    runs-on: ${{ inputs.mac_runner }}
 
     steps:
       - uses: actions/checkout@v4
@@ -193,7 +201,7 @@ jobs:
 
   build-ios:
     needs: setup
-    runs-on: macvm
+    runs-on: ${{ inputs.mac_runner }}
 
     steps:
       - uses: actions/checkout@v4
@@ -226,7 +234,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: macvm, abi: arm64-v8a }
+          - { os: "${{ inputs.mac_runner }}", abi: arm64-v8a }
           - { os: ubuntu-latest, abi: x86_64 }
     runs-on: ${{ matrix.os }}
 

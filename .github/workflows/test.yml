@@ -8,6 +8,14 @@ name: Test (Manual)
 # Tests only: installer packaging (.app/.msi) belongs to the release workflow.
 on:
   workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: "Runner for the macOS jobs: the self-hosted macvm runners, or GitHub's macos-latest when they are down or for a run from a branch other than main"
+        type: choice
+        options:
+          - macvm
+          - macos-latest
+        default: macvm
 
 jobs:
   test:
@@ -22,7 +30,7 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             packages: -p flextunnel-cli
-          - os: macvm
+          - os: "${{ inputs.mac_runner }}"
             target: aarch64-apple-darwin
             packages: -p flextunnel-cli -p flextunnel-desktop
           - os: windows-latest
