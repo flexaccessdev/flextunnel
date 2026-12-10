@@ -150,7 +150,7 @@ jobs:
 
   build-macos:
     needs: setup
-    runs-on: macos-latest
+    runs-on: macvm
 
     steps:
       - uses: actions/checkout@v4
@@ -193,7 +193,7 @@ jobs:
 
   build-ios:
     needs: setup
-    runs-on: macos-latest
+    runs-on: macvm
 
     steps:
       - uses: actions/checkout@v4
@@ -226,7 +226,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: macos-latest, abi: arm64-v8a }
+          - { os: macvm, abi: arm64-v8a }
           - { os: ubuntu-latest, abi: x86_64 }
     runs-on: ${{ matrix.os }}
 

@@ -22,7 +22,7 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             packages: -p flextunnel-cli
-          - os: macos-latest
+          - os: macvm
             target: aarch64-apple-darwin
             packages: -p flextunnel-cli -p flextunnel-desktop
           - os: windows-latest
