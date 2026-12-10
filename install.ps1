@@ -60,10 +60,10 @@ function Get-LatestReleaseTag {
     return $release.tag_name
 }
 
-# Fetch the newest release tag, prereleases included. A prerelease older than
-# the latest stable release is never picked: that would be a downgrade.
+# Fetch the most recently published release tag that ships the Windows binary,
+# prereleases included.
 function Get-NewestReleaseTag {
-    $apiUrl = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=1"
+    $apiUrl = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=30"
 
     try {
         $releases = Invoke-RestMethod -Uri $apiUrl -Method Get
@@ -73,11 +73,17 @@ function Get-NewestReleaseTag {
         exit 1
     }
 
-    # Invoke-RestMethod hands the JSON array on as one object; index into it.
-    $newest = @($releases)[0].tag_name
+    # GitHub lists releases by the date of their commit, not by when they were
+    # published, so sort by published_at. Releases without the Windows binary
+    # are skipped, so the tag returned can be installed.
+    $binaryName = Get-BinaryName -Arch (Get-Architecture)
+    $newest = @($releases) |
+        Where-Object { $_.published_at -and ($_.assets | Where-Object { $_.name -eq $binaryName }) } |
+        Sort-Object -Property published_at -Descending |
+        Select-Object -First 1 -ExpandProperty tag_name
 
     if (-not $newest) {
-        Print-Error "Could not find any release on GitHub"
+        Print-Error "Could not find a release on GitHub that includes $binaryName"
         exit 1
     }
 

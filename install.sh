@@ -25,11 +25,11 @@ print_info() {
 }
 
 print_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
+    echo -e "${YELLOW}[WARN]${NC} $1" >&2
 }
 
 print_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
+    echo -e "${RED}[ERROR]${NC} $1" >&2
 }
 
 # Fetch the latest stable release tag (non-prerelease)
@@ -57,10 +57,9 @@ get_latest_release_tag() {
     echo "$tag"
 }
 
-# Fetch the newest release tag, prereleases included. A prerelease older than
-# the latest stable release is never picked: that would be a downgrade.
+# Fetch the most recently published release tag, prereleases included.
 get_newest_release_tag() {
-    local api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=1"
+    local api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=30"
     local releases_json
 
     if command -v curl >/dev/null 2>&1; then
@@ -72,8 +71,17 @@ get_newest_release_tag() {
         exit 1
     fi
 
+    # GitHub lists releases by the date of their commit, not by when they were
+    # published, so a prerelease cut from an older commit can come after a
+    # newer stable release. Pick by published_at instead.
     local tag
-    tag=$(echo "$releases_json" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
+    tag=$(echo "$releases_json" \
+        | grep -oE '"(tag_name|published_at)": *("[^"]*"|null)' \
+        | awk -F'"' '
+            $2 == "tag_name" {tag = $4}
+            $2 == "published_at" && $4 > best {best = $4; newest = tag}
+            END {print newest}
+        ')
 
     if [ -z "$tag" ]; then
         print_error "Could not find any release on GitHub"

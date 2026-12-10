@@ -123,7 +123,12 @@ jobs:
 
       - name: Check the glibc baseline
         run: |
+          set -o pipefail
           newest=$(objdump -T target/${{ matrix.target }}/release/flextunnel | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          if [ -z "$newest" ]; then
+            echo "::error::Could not read the binary's glibc symbol versions"
+            exit 1
+          fi
           echo "Newest glibc symbol version: $newest"
           if [ "$(printf '%s\n' "$newest" GLIBC_2.28 | sort -V | tail -1)" != GLIBC_2.28 ]; then
             echo "::error::flextunnel needs $newest, newer than glibc 2.28"
