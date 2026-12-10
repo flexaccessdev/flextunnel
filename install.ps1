@@ -196,6 +196,13 @@ function Get-BinaryName {
     return "flextunnel-windows-amd64.exe"
 }
 
+# The release asset holding the binary: a zip with the binary as its only entry
+function Get-ArchiveName {
+    param([string]$BinaryName)
+
+    return [System.IO.Path]::ChangeExtension($BinaryName, ".zip")
+}
+
 # Download binary and verify checksum
 function Download-Binary {
     param(
@@ -204,11 +211,13 @@ function Download-Binary {
         [string]$ExpectedChecksum
     )
 
+    $archivePath = [System.IO.Path]::ChangeExtension($OutputPath, ".zip")
+
     Print-Info "Downloading from $Url"
 
-    # Download the binary
+    # Download the compressed binary
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $OutputPath -UseBasicParsing
+        Invoke-WebRequest -Uri $Url -OutFile $archivePath -UseBasicParsing
     }
     catch {
         Print-Error "Failed to download binary: $_"
@@ -218,14 +227,35 @@ function Download-Binary {
     # Verify checksum
     if (-not $ExpectedChecksum) {
         Print-Error "No checksum available. Aborting."
-        Remove-Item -Path $OutputPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $archivePath -Force -ErrorAction SilentlyContinue
         exit 1
     }
-    if (-not (Test-Checksum -FilePath $OutputPath -ExpectedChecksum $ExpectedChecksum)) {
+    if (-not (Test-Checksum -FilePath $archivePath -ExpectedChecksum $ExpectedChecksum)) {
         Print-Error "Binary integrity check failed. Aborting."
-        Remove-Item -Path $OutputPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $archivePath -Force -ErrorAction SilentlyContinue
         exit 1
     }
+
+    # Extract the binary, the archive's only entry
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
+        try {
+            if ($zip.Entries.Count -ne 1) {
+                throw "expected one file in the archive, found $($zip.Entries.Count)"
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($zip.Entries[0], $OutputPath, $true)
+        }
+        finally {
+            $zip.Dispose()
+        }
+    }
+    catch {
+        Print-Error "Failed to extract binary: $_"
+        Remove-Item -Path $archivePath, $OutputPath -Force -ErrorAction SilentlyContinue
+        exit 1
+    }
+    Remove-Item -Path $archivePath -Force -ErrorAction SilentlyContinue
 }
 
 # Download only - save to current directory
@@ -236,7 +266,7 @@ function Download-Only {
         [string]$ExpectedChecksum
     )
 
-    $url = "$BaseUrl/$BinaryName"
+    $url = "$BaseUrl/$(Get-ArchiveName $BinaryName)"
     $outputFile = Join-Path (Get-Location) $BinaryName
 
     Download-Binary -Url $url -OutputPath $outputFile -ExpectedChecksum $ExpectedChecksum
@@ -268,7 +298,7 @@ function Install-Binary {
         [string]$ExpectedChecksum
     )
 
-    $url = "$BaseUrl/$BinaryName"
+    $url = "$BaseUrl/$(Get-ArchiveName $BinaryName)"
     $tempDir = Join-Path $env:TEMP "flextunnel-install-$(Get-Random)"
     $tempBinary = Join-Path $tempDir $BinaryName
     $installDir = Join-Path $env:ProgramFiles "flextunnel"
@@ -417,9 +447,9 @@ function Start-Installation {
         exit 1
     }
 
-    $expectedChecksum = Get-ExpectedChecksum -ReleaseInfo $releaseInfo -BinaryName $binaryName
+    $expectedChecksum = Get-ExpectedChecksum -ReleaseInfo $releaseInfo -BinaryName (Get-ArchiveName $binaryName)
     if (-not $expectedChecksum) {
-        Print-Error "No checksum found for $binaryName in release. Cannot verify binary integrity."
+        Print-Error "No checksum found for $(Get-ArchiveName $binaryName) in release. Cannot verify binary integrity."
         exit 1
     }
     $shortHash = $expectedChecksum.Substring(0, 16)
