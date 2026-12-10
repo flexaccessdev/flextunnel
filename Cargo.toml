@@ -10,7 +10,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.0.132"
+version = "0.0.133"
 edition = "2024"
 description = "SOCKS5/HTTP proxy and port forwards over QUIC — split tunnel via iroh P2P"
 license = "MIT"
@@ -39,7 +39,7 @@ ipnetwork = "0.21"
 # key files, authorized-clients parsing) is its re-export of
 # flexaccess-keys, so keys are parsed, signed and verified with the version
 # the transcript uses. Key generation is the standalone `flexaccess-keys` CLI.
-flexaccess-iroh = { git = "https://github.com/flexaccessdev/flexaccess-iroh", tag = "v0.3.0", features = ["mdns", "relay-health"] }
+flexaccess-iroh = { git = "https://github.com/flexaccessdev/flexaccess-iroh", tag = "v0.3.1", features = ["mdns", "relay-health"] }
 # iroh's default features, with the aws-lc-rs TLS backend in place of ring (as
 # flexaccess-iroh requires: only aws-lc-rs has the ML-KEM-1024 key exchange).
 # Keeping ring out leaves rustls one process-default provider.
