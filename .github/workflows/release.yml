@@ -331,6 +331,18 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Compress standalone binaries
+        # Each standalone executable ships compressed: .gz on Linux and macOS,
+        # .zip on Windows. Installers and library zips go up as built.
+        working-directory: artifacts
+        run: |
+          for f in flextunnel-linux-amd64 flextunnel-linux-arm64 flextunnel-macos-arm64; do
+            gzip -9 "$f"
+          done
+          if [ -f flextunnel-windows-amd64.exe ]; then
+            zip -9 -m flextunnel-windows-amd64.zip flextunnel-windows-amd64.exe
+          fi
+
       - name: List artifacts
         run: ls -la artifacts/
 
