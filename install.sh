@@ -25,11 +25,11 @@ print_info() {
 }
 
 print_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
+    echo -e "${YELLOW}[WARN]${NC} $1" >&2
 }
 
 print_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
+    echo -e "${RED}[ERROR]${NC} $1" >&2
 }
 
 # Fetch the latest stable release tag (non-prerelease)
@@ -57,9 +57,9 @@ get_latest_release_tag() {
     echo "$tag"
 }
 
-# Fetch the latest prerelease tag
-get_latest_prerelease_tag() {
-    local api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=30"
+# Fetch the most recently published release tag, prereleases included.
+get_newest_release_tag() {
+    local api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=100"
     local releases_json
 
     if command -v curl >/dev/null 2>&1; then
@@ -71,15 +71,20 @@ get_latest_prerelease_tag() {
         exit 1
     fi
 
-    # Capture the first prerelease entry and return its tag_name
+    # GitHub lists releases by the date of their commit, not by when they were
+    # published, so a prerelease cut from an older commit can come after a
+    # newer stable release. Pick by published_at instead.
     local tag
-    tag=$(echo "$releases_json" | awk '
-        /"tag_name"/ {gsub(/[,"]/, "", $2); tag=$2}
-        /"prerelease": *true/ {if(tag!=""){print tag; exit}}
-    ')
+    tag=$(echo "$releases_json" \
+        | grep -oE '"(tag_name|published_at)": *("[^"]*"|null)' \
+        | awk -F'"' '
+            $2 == "tag_name" {tag = $4}
+            $2 == "published_at" && $4 > best {best = $4; newest = tag}
+            END {print newest}
+        ')
 
     if [ -z "$tag" ]; then
-        print_error "Could not find any prerelease on GitHub"
+        print_error "Could not find any release on GitHub"
         exit 1
     fi
 
@@ -182,8 +187,8 @@ parse_args() {
             RELEASE_TAG="$RELEASE_TAG_ENV"
         else
             if [ "$PREFER_PRERELEASE" = true ]; then
-                print_info "Fetching latest prerelease tag from GitHub..."
-                RELEASE_TAG=$(get_latest_prerelease_tag)
+                print_info "Fetching newest release tag, prereleases included, from GitHub..."
+                RELEASE_TAG=$(get_newest_release_tag)
             else
                 print_info "Fetching latest release tag from GitHub..."
                 RELEASE_TAG=$(get_latest_release_tag)
@@ -435,7 +440,7 @@ show_usage() {
     echo ""
     echo "Options:"
     echo "  --download-only  Download binary to current directory without installing"
-    echo "  --prerelease     Use latest prerelease instead of latest stable release"
+    echo "  --prerelease     Use the newest release, prereleases included"
     echo "  -h, --help       Show this help message"
     echo ""
     echo "Arguments:"
@@ -447,7 +452,7 @@ show_usage() {
     echo "Examples:"
     echo "  $0                              # Install latest release"
     echo "  $0 vX.Y.Z                       # Install specific release"
-    echo "  $0 --prerelease                 # Install latest prerelease"
+    echo "  $0 --prerelease                 # Install newest release, prereleases included"
     echo "  $0 --download-only              # Download latest to current directory"
     echo "  $0 --download-only vX.Y.Z       # Download specific release"
     echo ""

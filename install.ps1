@@ -60,9 +60,9 @@ function Get-LatestReleaseTag {
     return $release.tag_name
 }
 
-# Fetch the latest prerelease tag
-function Get-LatestPrereleaseTag {
-    $apiUrl = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=30"
+# Fetch the most recently published release tag, prereleases included.
+function Get-NewestReleaseTag {
+    $apiUrl = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=100"
 
     try {
         $releases = Invoke-RestMethod -Uri $apiUrl -Method Get
@@ -72,19 +72,19 @@ function Get-LatestPrereleaseTag {
         exit 1
     }
 
-    # Only consider prereleases that actually ship the Windows binary, so the
-    # tag we return can be installed (matches the -PreRelease help text).
-    $binaryName = Get-BinaryName -Arch (Get-Architecture)
-    $latestPrerelease = $releases |
-        Where-Object { $_.prerelease -eq $true -and ($_.assets | Where-Object { $_.name -eq $binaryName }) } |
+    # GitHub lists releases by the date of their commit, not by when they were
+    # published, so sort by published_at.
+    $newest = @($releases) |
+        Where-Object { $_.published_at } |
+        Sort-Object -Property published_at -Descending |
         Select-Object -First 1 -ExpandProperty tag_name
 
-    if (-not $latestPrerelease) {
-        Print-Error "Could not find a prerelease on GitHub that includes $binaryName"
+    if (-not $newest) {
+        Print-Error "Could not find any release on GitHub"
         exit 1
     }
 
-    return $latestPrerelease
+    return $newest
 }
 
 # Fetch full release info (including asset checksums) from GitHub API
@@ -349,7 +349,7 @@ Download and install flextunnel binary system-wide (C:\Program Files\flextunnel)
 
 Options:
   -DownloadOnly  Download binary to current directory without installing
-  -PreRelease    Use latest prerelease if it includes a Windows asset
+  -PreRelease    Use the newest release, prereleases included
   -h, --help     Show this help message
 
 Arguments:
@@ -361,7 +361,7 @@ Environment variables:
 Examples:
   .\install.ps1                              # Install latest release
   .\install.ps1 vX.Y.Z                       # Install specific release
-  .\install.ps1 -PreRelease                  # Install latest prerelease
+  .\install.ps1 -PreRelease                  # Newest release, prereleases included
   .\install.ps1 -DownloadOnly                # Download latest to current directory
   .\install.ps1 -DownloadOnly vX.Y.Z         # Download specific release
   `$env:RELEASE_TAG='latest'; .\install.ps1  # Use environment variable
@@ -459,8 +459,8 @@ function Main {
     }
     if (-not $tag) {
         if ($PreRelease) {
-            Print-Info "Fetching latest prerelease tag from GitHub..."
-            $tag = Get-LatestPrereleaseTag
+            Print-Info "Fetching newest release tag, prereleases included, from GitHub..."
+            $tag = Get-NewestReleaseTag
         }
         else {
             Print-Info "Fetching latest release tag from GitHub..."
