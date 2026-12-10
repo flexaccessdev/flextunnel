@@ -92,7 +92,8 @@ classical, are in the shared
 [cryptography inventory](https://github.com/flexaccessdev/flexaccess-iroh/blob/main/docs/cryptography.md).
 
 (A `--quick` session is the same exchange with keys made for the session and
-never stored: each side shows its key's fingerprint for the other's prompt.)
+never stored: the server shows its endpoint ID and key fingerprint and the
+client its public key ID, each entered at the other side's prompt.)
 
 The QUIC ALPN is a fixed protocol identifier (`flextunnel/1`), not a secret: it
 ensures both peers speak the flextunnel protocol but provides no access control
