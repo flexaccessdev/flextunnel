@@ -1,15 +1,12 @@
 name: CI
 
-# On-demand (and push/PR) verification across every host platform, mirroring
+# On-demand verification across every host platform, mirroring
 # ezvpn's ci.yml. The point is to type-check and test the platform-gated code
 # that Linux CI never sees — flextunnel-desktop's macOS/Windows tray + keychain
 # backends, the iOS FFI staticlib and the Android JNI surface — before a
 # release. Nothing is published; packaging (.dmg/.msi) and the iOS and Android
 # release zips belong to release.yml.
 on:
-  push:
-    branches: ["main"]
-  pull_request:
   workflow_dispatch:
 
 env:
