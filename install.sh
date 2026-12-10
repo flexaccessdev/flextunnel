@@ -59,7 +59,7 @@ get_latest_release_tag() {
 
 # Fetch the most recently published release tag, prereleases included.
 get_newest_release_tag() {
-    local api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=30"
+    local api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=100"
     local releases_json
 
     if command -v curl >/dev/null 2>&1; then

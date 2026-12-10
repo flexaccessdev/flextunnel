@@ -124,8 +124,7 @@ jobs:
       - name: Check the glibc baseline
         run: |
           set -o pipefail
-          newest=$(objdump -T target/${{ matrix.target }}/release/flextunnel | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
-          if [ -z "$newest" ]; then
+          if ! newest=$(objdump -T target/${{ matrix.target }}/release/flextunnel | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1) || [ -z "$newest" ]; then
             echo "::error::Could not read the binary's glibc symbol versions"
             exit 1
           fi
