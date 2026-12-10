@@ -57,9 +57,10 @@ get_latest_release_tag() {
     echo "$tag"
 }
 
-# Fetch the latest prerelease tag
-get_latest_prerelease_tag() {
-    local api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=30"
+# Fetch the newest release tag, prereleases included. A prerelease older than
+# the latest stable release is never picked: that would be a downgrade.
+get_newest_release_tag() {
+    local api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=1"
     local releases_json
 
     if command -v curl >/dev/null 2>&1; then
@@ -71,15 +72,11 @@ get_latest_prerelease_tag() {
         exit 1
     fi
 
-    # Capture the first prerelease entry and return its tag_name
     local tag
-    tag=$(echo "$releases_json" | awk '
-        /"tag_name"/ {gsub(/[,"]/, "", $2); tag=$2}
-        /"prerelease": *true/ {if(tag!=""){print tag; exit}}
-    ')
+    tag=$(echo "$releases_json" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
 
     if [ -z "$tag" ]; then
-        print_error "Could not find any prerelease on GitHub"
+        print_error "Could not find any release on GitHub"
         exit 1
     fi
 
@@ -182,8 +179,8 @@ parse_args() {
             RELEASE_TAG="$RELEASE_TAG_ENV"
         else
             if [ "$PREFER_PRERELEASE" = true ]; then
-                print_info "Fetching latest prerelease tag from GitHub..."
-                RELEASE_TAG=$(get_latest_prerelease_tag)
+                print_info "Fetching newest release tag, prereleases included, from GitHub..."
+                RELEASE_TAG=$(get_newest_release_tag)
             else
                 print_info "Fetching latest release tag from GitHub..."
                 RELEASE_TAG=$(get_latest_release_tag)
@@ -435,7 +432,7 @@ show_usage() {
     echo ""
     echo "Options:"
     echo "  --download-only  Download binary to current directory without installing"
-    echo "  --prerelease     Use latest prerelease instead of latest stable release"
+    echo "  --prerelease     Use the newest release, prereleases included"
     echo "  -h, --help       Show this help message"
     echo ""
     echo "Arguments:"
@@ -447,7 +444,7 @@ show_usage() {
     echo "Examples:"
     echo "  $0                              # Install latest release"
     echo "  $0 vX.Y.Z                       # Install specific release"
-    echo "  $0 --prerelease                 # Install latest prerelease"
+    echo "  $0 --prerelease                 # Install newest release, prereleases included"
     echo "  $0 --download-only              # Download latest to current directory"
     echo "  $0 --download-only vX.Y.Z       # Download specific release"
     echo ""
