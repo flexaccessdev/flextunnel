@@ -8,6 +8,14 @@ name: CI
 # release zips belong to release.yml.
 on:
   workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: "Runner for the macOS jobs: the self-hosted macvm runners, or GitHub's macos-latest when they are down or for a run from a branch other than main"
+        type: choice
+        options:
+          - macvm
+          - macos-latest
+        default: macvm
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,14 +37,34 @@ jobs:
   # The host clippy compiles flextunnel-desktop's macOS backend (tray + keychain),
   # which Linux CI never type-checks.
   macos:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.mac_runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+      - name: Restore the cargo target dir (self-hosted runner, restic)
+        # GitHub's cache is unreliable on a self-hosted runner, and GitHub's
+        # runners cannot reach the LAN restic repository: devtools'
+        # claude/github-runners.md, "Build cache".
+        if: runner.environment == 'self-hosted'
+        run: gha-cargo-cache restore ci-macos
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test -p flextunnel-core -p flextunnel-cli -p flextunnel-desktop
+
+      - name: Save the cargo target dir (self-hosted runner, restic)
+        if: success() && runner.environment == 'self-hosted'
+        run: gha-cargo-cache save ci-macos
+
+      - name: Empty the workspace (self-hosted runner)
+        # A self-hosted runner keeps the workspace after the job; the target dir
+        # is in the cache. devtools' claude/github-runners.md, "Cleanup and
+        # concurrent jobs".
+        if: always() && runner.environment == 'self-hosted'
+        run: |
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ||
+            echo "::warning::could not empty the workspace"
 
   # The tests in scripts/miri-tests.txt under Miri: the iOS FFI's unsafe, off
   # the network and without a key (Miri cannot call aws-lc). macOS is the
@@ -46,26 +74,66 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, "${{ inputs.mac_runner }}"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           key: miri
+      - name: Restore the cargo target dir (self-hosted runner, restic)
+        # GitHub's cache is unreliable on a self-hosted runner, and GitHub's
+        # runners cannot reach the LAN restic repository: devtools'
+        # claude/github-runners.md, "Build cache".
+        if: runner.environment == 'self-hosted'
+        run: gha-cargo-cache restore miri
       - name: Miri
         run: scripts/miri.sh
+
+      - name: Save the cargo target dir (self-hosted runner, restic)
+        if: success() && runner.environment == 'self-hosted'
+        run: gha-cargo-cache save miri
+
+      - name: Empty the workspace (self-hosted runner)
+        # A self-hosted runner keeps the workspace after the job; the target dir
+        # is in the cache. devtools' claude/github-runners.md, "Cleanup and
+        # concurrent jobs".
+        if: always() && runner.environment == 'self-hosted'
+        run: |
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ||
+            echo "::warning::could not empty the workspace"
 
   # Verify-only mirror of the release workflow's build-ios job: build the iOS
   # device + Simulator xcframework slices (debug profile for speed). Nothing is
   # published; this exists to catch FFI breakage before a release.
   verify-ios-xcframework:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.mac_runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+      - name: Restore the cargo target dir (self-hosted runner, restic)
+        # GitHub's cache is unreliable on a self-hosted runner, and GitHub's
+        # runners cannot reach the LAN restic repository: devtools'
+        # claude/github-runners.md, "Build cache".
+        if: runner.environment == 'self-hosted'
+        run: gha-cargo-cache restore ci-ios-xcframework
       - name: Build iOS xcframework + header (debug)
         run: ./build-ios.sh debug
+
+      - name: Save the cargo target dir (self-hosted runner, restic)
+        if: success() && runner.environment == 'self-hosted'
+        run: gha-cargo-cache save ci-ios-xcframework
+
+      - name: Empty the workspace (self-hosted runner)
+        # A self-hosted runner keeps the workspace after the job; the target dir
+        # is in the cache. devtools' claude/github-runners.md, "Cleanup and
+        # concurrent jobs".
+        if: always() && runner.environment == 'self-hosted'
+        run: |
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ||
+            echo "::warning::could not empty the workspace"
 
   # The Android .so, each ABI on a runner with its own CPU (build-android.sh
   # builds no other): clippy on the FFI for that target — the JNI surface in
@@ -76,24 +144,50 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, abi: arm64-v8a, target: aarch64-linux-android }
+          - { os: "${{ inputs.mac_runner }}", abi: arm64-v8a, target: aarch64-linux-android }
           - { os: ubuntu-latest, abi: x86_64, target: x86_64-linux-android }
     runs-on: ${{ matrix.os }}
-    # The NDK is the runner's own: its ANDROID_NDK_ROOT, which cargo-ndk and
-    # build-android.sh both read.
+    # The NDK is the runner's own. GitHub's runners name it in ANDROID_NDK_ROOT,
+    # which cargo-ndk and build-android.sh both read; a self-hosted Mac has
+    # Homebrew's and names none, so the Clippy step names it for cargo-ndk, as
+    # build-android.sh does for itself.
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           key: android-${{ matrix.abi }}
+      - name: Restore the cargo target dir (self-hosted runner, restic)
+        # GitHub's cache is unreliable on a self-hosted runner, and GitHub's
+        # runners cannot reach the LAN restic repository: devtools'
+        # claude/github-runners.md, "Build cache".
+        if: runner.environment == 'self-hosted'
+        run: gha-cargo-cache restore ci-android-${{ matrix.abi }}
       - name: Install cargo-ndk and the Rust target
         run: |
           cargo install cargo-ndk --locked
           rustup target add ${{ matrix.target }}
       - name: Clippy
-        run: cargo ndk -t ${{ matrix.abi }} --platform 34 clippy -p flextunnel-ffi --lib -- -D warnings
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -z "${ANDROID_NDK_ROOT:-}" ] && [ -d /opt/homebrew/share/android-ndk ]; then
+            export ANDROID_NDK_HOME=/opt/homebrew/share/android-ndk
+          fi
+          cargo ndk -t ${{ matrix.abi }} --platform 34 clippy -p flextunnel-ffi --lib -- -D warnings
       - name: Build (debug)
         run: ./build-android.sh debug
+
+      - name: Save the cargo target dir (self-hosted runner, restic)
+        if: success() && runner.environment == 'self-hosted'
+        run: gha-cargo-cache save ci-android-${{ matrix.abi }}
+
+      - name: Empty the workspace (self-hosted runner)
+        # A self-hosted runner keeps the workspace after the job; the target dir
+        # is in the cache. devtools' claude/github-runners.md, "Cleanup and
+        # concurrent jobs".
+        if: always() && runner.environment == 'self-hosted'
+        run: |
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ||
+            echo "::warning::could not empty the workspace"
 
   # The host clippy compiles flextunnel-desktop's Windows backend (tray +
   # keychain), which Linux CI never type-checks.
