@@ -1930,7 +1930,7 @@ dependencies = [
 
 [[package]]
 name = "flextunnel-cli"
-version = "0.0.133"
+version = "0.0.134"
 dependencies = [
  "anyhow",
  "clap",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "flextunnel-core"
-version = "0.0.133"
+version = "0.0.134"
 dependencies = [
  "anyhow",
  "askama",
@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "flextunnel-desktop"
-version = "0.0.133"
+version = "0.0.134"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "flextunnel-ffi"
-version = "0.0.133"
+version = "0.0.134"
 dependencies = [
  "android_logger",
  "flextunnel-core",
