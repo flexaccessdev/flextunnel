@@ -10,7 +10,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.0.133"
+version = "0.0.134"
 edition = "2024"
 description = "SOCKS5/HTTP proxy and port forwards over QUIC — split tunnel via iroh P2P"
 license = "MIT"
@@ -39,11 +39,11 @@ ipnetwork = "0.21"
 # key files, authorized-clients parsing) is its re-export of
 # flexaccess-keys, so keys are parsed, signed and verified with the version
 # the transcript uses. Key generation is the standalone `flexaccess-keys` CLI.
-flexaccess-iroh = { git = "https://github.com/flexaccessdev/flexaccess-iroh", tag = "v0.3.1", features = ["mdns", "relay-health"] }
+flexaccess-iroh = { git = "https://github.com/flexaccessdev/flexaccess-iroh", tag = "v0.4.0", features = ["mdns", "relay-health"] }
 # iroh's default features, with the aws-lc-rs TLS backend in place of ring (as
 # flexaccess-iroh requires: only aws-lc-rs has the ML-KEM-1024 key exchange).
 # Keeping ring out leaves rustls one process-default provider.
-iroh = { version = "1.6.0", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
+iroh = { version = "1.7.0", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
 libc = "0.2"
 log = "0.4"
 n0-future = "0.3"
@@ -85,7 +85,7 @@ block = { path = "vendor/block" }
 # has the sysctl). And it says which interfaces are layer-3 tunnels
 # (`Interface::is_tunnel`), for the iroh fork's direct-path exclusion.
 netwatch = { git = "https://github.com/flexaccessdev/net-tools.git", branch = "flextunnel-0.20.3" }
-# Forked from noq v1.6.0. Packs up to 32 datagrams into one GSO send where
+# Forked from noq v1.7.0. Packs up to 32 datagrams into one GSO send where
 # upstream stops at 10, releases the connection lock across each UDP send
 # (except on Windows), adds `UdpSocketState::send_connected` for the netwatch
 # fork's peer sockets on Apple platforms, stamps each received batch as it is
@@ -99,10 +99,10 @@ netwatch = { git = "https://github.com/flexaccessdev/net-tools.git", branch = "f
 # traversal leaves alone (`EndpointConfig::nat_traversal_skip`), which the iroh
 # fork's direct-path exclusion sets. All three crates come from the fork so the
 # graph holds a single `noq-udp`.
-noq = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.6.0" }
-noq-proto = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.6.0" }
-noq-udp = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.6.0" }
-# Forked from iroh v1.6.0. Keeps a transmit a UDP socket could not take, so noq
+noq = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.7.0" }
+noq-proto = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.7.0" }
+noq-udp = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunnel-1.7.0" }
+# Forked from iroh v1.7.0. Keeps a transmit a UDP socket could not take, so noq
 # retries it instead of counting a local discard as sent, and puts the noq
 # fork's receive window growth settings on the transport config builder. It
 # also keeps an endpoint off chosen direct paths (`Builder::exclude_direct_paths`):
@@ -111,8 +111,8 @@ noq-udp = { git = "https://github.com/flexaccessdev/noq.git", branch = "flextunn
 # kept off").
 # `iroh-base` comes from the fork with it: the mDNS address lookup depends on
 # that crate directly, and from crates.io its key types would not be iroh's.
-iroh = { git = "https://github.com/flexaccessdev/iroh.git", branch = "flextunnel-1.6.0" }
-iroh-base = { git = "https://github.com/flexaccessdev/iroh.git", branch = "flextunnel-1.6.0" }
+iroh = { git = "https://github.com/flexaccessdev/iroh.git", branch = "flextunnel-1.7.0" }
+iroh-base = { git = "https://github.com/flexaccessdev/iroh.git", branch = "flextunnel-1.7.0" }
 
 # Profiles are only honored in the workspace root manifest.
 [profile.release]
