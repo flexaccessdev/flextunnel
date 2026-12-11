@@ -1,5 +1,5 @@
 - strict no backward compatibility or legacy code path no matter what
-- run cargo clippy and test after rust code changes; a `cargo fmt` reformat alone runs neither
+- run cargo clippy and test after rust code changes; a `cargo fmt` reformat alone runs neither. On Linux that is `cargo clippy --workspace --exclude flextunnel-desktop --all-targets -- -D warnings` and `cargo test -p flextunnel-core -p flextunnel-cli`: `flextunnel-desktop` builds on macOS and Windows only, so a bare `--workspace` fails there.
 - to run the CI workflow's clippy + test steps on all three host platforms against the working tree, use `ci/all.sh` — see `docs/local-ci.md`. Worth doing before a release, or after touching platform-gated code (`flextunnel-desktop`'s macOS/Windows backends), which Linux-only checks never compile. If host is Linux, run linux ci on the same host.
 - after touching `flextunnel-ffi`'s unsafe code, run it under Miri: `scripts/miri.sh` on Linux and on macvm. For new unsafe there that stays off the network and needs no auth key (Miri cannot call aws-lc, which makes and reads them), add its test to `scripts/miri-tests.txt`.
 - Rust is kept as `cargo fmt` formats it under `rustfmt.toml`, and CI checks it.
