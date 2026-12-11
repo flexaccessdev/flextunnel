@@ -57,15 +57,6 @@ jobs:
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save ci-macos
 
-      - name: Empty the workspace (self-hosted runner)
-        # A self-hosted runner keeps the workspace after the job; the target dir
-        # is in the cache. devtools' claude/github-runners.md, "Cleanup and
-        # concurrent jobs".
-        if: always() && runner.environment == 'self-hosted'
-        run: |
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ||
-            echo "::warning::could not empty the workspace"
-
   # The tests in scripts/miri-tests.txt under Miri: the iOS FFI's unsafe, off
   # the network and without a key (Miri cannot call aws-lc). macOS is the
   # nearest host to the app's aarch64-apple-ios. The script installs its
@@ -95,15 +86,6 @@ jobs:
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save miri
 
-      - name: Empty the workspace (self-hosted runner)
-        # A self-hosted runner keeps the workspace after the job; the target dir
-        # is in the cache. devtools' claude/github-runners.md, "Cleanup and
-        # concurrent jobs".
-        if: always() && runner.environment == 'self-hosted'
-        run: |
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ||
-            echo "::warning::could not empty the workspace"
-
   # Verify-only mirror of the release workflow's build-ios job: build the iOS
   # device + Simulator xcframework slices (debug profile for speed). Nothing is
   # published; this exists to catch FFI breakage before a release.
@@ -125,15 +107,6 @@ jobs:
       - name: Save the cargo target dir (self-hosted runner, restic)
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save ci-ios-xcframework
-
-      - name: Empty the workspace (self-hosted runner)
-        # A self-hosted runner keeps the workspace after the job; the target dir
-        # is in the cache. devtools' claude/github-runners.md, "Cleanup and
-        # concurrent jobs".
-        if: always() && runner.environment == 'self-hosted'
-        run: |
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ||
-            echo "::warning::could not empty the workspace"
 
   # The Android .so, each ABI on a runner with its own CPU (build-android.sh
   # builds no other): clippy on the FFI for that target — the JNI surface in
@@ -179,15 +152,6 @@ jobs:
       - name: Save the cargo target dir (self-hosted runner, restic)
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save ci-android-${{ matrix.abi }}
-
-      - name: Empty the workspace (self-hosted runner)
-        # A self-hosted runner keeps the workspace after the job; the target dir
-        # is in the cache. devtools' claude/github-runners.md, "Cleanup and
-        # concurrent jobs".
-        if: always() && runner.environment == 'self-hosted'
-        run: |
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ||
-            echo "::warning::could not empty the workspace"
 
   # The host clippy compiles flextunnel-desktop's Windows backend (tray +
   # keychain), which Linux CI never type-checks.
