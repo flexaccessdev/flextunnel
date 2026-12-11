@@ -27,7 +27,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --workspace --exclude flextunnel-desktop --all-targets -- -D warnings
@@ -39,7 +39,7 @@ jobs:
   macos:
     runs-on: ${{ inputs.mac_runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
       - name: Restore the cargo target dir (self-hosted runner, restic)
@@ -68,7 +68,7 @@ jobs:
         os: [ubuntu-latest, "${{ inputs.mac_runner }}"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
         with:
@@ -92,7 +92,7 @@ jobs:
   verify-ios-xcframework:
     runs-on: ${{ inputs.mac_runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
       - name: Restore the cargo target dir (self-hosted runner, restic)
@@ -125,7 +125,7 @@ jobs:
     # Homebrew's and names none, so the Clippy step names it for cargo-ndk, as
     # build-android.sh does for itself.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
         with:
@@ -158,7 +158,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

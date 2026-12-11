@@ -27,7 +27,7 @@ jobs:
       is_prerelease: ${{ steps.tag.outputs.is_prerelease }}
       minor_version: ${{ steps.version.outputs.minor_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Extract version from Cargo.toml
         id: version
         run: |
@@ -112,7 +112,7 @@ jobs:
     container: quay.io/pypa/${{ matrix.image }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         run: |
@@ -146,12 +146,12 @@ jobs:
         run: |
           mv target/${{ matrix.target }}/release/flextunnel target/release/flextunnel-${{ matrix.suffix }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: flextunnel-${{ matrix.docker_arch }}
           path: target/release/flextunnel-${{ matrix.suffix }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.suffix }}
           path: target/release/flextunnel-${{ matrix.suffix }}
@@ -161,7 +161,7 @@ jobs:
     runs-on: ${{ inputs.mac_runner }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
         with:
@@ -205,12 +205,12 @@ jobs:
           ./build-macos-dmg.sh aarch64-apple-darwin
           mv dist/macos/flextunnel-desktop-macos-arm64.dmg target/release/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: target/release/flextunnel-macos-arm64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-desktop-macos-arm64
           path: target/release/flextunnel-desktop-macos-arm64.dmg
@@ -224,7 +224,7 @@ jobs:
     runs-on: ${{ inputs.mac_runner }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
 
@@ -250,7 +250,7 @@ jobs:
           cd dist/ios
           zip -r libflextunnel-ios.xcframework.zip libflextunnel.xcframework flextunnel.h
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-ios
           path: dist/ios/libflextunnel-ios.xcframework.zip
@@ -271,7 +271,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
         with:
@@ -292,7 +292,7 @@ jobs:
       - name: Build libflextunnel.so
         run: ./build-android.sh release
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: android-jnilibs-${{ matrix.abi }}
           path: dist/android/jniLibs
@@ -307,7 +307,7 @@ jobs:
     needs: build-android
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: android-jnilibs-*
           path: jniLibs
@@ -320,7 +320,7 @@ jobs:
           test -f jniLibs/x86_64/libflextunnel.so
           zip -r libflextunnel-android.zip jniLibs
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-android
           path: libflextunnel-android.zip
@@ -330,7 +330,7 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           # Shared with the standalone test workflow (test.yml).
@@ -355,12 +355,12 @@ jobs:
           cargo packager --release -p flextunnel-desktop --formats wix --target x86_64-pc-windows-msvc
           Move-Item target/x86_64-pc-windows-msvc/release/*.msi target/release/flextunnel-desktop-windows-amd64.msi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-amd64
           path: target/release/flextunnel-windows-amd64.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-desktop-windows-amd64
           path: target/release/flextunnel-desktop-windows-amd64.msi
@@ -369,7 +369,7 @@ jobs:
     needs: [setup, build-linux, build-macos, build-ios, package-android, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: artifacts
@@ -419,8 +419,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: flextunnel-${{ matrix.arch }}
           path: .
@@ -428,13 +428,13 @@ jobs:
         run: |
           mv flextunnel-${{ matrix.suffix }} flextunnel
           chmod +x flextunnel
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.build
@@ -450,7 +450,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
