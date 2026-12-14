@@ -5,9 +5,9 @@
 //! comes from the design system in [`crate::style`].
 
 use crate::app::{
-    App, ClientForm, DestinationForm, DestinationLive, DirectPathsForm, ForwardForm,
-    IdentityChoice, KeyChoice, KeyForm, LogFilter, Message, ProxyForm, Role, RoutesFetch,
-    Selection, ServerForm, ServerKeyChoice, StoreReset, format_duration,
+    self, App, ClientForm, Confirm, DestinationForm, DestinationLive, DirectPathsForm, ForwardForm,
+    IdentityChoice, KeyChoice, KeyForm, LogFilter, Message, Notice, NoticeKind, ProxyForm, Role,
+    RoutesFetch, Selection, ServerForm, ServerKeyChoice, StoreReset, format_duration,
 };
 use crate::config::{
     self, AuthKey, AuthorizedClient, Destination, DirectPathSettings, ServerConfig,
@@ -23,9 +23,9 @@ use flextunnel_core::proxy::{DestinationState, Route, RouteTable, reserved};
 use flextunnel_core::transport::paths::{ConnPathKind, ConnectionSnapshot, CustomRelayStatus};
 use iced::widget::{
     Column, button, center, checkbox, column, container, mouse_area, opaque, pick_list, row,
-    scrollable, space, stack, text, text_input, toggler,
+    scrollable, space, stack, text, text_input, toggler, tooltip,
 };
-use iced::{Center, Color, Element, Fill, Font};
+use iced::{Bottom, Center, Color, Element, Fill, Font};
 use std::net::SocketAddr;
 
 /// One destination's routing input: `(name, routed domains, routed CIDRs)`.
@@ -355,15 +355,9 @@ fn store_reset_modal<'a>(
             .color(RED)
         }),
         row![
-            space().width(Fill),
-            button(text("Quit").size(12))
-                .padding([5, 14])
-                .style(style::ghost)
-                .on_press(Message::StoreResetQuit),
-            button(text("Not now").size(12))
-                .padding([5, 14])
-                .style(style::ghost)
-                .on_press(Message::StoreResetLater(role)),
+            // The answer that deletes is not the one the eye lands on: it
+            // is marked as what it is, and the two that keep everything
+            // look like the buttons they are.
             button(
                 text(if failure.is_some() {
                     "Try again"
@@ -373,8 +367,17 @@ fn store_reset_modal<'a>(
                 .size(12)
             )
             .padding([5, 14])
-            .style(style::primary)
+            .style(style::outlined_danger)
             .on_press(Message::StoreResetContinue(role)),
+            space().width(Fill),
+            button(text("Quit").size(12))
+                .padding([5, 14])
+                .style(style::outlined)
+                .on_press(Message::StoreResetQuit),
+            button(text("Not now").size(12))
+                .padding([5, 14])
+                .style(style::primary)
+                .on_press(Message::StoreResetLater(role)),
         ]
         .spacing(8)
         .align_y(Center),
@@ -492,10 +495,13 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         row![
             section_label("DESTINATIONS"),
             space().width(Fill),
-            button(text("+").size(14).font(semibold()))
-                .padding([1, 9])
-                .style(style::tinted)
-                .on_press(Message::AddDestination),
+            hint(
+                button(text("+").size(14).font(semibold()))
+                    .padding([1, 9])
+                    .style(style::tinted)
+                    .on_press(Message::AddDestination),
+                "Add a destination",
+            ),
         ]
         .align_y(Center),
     );
@@ -507,7 +513,7 @@ fn sidebar(app: &App) -> Element<'_, Message> {
             container(
                 text("No destinations yet.")
                     .size(11)
-                    .style(style::faint_text),
+                    .style(style::note_text),
             )
             .padding([4, 10]),
         );
@@ -545,29 +551,35 @@ fn sidebar(app: &App) -> Element<'_, Message> {
     // Destinations and forwards, to move them to another computer.
     let exportable = !app.client.destinations.is_empty() || !app.client.forwards.is_empty();
     let io_row = row![
-        button(text("Export").size(11))
-            .padding([3, 10])
-            .style(style::ghost)
-            .on_press_maybe(exportable.then_some(Message::ExportClient)),
-        button(text("Import").size(11))
-            .padding([3, 10])
-            .style(style::ghost)
-            .on_press(Message::ImportClient),
+        hint(
+            button(text("Export…").size(11))
+                .padding([3, 10])
+                .style(style::ghost)
+                .on_press_maybe(exportable.then_some(Message::ExportClient)),
+            "Save the destinations and port forwards to a file, without keys or relay tokens",
+        ),
+        hint(
+            button(text("Import…").size(11))
+                .padding([3, 10])
+                .style(style::ghost)
+                .on_press(Message::ImportClient),
+            "Add the destinations and port forwards of an exported file",
+        ),
     ]
     .spacing(4);
 
-    let mut footer = column![keys_row, logs_row, io_row].spacing(6);
-    if let Some(notice) = &app.io_notice {
-        footer = footer.push(text(notice.as_str()).size(10).style(style::dim_text));
-    }
-    footer = footer.push(
+    let footer = column![
+        keys_row,
+        logs_row,
+        io_row,
         text(format!(
             "v{}",
             flextunnel_core::proxy::signaling::VERSION_WITH_PROTOCOL
         ))
         .size(10)
-        .style(style::faint_text),
-    );
+        .style(style::note_text),
+    ]
+    .spacing(6);
 
     container(column![scrollable(list).height(Fill).spacing(4), footer].spacing(10))
         .padding([14, 12])
@@ -626,7 +638,7 @@ fn sidebar_client_row(app: &App) -> Element<'_, Message> {
             text(client_row_status(app)).size(11).style(if running {
                 |_: &iced::Theme| iced::widget::text::Style { color: Some(GREEN) }
             } else {
-                style::faint_text
+                style::note_text
             }),
         ],
     ]
@@ -662,7 +674,7 @@ fn sidebar_destination_row<'a>(app: &'a App, destination: &'a Destination) -> El
             text(status).size(11).style(if color == GREEN {
                 |_: &iced::Theme| iced::widget::text::Style { color: Some(GREEN) }
             } else {
-                style::faint_text
+                style::note_text
             }),
         ],
     ]
@@ -717,7 +729,7 @@ fn sidebar_server_row<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a,
                 if snapshot.phase == ServerPhase::Running {
                     |_: &iced::Theme| iced::widget::text::Style { color: Some(GREEN) }
                 } else {
-                    style::faint_text
+                    style::note_text
                 }
             ),
         ],
@@ -771,10 +783,54 @@ fn detail_pane(app: &App) -> Element<'_, Message> {
                 },
             }
         };
-    container(content)
-        .padding(16)
+    // A full-pane form keeps its buttons at the bottom of the pane: the
+    // notice goes over what scrolls, not over them.
+    let lift = if form_open(app) && role.is_none_or(|role| !app.resets.locked(role)) {
+        FORM_FOOTER_HEIGHT
+    } else {
+        0.0
+    };
+    // The notice's layer comes and goes over a stack that is always there:
+    // a pane that became a stack's when a notice came up would be built
+    // anew, scrolled back to its top and with no field focused.
+    let mut layers = stack![container(content).padding(16).width(Fill).height(Fill)];
+    if let Some(notice) = &app.notice {
+        layers = layers.push(notice_bar(notice, lift));
+    }
+    layers.into()
+}
+
+/// The notice, as a layer over the bottom of the detail pane, `lift` above
+/// its edge: seen wherever the pane is scrolled to, and moving nothing under
+/// the cursor when it comes or goes. Its bar takes the clicks that land on
+/// it; around it they reach the pane.
+fn notice_bar(notice: &Notice, lift: f32) -> Element<'_, Message> {
+    let color = match notice.kind {
+        NoticeKind::Done => GREEN,
+        NoticeKind::Note => AMBER,
+        NoticeKind::Failed => RED,
+    };
+    let bar = container(
+        row![
+            dot(color, 8.0),
+            text(notice.text.as_str()).size(12).width(Fill),
+            button(text("Dismiss").size(11))
+                .padding([2, 8])
+                .style(style::ghost)
+                .on_press(Message::DismissNotice),
+        ]
+        .spacing(10)
+        .align_y(Center),
+    )
+    .padding([9, 12])
+    .max_width(520)
+    .style(style::toast(color));
+    container(opaque(bar))
+        .padding(iced::Padding::new(16.0).bottom(16.0 + lift))
         .width(Fill)
         .height(Fill)
+        .align_x(Center)
+        .align_y(Bottom)
         .into()
 }
 
@@ -901,9 +957,6 @@ fn client_detail(app: &App) -> Element<'_, Message> {
     hero = hero.push(switch);
 
     let mut col = column![hero].spacing(12);
-    if let Some(notice) = &app.notice {
-        col = col.push(text(notice.as_str()).size(12).style(style::dim_text));
-    }
     if let Some(error) = &snapshot.last_error {
         col = col.push(text(error.as_str()).size(12).color(RED));
     }
@@ -964,7 +1017,8 @@ fn client_detail(app: &App) -> Element<'_, Message> {
         );
     }
 
-    // PROXIES card (or its form)
+    // PROXIES card (or its form). An open form's Edit would start it over,
+    // dropping what was typed, so it is off meanwhile.
     col = col.push(
         row![
             section_label("PROXIES"),
@@ -972,7 +1026,7 @@ fn client_detail(app: &App) -> Element<'_, Message> {
             button(text("Edit").size(12))
                 .padding([3, 10])
                 .style(style::ghost)
-                .on_press(Message::EditProxies),
+                .on_press_maybe(app.proxy_form.is_none().then_some(Message::EditProxies)),
         ]
         .align_y(Center),
     );
@@ -1022,7 +1076,7 @@ fn client_detail(app: &App) -> Element<'_, Message> {
                  directly from this computer.",
             )
             .size(11)
-            .style(style::faint_text),
+            .style(style::note_text),
         );
     }
 
@@ -1034,7 +1088,9 @@ fn client_detail(app: &App) -> Element<'_, Message> {
             button(text("Edit").size(12))
                 .padding([3, 10])
                 .style(style::ghost)
-                .on_press(Message::EditDirectPaths),
+                .on_press_maybe(
+                    (app.direct_paths_form.is_none()).then_some(Message::EditDirectPaths)
+                ),
         ]
         .align_y(Center),
     );
@@ -1061,7 +1117,7 @@ fn client_detail(app: &App) -> Element<'_, Message> {
             button(text("+ Add").size(12).font(semibold()))
                 .padding([4, 12])
                 .style(style::tinted)
-                .on_press(Message::AddForward),
+                .on_press_maybe(app.forward_form.is_none().then_some(Message::AddForward)),
         ]
         .align_y(Center),
     );
@@ -1076,8 +1132,10 @@ fn client_detail(app: &App) -> Element<'_, Message> {
     }
 
     // Inline add/edit form — one at a time; an inline card fits the window
-    // better than a separate one.
-    if let Some(form) = &app.forward_form {
+    // better than a separate one. A new forward's leads the list; an edited
+    // one's stands where that forward's card was.
+    let editing = app.forward_form.as_ref().and_then(|form| form.editing_id());
+    if let Some(form) = app.forward_form.as_ref().filter(|form| !form.is_edit()) {
         col = col.push(forward_form_view(app, form));
     }
 
@@ -1095,7 +1153,10 @@ fn client_detail(app: &App) -> Element<'_, Message> {
         );
     } else {
         for forward in &client.forwards {
-            col = col.push(forward_card(app, forward));
+            col = col.push(match &app.forward_form {
+                Some(form) if editing == Some(forward.id.as_str()) => forward_form_view(app, form),
+                _ => forward_card(app, forward),
+            });
         }
         col = col.push(
             text(
@@ -1105,7 +1166,7 @@ fn client_detail(app: &App) -> Element<'_, Message> {
                  outside its tunnel set.",
             )
             .size(11)
-            .style(style::faint_text),
+            .style(style::note_text),
         );
     }
 
@@ -1122,6 +1183,7 @@ fn direct_paths_form_view(form: &DirectPathsForm) -> Element<'_, Message> {
         form,
         Message::ExcludeVpnPathsToggled,
         Message::ExcludeDirectPathsChanged,
+        Message::DirectPathsFormSave,
     ));
     col = col.push(
         text(
@@ -1130,7 +1192,7 @@ fn direct_paths_form_view(form: &DirectPathsForm) -> Element<'_, Message> {
              takes another direct path, or the relay when there is none.",
         )
         .size(11)
-        .style(style::faint_text),
+        .style(style::note_text),
     );
     if let Err(message) = &validated {
         col = col.push(text(message.clone()).size(12).color(AMBER));
@@ -1158,7 +1220,7 @@ fn direct_paths_form_view(form: &DirectPathsForm) -> Element<'_, Message> {
 fn proxy_form_view<'a>(app: &'a App, form: &'a ProxyForm) -> Element<'a, Message> {
     let mut socks = row![
         checkbox(form.socks_enabled)
-            .label("enable")
+            .label("Enabled")
             .text_size(13)
             .on_toggle(Message::SocksEnabledToggled)
             .style(style::check)
@@ -1167,11 +1229,15 @@ fn proxy_form_view<'a>(app: &'a App, form: &'a ProxyForm) -> Element<'a, Message
     .align_y(Center);
     if form.socks_enabled {
         socks = socks.push(text("port").size(12).style(style::dim_text));
-        socks = socks.push(input("", &form.socks_port, Message::SocksPortChanged).width(90));
+        socks = socks.push(
+            input("1–65535", &form.socks_port, Message::SocksPortChanged)
+                .on_submit(Message::ProxyFormSave)
+                .width(90),
+        );
     }
     let mut http = row![
         checkbox(form.http_enabled)
-            .label("enable")
+            .label("Enabled")
             .text_size(13)
             .on_toggle(Message::HttpEnabledToggled)
             .style(style::check)
@@ -1180,7 +1246,11 @@ fn proxy_form_view<'a>(app: &'a App, form: &'a ProxyForm) -> Element<'a, Message
     .align_y(Center);
     if form.http_enabled {
         http = http.push(text("port").size(12).style(style::dim_text));
-        http = http.push(input("", &form.http_port, Message::HttpPortChanged).width(90));
+        http = http.push(
+            input("1–65535", &form.http_port, Message::HttpPortChanged)
+                .on_submit(Message::ProxyFormSave)
+                .width(90),
+        );
     }
 
     let validated = form.validate(&app.client);
@@ -1225,11 +1295,15 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
         .font(semibold()),
         form_row(
             "Label",
-            input("optional", &form.label, Message::FormLabelChanged),
+            input("optional", &form.label, Message::FormLabelChanged)
+                .id(app::FIELD_FORWARD_LABEL)
+                .on_submit(Message::FormSave),
         ),
         form_row(
             "Local port",
-            input("", &form.local_port, Message::FormLocalPortChanged).width(90),
+            input("1–65535", &form.local_port, Message::FormLocalPortChanged)
+                .on_submit(Message::FormSave)
+                .width(90),
         ),
         form_row(
             "Remote host",
@@ -1237,7 +1311,8 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
                 "<name>.localhost.flextunnel.internal, or a route",
                 &form.remote_host,
                 Message::FormRemoteHostChanged,
-            ),
+            )
+            .on_submit(Message::FormSave),
         ),
     ]
     .spacing(10);
@@ -1284,7 +1359,9 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
     col = col.extend([
         form_row(
             "Remote port",
-            input("", &form.remote_port, Message::FormRemotePortChanged).width(90),
+            input("1–65535", &form.remote_port, Message::FormRemotePortChanged)
+                .on_submit(Message::FormSave)
+                .width(90),
         ),
         form_row(
             "Enabled",
@@ -1294,7 +1371,10 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
         ),
     ]);
 
-    if let Err(message) = &validated {
+    // Only nag once something was typed — a fresh form just opened.
+    if let Err(message) = &validated
+        && !form.is_blank()
+    {
         col = col.push(text(message.clone()).size(12).color(AMBER));
     }
     col = col.push(
@@ -1382,9 +1462,45 @@ fn forward_card<'a>(app: &'a App, forward: &'a PortForward) -> Element<'a, Messa
         title = title.push(text(applying).size(11).color(AMBER));
     }
 
+    let forward_id = forward.id.clone();
+    let controls = row![
+        button(text("Edit").size(12))
+            .padding([4, 10])
+            .style(style::ghost)
+            .on_press(Message::EditForward(forward.id.clone())),
+        button(
+            text(
+                if app.confirming(&Confirm::DeleteForward(forward.id.clone())) {
+                    "Click again to delete"
+                } else {
+                    "Delete…"
+                }
+            )
+            .size(12)
+        )
+        .padding([4, 10])
+        .style(style::ghost_danger)
+        .on_press(Message::DeleteForward(forward.id.clone())),
+        // Desired state, but not a plain checkbox: enabling attempts the
+        // setup now, and a setup failure snaps the switch back off (see
+        // disable_failed_forwards).
+        toggler(forward.enabled)
+            .on_toggle(move |enabled| Message::ToggleForward(forward_id.clone(), enabled))
+            .size(20)
+            .style(style::switch),
+    ]
+    .spacing(4)
+    .align_y(Center);
+
     let route = arrow_copy_row(forward.local_endpoint(), forward.remote_endpoint(), true);
 
-    let mut info = column![title, route].spacing(5).width(Fill);
+    // The controls share the name's line, and the route under it has the
+    // card's whole width: a destination's loopback name fits on one line.
+    // The name has what the controls leave, however long it is.
+    let header = row![title.width(Fill), controls]
+        .spacing(12)
+        .align_y(Center);
+    let mut info = column![header, route].spacing(5).width(Fill);
     // A live bind failure (before the switch snaps back off), then the
     // retained reason after the auto-disable, then per-connection errors.
     if let Some(ForwardState::Failed(reason)) = status.map(|s| &s.state) {
@@ -1399,28 +1515,7 @@ fn forward_card<'a>(app: &'a App, forward: &'a PortForward) -> Element<'a, Messa
         info = info.push(text(error).size(11).color(AMBER));
     }
 
-    let forward_id = forward.id.clone();
-    let controls = row![
-        button(text("Edit").size(12))
-            .padding([4, 10])
-            .style(style::ghost)
-            .on_press(Message::EditForward(forward.id.clone())),
-        button(text("Delete").size(12))
-            .padding([4, 10])
-            .style(style::ghost_danger)
-            .on_press(Message::DeleteForward(forward.id.clone())),
-        // Desired state, but not a plain checkbox: enabling attempts the
-        // setup now, and a setup failure snaps the switch back off (see
-        // disable_failed_forwards).
-        toggler(forward.enabled)
-            .on_toggle(move |enabled| Message::ToggleForward(forward_id.clone(), enabled))
-            .size(20)
-            .style(style::switch),
-    ]
-    .spacing(4)
-    .align_y(Center);
-
-    container(row![info, controls].spacing(12).align_y(Center))
+    container(info)
         .padding([12, 14])
         .width(Fill)
         .style(style::card)
@@ -1453,9 +1548,6 @@ fn destination_detail<'a>(app: &'a App, destination: &'a Destination) -> Element
     }
 
     let mut col = column![hero].spacing(12);
-    if let Some(notice) = &app.notice {
-        col = col.push(text(notice.as_str()).size(12).style(style::dim_text));
-    }
     match &live {
         DestinationLive::Stopped => {
             let why = if app.client.enabled {
@@ -1616,11 +1708,11 @@ fn destination_detail<'a>(app: &'a App, destination: &'a Destination) -> Element
              wins.",
         )
         .size(11)
-        .style(style::faint_text),
+        .style(style::note_text),
     );
 
     // Delete, tucked at the very bottom behind a two-click confirm.
-    let confirming = app.confirm_delete.as_deref() == Some(destination.id.as_str());
+    let confirming = app.confirming(&Confirm::DeleteDestination(destination.id.clone()));
     col = col.push(space().height(8));
     col = col.push(
         row![
@@ -1713,7 +1805,7 @@ fn routes_section<'a>(app: &'a App, destination: &'a Destination) -> Element<'a,
             (_, None) => None,
         };
         if let Some(message) = message {
-            col = col.push(text(message).size(11).style(style::faint_text));
+            col = col.push(text(message).size(11).style(style::note_text));
         }
     }
 
@@ -1758,7 +1850,11 @@ fn routes_section<'a>(app: &'a App, destination: &'a Destination) -> Element<'a,
 fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element<'a, Message> {
     let validated = form.validate(&app.client.destinations, &app.keys);
 
+    // The server, the key it lets in, what goes through it, how it is
+    // reached: each part needs only the ones above it — "Fetch from server"
+    // asks with the server's id, its key's fingerprint and the auth key.
     let mut card = column![
+        form_group("SERVER"),
         // The name this server goes by:
         // `<name>.localhost.flextunnel.internal:<port>` reaches the server's
         // own loopback.
@@ -1768,7 +1864,15 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
                 "one DNS label for this server, e.g. nas",
                 &form.name,
                 Message::DestinationNameChanged
-            ),
+            )
+            .id(app::FIELD_DESTINATION_NAME)
+            .on_submit(Message::DestinationFormSave),
+        ),
+        form_hint(
+            "The name is yours for this server, one DNS label unique among the destinations \
+             (letters, digits and hyphens): <name>.localhost.flextunnel.internal:<port> \
+             through the proxy, or as a forward's remote host, reaches that port on the \
+             server machine itself.",
         ),
         form_row(
             "Server node id",
@@ -1776,7 +1880,8 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
                 "the server's endpoint id",
                 &form.server_node_id,
                 Message::ServerNodeIdChanged
-            ),
+            )
+            .on_submit(Message::DestinationFormSave),
         ),
         form_row(
             "Server key",
@@ -1784,35 +1889,12 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
                 "SHA384:… — the key fingerprint the server shows",
                 &form.server_fingerprint,
                 Message::ServerFingerprintChanged
-            ),
+            )
+            .on_submit(Message::DestinationFormSave),
         ),
-        form_row(
-            "Routed domains",
-            input(
-                "comma-separated, optional — e.g. *.corp.example",
-                &form.routed_domains,
-                Message::DestinationRoutedDomainsChanged,
-            ),
-        ),
-        form_row(
-            "Routed CIDRs",
-            input(
-                "comma-separated, optional — e.g. 10.0.0.0/8",
-                &form.routed_cidrs,
-                Message::DestinationRoutedCidrsChanged,
-            ),
-        ),
-        routes_fetch_row(app, form),
+        form_group("AUTH KEY"),
     ]
     .spacing(10);
-    // Where these routes nest with another destination's — worth seeing
-    // before saving, above all after a fill from the server.
-    for line in form.overlaps(&app.client.destinations) {
-        card = card.push(form_row(
-            "",
-            text(line).size(11).style(style::dim_text).width(Fill),
-        ));
-    }
     if let Some(new_key) = &form.new_key {
         // The Keys pane's add-key form replaces the picker and public-key rows
         // while open, so the form shows exactly one key flow at a time: paste
@@ -1842,7 +1924,10 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
                         "pick a key"
                     })
                     .text_size(13)
-                    .width(240),
+                    .padding([6, 10])
+                    .width(240)
+                    .style(style::picker)
+                    .menu_style(style::picker_menu),
                 button(text("Add key…").size(12))
                     .padding([4, 10])
                     .style(style::outlined)
@@ -1866,13 +1951,51 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
         }
     }
     card = card.extend([
+        form_hint(
+            "Auth keys are shared — any number of destinations can pick the same one (manage \
+             them in the Keys pane). The server must authorize the key by its public key ID: \
+             on a flextunnel desktop server under Authorized clients, on a CLI server in its \
+             authorized-clients file.",
+        ),
+        form_group("ROUTES"),
+        form_row(
+            "Routed domains",
+            input(
+                "comma-separated, optional — e.g. *.corp.example",
+                &form.routed_domains,
+                Message::DestinationRoutedDomainsChanged,
+            )
+            .on_submit(Message::DestinationFormSave),
+        ),
+        form_row(
+            "Routed CIDRs",
+            input(
+                "comma-separated, optional — e.g. 10.0.0.0/8",
+                &form.routed_cidrs,
+                Message::DestinationRoutedCidrsChanged,
+            )
+            .on_submit(Message::DestinationFormSave),
+        ),
+        routes_fetch_row(app, form),
+    ]);
+    // Where these routes nest with another destination's — worth seeing
+    // before saving, above all after a fill from the server.
+    for line in form.overlaps(&app.client.destinations) {
+        card = card.push(form_row(
+            "",
+            text(line).size(11).style(style::dim_text).width(Fill),
+        ));
+    }
+    card = card.extend([
+        form_group("RELAYS"),
         form_row(
             "Relay URLs",
             input(
                 "comma-separated, optional — two or more for failover",
                 &form.relay_urls,
                 Message::RelayUrlsChanged,
-            ),
+            )
+            .on_submit(Message::DestinationFormSave),
         ),
         form_row(
             "Relay auth token",
@@ -1881,6 +2004,7 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
                 &form.relay_auth_token,
                 Message::RelayAuthTokenChanged,
             )
+            .on_submit(Message::DestinationFormSave)
             .secure(true),
         ),
     ]);
@@ -1891,30 +2015,26 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
         ));
     }
 
-    if let Err(message) = &validated {
-        card = card.push(text(message.clone()).size(12).color(AMBER));
-    }
-    let mut buttons = row![
-        button(text("Save").size(13).font(semibold()))
-            .padding([6, 16])
-            .style(style::primary)
-            // Not while the inline key form is open: its own Save comes first,
-            // or this one would close the form and drop the key being added.
-            .on_press_maybe(
-                (validated.is_ok() && form.new_key.is_none())
-                    .then_some(Message::DestinationFormSave),
-            ),
-        button(text("Cancel").size(13))
-            .padding([6, 16])
-            .style(style::outlined)
-            .on_press(Message::DestinationFormCancel),
-    ]
-    .spacing(8)
-    .align_y(Center);
-    if let Some(notice) = &app.notice {
-        buttons = buttons.push(text(notice.as_str()).size(12).style(style::dim_text));
-    }
-    card = card.push(buttons);
+    // Why Save is off, beside it: what the form still lacks — said only once
+    // something was entered, not to a fresh form just opened — or the key
+    // form above, whose own Save comes first.
+    let status = match &validated {
+        _ if form.new_key.is_some() => Some(
+            text("Save or cancel the key above first.")
+                .size(12)
+                .style(style::note_text),
+        ),
+        Err(message) if !form.is_blank() => Some(text(message.clone()).size(12).color(AMBER)),
+        _ => None,
+    };
+    let footer = form_footer(
+        "Save",
+        // Not while the inline key form is open: this Save would close the
+        // form and drop the key being added.
+        (validated.is_ok() && form.new_key.is_none()).then_some(Message::DestinationFormSave),
+        Message::DestinationFormCancel,
+        status,
+    );
 
     let col = column![
         section_label(if form.is_edit() {
@@ -1926,25 +2046,9 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
             .padding([12, 14])
             .width(Fill)
             .style(style::card),
-        text(
-            "The name is yours for this server, one DNS label unique among the destinations \
-              (letters, digits and hyphens): <name>.localhost.flextunnel.internal:<port> \
-              through the proxy, or as a forward's remote host, reaches that port on the \
-              server machine itself. Auth \
-              keys are shared — any number of destinations can pick the same one (manage \
-              them in the Keys pane). The server must authorize the key by its public key \
-              ID: on a flextunnel desktop server under Authorized clients, on a CLI server \
-              in its authorized-clients file."
-        )
-        .size(11)
-        .style(style::faint_text),
     ]
     .spacing(10);
-    // Scrolls: with the inline key form open the form outgrows a small window.
-    scrollable(col.padding([0, 4]))
-        .height(Fill)
-        .spacing(4)
-        .into()
+    pane_form(col, footer)
 }
 
 /// Under the routed fields: the button that fills them with what the server
@@ -1960,9 +2064,9 @@ fn routes_fetch_row<'a>(app: &'a App, form: &'a DestinationForm) -> Element<'a, 
         (RoutesFetch::Fetching(_), _) => text("Asking the server…").style(style::dim_text),
         (RoutesFetch::Filled(filled), _) => text(filled.as_str()).style(style::dim_text),
         (RoutesFetch::Failed(reason), _) => text(reason.as_str()).color(AMBER),
-        (RoutesFetch::Idle, Err(missing)) => text(missing.clone()).style(style::faint_text),
+        (RoutesFetch::Idle, Err(missing)) => text(missing.clone()).style(style::note_text),
         (RoutesFetch::Idle, Ok(())) => {
-            text("Fills the two fields above with what the server routes.").style(style::faint_text)
+            text("Fills the two fields above with what the server routes.").style(style::note_text)
         }
     };
     form_row(
@@ -2007,7 +2111,7 @@ fn server_welcome() -> Element<'static, Message> {
             "1",
             "An identity",
             "This computer gets a permanent endpoint id — the address clients enter when \
-             adding a connection. Its key is sealed in server.json under a master \
+             adding a destination. Its key is sealed in server.json under a master \
              key kept in the system keychain.",
         ),
         step(
@@ -2102,9 +2206,6 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
     hero = hero.push(switch);
 
     let mut col = column![hero].spacing(12);
-    if let Some(notice) = &app.notice {
-        col = col.push(text(notice.as_str()).size(12).style(style::dim_text));
-    }
     if let Some(error) = &snapshot.last_error {
         col = col.push(text(error.as_str()).size(12).color(RED));
     }
@@ -2160,10 +2261,15 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
                 format!("AUTHORIZED CLIENTS · {}", server.authorized_clients.len())
             }),
             space().width(Fill),
+            // Off while its form is open: it would start the form over.
             button(text("+ Authorize client").size(12).font(semibold()))
                 .padding([4, 12])
                 .style(style::tinted)
-                .on_press(Message::AuthorizeClient),
+                .on_press_maybe(
+                    app.client_form
+                        .is_none()
+                        .then_some(Message::AuthorizeClient)
+                ),
         ]
         .align_y(Center),
     );
@@ -2253,10 +2359,10 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
              client must list a route itself to send it to this server.",
         )
         .size(11)
-        .style(style::faint_text),
+        .style(style::note_text),
     );
 
-    let confirming = app.confirm_delete_server;
+    let confirming = app.confirming(&Confirm::DeleteServer);
     col = col.push(space().height(8));
     col = col.push(
         row![
@@ -2290,7 +2396,7 @@ fn authorized_client_row<'a>(
     running: bool,
     connected: bool,
 ) -> Element<'a, Message> {
-    let confirming = app.confirm_remove_client.as_deref() == Some(client.public_key_id.as_str());
+    let confirming = app.confirming(&Confirm::RemoveClient(client.public_key_id.clone()));
     let mut title = row![
         dot(if connected { GREEN } else { GRAY }, 8.0),
         text(client.name.as_str()).size(13).font(semibold()),
@@ -2303,7 +2409,7 @@ fn authorized_client_row<'a>(
         } else {
             text("not connected")
                 .size(11)
-                .style(style::faint_text)
+                .style(style::note_text)
                 .into()
         });
     }
@@ -2317,7 +2423,7 @@ fn authorized_client_row<'a>(
         title = title.push(
             text(format!("my key \"{}\"", key.name))
                 .size(11)
-                .style(style::faint_text),
+                .style(style::note_text),
         );
     }
     row![
@@ -2361,11 +2467,14 @@ fn client_form_view<'a>(server: &'a ServerConfig, form: &'a ClientForm) -> Eleme
                 "mldsa87-id:…",
                 &form.public_key_id,
                 Message::ClientPublicKeyIdChanged
-            ),
+            )
+            .id(app::FIELD_CLIENT_KEY_ID)
+            .on_submit(Message::ClientFormSave),
         ),
         form_row(
             "Name",
             input("e.g. alice laptop", &form.name, Message::ClientNameChanged)
+                .on_submit(Message::ClientFormSave)
         ),
     ]
     .spacing(10);
@@ -2376,7 +2485,7 @@ fn client_form_view<'a>(server: &'a ServerConfig, form: &'a ClientForm) -> Eleme
              prints it, and a line of an authorized-clients file can be pasted as is.",
         )
         .size(11)
-        .style(style::faint_text),
+        .style(style::note_text),
     );
     // Only nag once something was typed — a fresh form just opened.
     if let Err(message) = &validated
@@ -2413,12 +2522,12 @@ fn endpoint_card<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
         endpoint_field(&server.endpoint_id),
         text(
             "Share this with your clients: they enter it as the server node id when \
-             adding a connection. It is public — the identity key behind it is sealed in \
+             adding a destination. It is public — the identity key behind it is sealed in \
              server.json under a master key kept in the system keychain, and never \
              shown.",
         )
         .size(11)
-        .style(style::faint_text),
+        .style(style::note_text),
     ]
     .spacing(10);
     if let Some(identity) = &app.identity_form {
@@ -2462,7 +2571,7 @@ fn endpoint_card<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
         );
         return col.into();
     }
-    let exporting = app.confirm_export_server_secret;
+    let exporting = app.confirming(&Confirm::ExportServerSecret);
     col = col.push(
         row![
             button(text("Replace identity…").size(12))
@@ -2497,12 +2606,12 @@ fn server_key_card<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Me
         col = col.push(
             text(
                 "Share this with your clients too: they enter it as the server key when \
-                 adding a connection, and connect only to a server that proves the key \
+                 adding a destination, and connect only to a server that proves the key \
                  behind it. It is public — the key is sealed in server.json like the \
                  identity key, and never shown.",
             )
             .size(11)
-            .style(style::faint_text),
+            .style(style::note_text),
         );
     }
     if let Some(key) = &app.server_key_form {
@@ -2554,7 +2663,7 @@ fn server_key_card<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Me
         );
         return col.into();
     }
-    let exporting = app.confirm_export_server_auth_secret;
+    let exporting = app.confirming(&Confirm::ExportServerAuthSecret);
     col = col.push(
         row![
             button(text("Replace key…").size(12))
@@ -2846,46 +2955,46 @@ fn identity_form_view<'a>(
 
 fn server_form_view<'a>(app: &'a App, form: &'a ServerForm) -> Element<'a, Message> {
     // Setup or settings, by whether the server has an identity yet.
-    let (label, card, note) = match &form.identity {
+    let (label, card, note, footer) = match &form.identity {
         Some(identity) => (
             "SET UP SERVER",
-            server_setup_card(app, identity),
-            "The identity is the server's permanent address: clients connect to its \
-             endpoint id. Next you authorize the clients; the tunnel set and relays \
-             can be changed any time.",
+            server_setup_card(identity),
+            Some(
+                "The identity is the server's permanent address: clients connect to its \
+                 endpoint id. Next you authorize the clients; the tunnel set and relays \
+                 can be changed any time.",
+            ),
+            form_footer(
+                "Create server",
+                (identity.resolve().is_ok()).then_some(Message::ServerFormSave),
+                Message::ServerFormCancel,
+                None,
+            ),
         ),
-        None => (
-            "TUNNEL SET & RELAYS",
-            server_settings_card(app, form),
-            "The tunnel set decides what else clients may reach through this server; \
-             both lists are optional, since this machine's localhost (at \
-             <name>.localhost.flextunnel.internal, <name> being the client's name for \
-             this server) and its status page (http://flextunnel.internal/servers/<name>/, \
-             through a proxy the client has enabled) are always reachable. A client must list a route itself to send it here. Clients \
-             are authorized on the server pane.",
-        ),
+        // The settings form's notes stand by the fields they explain.
+        None => {
+            let (card, footer) = server_settings_card(app, form);
+            ("TUNNEL SET & RELAYS", card, None, footer)
+        }
     };
-    scrollable(
-        column![
-            section_label(label),
-            container(card)
-                .padding([12, 14])
-                .width(Fill)
-                .style(style::card),
-            text(note).size(11).style(style::faint_text),
-        ]
-        .spacing(10)
-        .padding([0, 4]),
-    )
-    .height(Fill)
-    .spacing(4)
-    .into()
+    let mut col = column![
+        section_label(label),
+        container(card)
+            .padding([12, 14])
+            .width(Fill)
+            .style(style::card),
+    ]
+    .spacing(10);
+    if let Some(note) = note {
+        col = col.push(text(note).size(11).style(style::note_text));
+    }
+    pane_form(col, footer)
 }
 
 /// Setup: the identity alone — a new one, or one imported to move a server
-/// here — then Create server.
-fn server_setup_card<'a>(app: &'a App, identity: &'a IdentityChoice) -> Element<'a, Message> {
-    let mut card = column![
+/// here. Create server is in the form's footer.
+fn server_setup_card<'a>(identity: &'a IdentityChoice) -> Element<'a, Message> {
+    let card = column![
         identity_picker(
             identity,
             Message::ServerImportToggled,
@@ -2904,45 +3013,29 @@ fn server_setup_card<'a>(app: &'a App, identity: &'a IdentityChoice) -> Element<
              in the system keychain."
         })
         .size(11)
-        .style(style::faint_text),
+        .style(style::note_text),
     ]
     .spacing(10);
-    let mut buttons = row![
-        button(text("Create server").size(13).font(semibold()))
-            .padding([6, 16])
-            .style(style::primary)
-            .on_press_maybe(
-                identity
-                    .resolve()
-                    .is_ok()
-                    .then_some(Message::ServerFormSave)
-            ),
-        button(text("Cancel").size(13))
-            .padding([6, 16])
-            .style(style::outlined)
-            .on_press(Message::ServerFormCancel),
-    ]
-    .spacing(8)
-    .align_y(Center);
-    if let Some(notice) = &app.notice {
-        buttons = buttons.push(text(notice.as_str()).size(12).style(style::dim_text));
-    }
-    card = card.push(buttons);
     card.into()
 }
 
-/// The existing server's tunnel set and relays.
-fn server_settings_card<'a>(app: &'a App, form: &'a ServerForm) -> Element<'a, Message> {
+/// The existing server's tunnel set, relays and direct paths, and the form's
+/// footer: Save, with what stands in its way or what it will do.
+fn server_settings_card<'a>(
+    app: &'a App,
+    form: &'a ServerForm,
+) -> (Element<'a, Message>, Element<'a, Message>) {
     let validated = form.validate(app.server.as_ref());
-    let mut card = column![].spacing(10);
-    card = card.extend([
+    let mut card = column![
+        form_group("TUNNEL SET"),
         form_row(
             "Routed domains",
             input(
                 "optional, comma-separated, e.g. *.internal — * for all",
                 &form.routed_domains,
                 Message::ServerRoutedDomainsChanged,
-            ),
+            )
+            .on_submit(Message::ServerFormSave),
         ),
         form_row(
             "Routed CIDRs",
@@ -2950,15 +3043,27 @@ fn server_settings_card<'a>(app: &'a App, form: &'a ServerForm) -> Element<'a, M
                 "optional, comma-separated, e.g. 10.0.0.0/8 — 0.0.0.0/0, ::/0 for all",
                 &form.routed_cidrs,
                 Message::ServerRoutedCidrsChanged,
-            ),
+            )
+            .on_submit(Message::ServerFormSave),
         ),
+        form_hint(
+            "The tunnel set decides what else clients may reach through this server; \
+             both lists are optional, since this machine's localhost (at \
+             <name>.localhost.flextunnel.internal, <name> being the client's name for \
+             this server) and its status page (http://flextunnel.internal/servers/<name>/, \
+             through a proxy the client has enabled) are always reachable. A client must \
+             list a route itself to send it here. Clients are authorized on the server \
+             pane.",
+        ),
+        form_group("RELAYS"),
         form_row(
             "Relay URLs",
             input(
                 "comma-separated, optional",
                 &form.relay_urls,
                 Message::ServerRelayUrlsChanged,
-            ),
+            )
+            .on_submit(Message::ServerFormSave),
         ),
         form_row(
             "Relay auth token",
@@ -2967,40 +3072,47 @@ fn server_settings_card<'a>(app: &'a App, form: &'a ServerForm) -> Element<'a, M
                 &form.relay_auth_token,
                 Message::ServerRelayAuthTokenChanged,
             )
+            .on_submit(Message::ServerFormSave)
             .secure(true),
         ),
-    ]);
+    ]
+    .spacing(10);
     if crate::app::names_relays(&form.relay_urls) {
         card = card.push(quic_addr_discovery_row(
             form.relay_quic_addr_discovery,
             Message::ServerRelayQuicAddrDiscoveryToggled,
         ));
     }
+    card = card.push(form_group("DIRECT PATHS"));
     card = card.extend(direct_paths_rows(
         &form.direct_paths,
         Message::ServerExcludeVpnPathsToggled,
         Message::ServerExcludeDirectPathsChanged,
+        Message::ServerFormSave,
     ));
-    if let Err(message) = &validated {
-        card = card.push(text(message.clone()).size(12).color(AMBER));
-    }
-    let mut buttons = row![
-        button(text("Save").size(13).font(semibold()))
-            .padding([6, 16])
-            .style(style::primary)
-            .on_press_maybe(validated.is_ok().then_some(Message::ServerFormSave)),
-        button(text("Cancel").size(13))
-            .padding([6, 16])
-            .style(style::outlined)
-            .on_press(Message::ServerFormCancel),
-    ]
-    .spacing(8)
-    .align_y(Center);
-    if let Some(notice) = &app.notice {
-        buttons = buttons.push(text(notice.as_str()).size(12).style(style::dim_text));
-    }
-    card = card.push(buttons);
-    card.into()
+    let status = match &validated {
+        Err(message) => Some(text(message.clone()).size(12).color(AMBER)),
+        // Said before the save, not after it: a running server takes its
+        // settings only at start.
+        Ok(server) => {
+            let up = matches!(
+                app.server_snapshot.phase,
+                ServerPhase::Starting | ServerPhase::Running
+            );
+            (up && app.server.as_ref() != Some(server)).then(|| {
+                text("Saving restarts the server: its clients reconnect.")
+                    .size(12)
+                    .style(style::note_text)
+            })
+        }
+    };
+    let footer = form_footer(
+        "Save",
+        validated.is_ok().then_some(Message::ServerFormSave),
+        Message::ServerFormCancel,
+        status,
+    );
+    (card.into(), footer)
 }
 
 // ---------------------------------------------------------------------------
@@ -3014,18 +3126,18 @@ fn keys_pane(app: &App) -> Element<'_, Message> {
             format!("AUTH KEYS · {}", app.keys.len())
         }),
         space().width(Fill),
+        // Off while a key's form is open: it would start the form over.
         button(text("+ Add key").size(12).font(semibold()))
             .padding([4, 12])
             .style(style::tinted)
-            .on_press(Message::AddKey),
+            .on_press_maybe(app.key_form.is_none().then_some(Message::AddKey)),
     ]
     .align_y(Center);
 
     let mut col = column![header].spacing(12);
-    if let Some(notice) = &app.notice {
-        col = col.push(text(notice.as_str()).size(12).style(style::dim_text));
-    }
-    if let Some(form) = &app.key_form {
+    // A new key's form leads the list; an edited key's stands where that
+    // key's card was.
+    if let Some(form) = app.key_form.as_ref().filter(|form| !form.is_edit()) {
         col = col.push(key_form_view(app, form));
     }
 
@@ -3046,13 +3158,10 @@ fn keys_pane(app: &App) -> Element<'_, Message> {
         );
     }
     for key in &app.keys {
-        // The edited key is represented by the open form above, not its card.
-        if let Some(form) = &app.key_form
-            && form.editing_id() == Some(key.id.as_str())
-        {
-            continue;
-        }
-        col = col.push(key_card(app, key));
+        col = col.push(match &app.key_form {
+            Some(form) if form.editing_id() == Some(key.id.as_str()) => key_form_view(app, form),
+            _ => key_card(app, key),
+        });
     }
     col = col.push(
         text(
@@ -3061,7 +3170,7 @@ fn keys_pane(app: &App) -> Element<'_, Message> {
               a key connects to must authorize it.",
         )
         .size(11)
-        .style(style::faint_text),
+        .style(style::note_text),
     );
 
     scrollable(col.padding([0, 4]))
@@ -3078,8 +3187,8 @@ fn key_card<'a>(app: &'a App, key: &'a AuthKey) -> Element<'a, Message> {
         .filter(|d| d.auth_key_id == key.id)
         .map(|d| d.name.as_str())
         .collect();
-    let confirming = app.confirm_delete_key.as_deref() == Some(key.id.as_str());
-    let exporting = app.confirm_export_key.as_deref() == Some(key.id.as_str());
+    let confirming = app.confirming(&Confirm::DeleteKey(key.id.clone()));
+    let exporting = app.confirming(&Confirm::ExportKey(key.id.clone()));
 
     let header = row![
         text(key.name.as_str()).size(14).font(semibold()),
@@ -3139,7 +3248,7 @@ fn key_card<'a>(app: &'a App, key: &'a AuthKey) -> Element<'a, Message> {
             format!("Used by: {}", users.join(", "))
         })
         .size(11)
-        .style(style::faint_text),
+        .style(style::note_text),
     );
 
     container(card)
@@ -3157,6 +3266,7 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
     // authorized-clients file).
     let secret = row![
         input("mldsa87-sec:…", &form.secret, Message::KeySecretChanged)
+            .on_submit(Message::KeyFormSave)
             .secure(true)
             .width(240),
         button(text("Generate").size(12))
@@ -3178,6 +3288,8 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
         form_row(
             "Name",
             input("e.g. work laptop", &form.name, Message::KeyNameChanged)
+                .id(app::FIELD_KEY_NAME)
+                .on_submit(Message::KeyFormSave)
         ),
         form_row("Secret key", secret),
     ]
@@ -3193,7 +3305,7 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
                  a new one.",
             )
             .size(11)
-            .style(style::faint_text)
+            .style(style::note_text)
             .width(Fill),
         ));
     }
@@ -3223,6 +3335,26 @@ fn key_form_view<'a>(app: &'a App, form: &'a KeyForm) -> Element<'a, Message> {
         && !(form.name.is_empty() && form.secret.is_empty())
     {
         col = col.push(text(message.clone()).size(12).color(AMBER));
+    }
+    // An edit that puts another secret under the key's name — a paste, or
+    // Generate — makes it another key, which no server knows yet.
+    let saved = (form.editing_id()).and_then(|id| config::find_key(&app.keys, id));
+    if let (Some(saved), Ok(key)) = (saved, &validated)
+        && key.public_key_id != saved.public_key_id
+    {
+        col = col.push(
+            container(
+                text(
+                    "This is another key than the one saved: its public key ID changes. \
+                     Every server this key connects to must authorize the new ID; until \
+                     then they refuse it.",
+                )
+                .size(12),
+            )
+            .padding([9, 12])
+            .width(Fill)
+            .style(style::banner(AMBER)),
+        );
     }
     col = col.push(
         row![
@@ -3323,6 +3455,21 @@ fn info_row(label: &'static str, value: String, copy: Option<String>) -> Element
     r.into()
 }
 
+/// What a control with a terse label does, shown beside it while the pointer
+/// rests on it.
+fn hint<'a>(content: impl Into<Element<'a, Message>>, says: &'static str) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(says).size(11))
+            .padding([5, 9])
+            .max_width(260)
+            .style(style::tooltip),
+        tooltip::Position::Top,
+    )
+    .gap(4)
+    .into()
+}
+
 /// Small quiet "Copy" button feeding `Message::CopyText` — iced `text` isn't
 /// selectable, so this is the only way to lift a value out of the UI.
 fn copy_button(value: String) -> Element<'static, Message> {
@@ -3346,11 +3493,22 @@ fn arrow_copy_row<'a>(left: String, right: String, dim: bool) -> Element<'a, Mes
             t.into()
         }
     };
+    // The right side takes the room that is left and wraps in it, so that a
+    // long one (a destination's loopback name) never pushes its own Copy
+    // button out of the row.
+    let mut right_cell = text(right.clone())
+        .size(12)
+        .font(Font::MONOSPACE)
+        .wrapping(iced::widget::text::Wrapping::Glyph)
+        .width(Fill);
+    if dim {
+        right_cell = right_cell.style(style::dim_text);
+    }
     row![
         cell(left.clone()),
         copy_button(left),
         cell("→".into()),
-        cell(right.clone()),
+        right_cell,
         copy_button(right),
     ]
     .spacing(8)
@@ -3437,6 +3595,7 @@ fn direct_paths_rows<'a>(
     form: &'a DirectPathsForm,
     on_toggle: fn(bool) -> Message,
     on_networks: fn(String) -> Message,
+    on_submit: Message,
 ) -> [Element<'a, Message>; 2] {
     [
         form_row(
@@ -3457,7 +3616,8 @@ fn direct_paths_rows<'a>(
                 "optional networks to keep off too, e.g. 10.147.0.0/16 for ZeroTier",
                 &form.exclude_direct_paths,
                 on_networks,
-            ),
+            )
+            .on_submit(on_submit),
         ),
     ]
 }
@@ -3480,6 +3640,64 @@ fn quic_addr_discovery_row<'a>(
             .on_toggle(on_toggle)
             .style(style::check),
     )
+}
+
+/// How tall a full-pane form's footer is, with the gap over it: the notice is
+/// drawn that much higher while one is open, clear of its buttons.
+const FORM_FOOTER_HEIGHT: f32 = 44.0;
+
+/// A form that takes the whole detail pane: its fields scroll, and its
+/// footer stays under them — Save is in reach however long the form is and
+/// however small the window.
+fn pane_form<'a>(
+    fields: Column<'a, Message>,
+    footer: Element<'a, Message>,
+) -> Element<'a, Message> {
+    column![
+        scrollable(fields.padding([0, 4])).height(Fill).spacing(4),
+        container(footer)
+            .height(FORM_FOOTER_HEIGHT)
+            .padding([0, 4])
+            .align_y(Bottom),
+    ]
+    .into()
+}
+
+/// A full-pane form's footer: its save button — off while `save` is `None`
+/// — and Cancel, then `status`: why the save is off, or what it will do.
+fn form_footer<'a>(
+    save_label: &'static str,
+    save: Option<Message>,
+    cancel: Message,
+    status: Option<iced::widget::Text<'a>>,
+) -> Element<'a, Message> {
+    let mut footer = row![
+        button(text(save_label).size(13).font(semibold()))
+            .padding([6, 16])
+            .style(style::primary)
+            .on_press_maybe(save),
+        button(text("Cancel").size(13))
+            .padding([6, 16])
+            .style(style::outlined)
+            .on_press(cancel),
+    ]
+    .spacing(8)
+    .align_y(Center);
+    if let Some(status) = status {
+        footer = footer.push(status.width(Fill));
+    }
+    footer.into()
+}
+
+/// A caption over a group of a form's rows, in forms long enough to need
+/// their parts told apart.
+fn form_group<'a>(label: &'static str) -> Element<'a, Message> {
+    container(section_label(label)).padding([4, 0]).into()
+}
+
+/// A note under the row it explains, in line with the fields.
+fn form_hint<'a>(hint: &'static str) -> Element<'a, Message> {
+    form_row("", text(hint).size(11).style(style::note_text).width(Fill))
 }
 
 fn form_row<'a>(

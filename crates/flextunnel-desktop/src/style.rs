@@ -26,7 +26,10 @@ pub struct Tokens {
     pub text: Color,
     /// Secondary text: labels, routes, metadata.
     pub dim: Color,
-    /// Tertiary text: placeholders, footnotes.
+    /// Tertiary text that is there to be read: footnotes, hints, a row's
+    /// state. At least 4.5:1 on the window background and on a card.
+    pub note: Color,
+    /// What is not there to be read: placeholders, disabled controls.
     pub faint: Color,
     pub accent: Color,
     /// Text on accent-filled surfaces.
@@ -49,6 +52,7 @@ const DARK: Tokens = Tokens {
     border: rgb(0x2A3038),
     text: rgb(0xE8EAED),
     dim: rgb(0x9AA3AF),
+    note: rgb(0x808998),
     faint: rgb(0x687180),
     accent: rgb(0x6D70F6),
     on_accent: Color::WHITE,
@@ -61,6 +65,7 @@ const LIGHT: Tokens = Tokens {
     border: rgb(0xE0E3E8),
     text: rgb(0x20242C),
     dim: rgb(0x5B6470),
+    note: rgb(0x687080),
     faint: rgb(0x98A0AC),
     accent: rgb(0x4F46E5),
     on_accent: Color::WHITE,
@@ -150,6 +155,25 @@ pub fn ghost_danger(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Outlined destructive button: an answer that deletes, next to ones that do
+/// not (the store reset warning's Start fresh).
+pub fn outlined_danger(theme: &Theme, status: button::Status) -> button::Style {
+    let t = tokens(theme);
+    let mut style = match status {
+        button::Status::Active => plain(Some(t.surface), RED, 8.0),
+        button::Status::Hovered | button::Status::Pressed => {
+            plain(Some(mix(t.surface, RED, 0.14)), RED, 8.0)
+        }
+        button::Status::Disabled => plain(Some(t.surface), RED.scale_alpha(0.4), 8.0),
+    };
+    style.border = Border {
+        color: RED.scale_alpha(0.55),
+        width: 1.0,
+        radius: 8.0.into(),
+    };
+    style
+}
+
 /// Outlined neutral button (Disconnect, Cancel).
 pub fn outlined(theme: &Theme, status: button::Status) -> button::Style {
     let t = tokens(theme);
@@ -237,6 +261,54 @@ pub fn banner(color: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// The notice drawn over the bottom of the detail pane: opaque, since it
+/// covers what is under it, with a hairline and a wash of its kind's hue.
+pub fn toast(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let t = tokens(theme);
+        container::Style {
+            background: Some(mix(t.surface_hi, color, 0.1).into()),
+            text_color: Some(t.text),
+            border: Border {
+                color: mix(t.border, color, 0.55),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::BLACK.scale_alpha(if theme.extended_palette().is_dark {
+                    0.45
+                } else {
+                    0.18
+                }),
+                offset: Vector::new(0.0, 3.0),
+                blur_radius: 12.0,
+            },
+            ..container::Style::default()
+        }
+    }
+}
+
+/// What a control does, shown beside it on hover: opaque, over whatever is
+/// under it.
+pub fn tooltip(theme: &Theme) -> container::Style {
+    let t = tokens(theme);
+    container::Style {
+        background: Some(t.surface_hi.into()),
+        text_color: Some(t.text),
+        border: Border {
+            color: t.border,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::BLACK.scale_alpha(0.25),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 6.0,
+        },
+        ..container::Style::default()
+    }
+}
+
 /// A numbered step's round badge: the number in accent on an accent tint.
 pub fn step(theme: &Theme) -> container::Style {
     let accent = tokens(theme).accent;
@@ -274,7 +346,7 @@ pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     }
 }
 
-/// Dropdown field (the Logs pane's filter), matching `input`.
+/// Dropdown field (the Logs pane's filter, a form's picker), matching `input`.
 pub fn picker(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
     let t = tokens(theme);
     let open = matches!(status, pick_list::Status::Opened { .. });
@@ -367,9 +439,9 @@ pub fn dim_text(theme: &Theme) -> iced::widget::text::Style {
     }
 }
 
-/// Tertiary text: section labels, footnotes.
-pub fn faint_text(theme: &Theme) -> iced::widget::text::Style {
+/// Tertiary text: footnotes, hints, a row's state.
+pub fn note_text(theme: &Theme) -> iced::widget::text::Style {
     iced::widget::text::Style {
-        color: Some(tokens(theme).faint),
+        color: Some(tokens(theme).note),
     }
 }
