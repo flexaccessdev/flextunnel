@@ -10,11 +10,16 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::instance;
 use crate::ipc::{DestState, IpcClient, Request, Response, StatusSnapshot, WireConnSnapshot};
 use crate::tui;
+
+/// Most conn-path requests in flight at once, each on its own socket.
+const MAX_CONN_PATH_ASKS: usize = 8;
 
 /// A running client's status and the connections of its connected
 /// destinations, keyed by destination name.
@@ -76,10 +81,11 @@ pub fn run(config_path: Option<PathBuf>, name: Option<String>, json: bool) -> Re
 }
 
 /// The status snapshot, then the connection of each destination it shows
-/// connected. Each of those is asked for on its own connection, all at once:
-/// the session answers each after probing that destination's custom relays,
-/// which can take a few seconds, so the wait is one probe rather than one per
-/// destination.
+/// connected. Each of those is asked for on its own connection, up to
+/// [`MAX_CONN_PATH_ASKS`] at once: the session answers each after probing that
+/// destination's custom relays, which can take a few seconds, so the wait is
+/// one probe per batch rather than one per destination, with no more sockets
+/// open than the batch.
 ///
 /// A destination that disconnected between the two answers has no paths left;
 /// it gets no `connections` entry, rather than one saying it is not connected
@@ -90,13 +96,16 @@ async fn fetch(name: &str, mut client: IpcClient) -> Result<Report> {
         Response::Error { message } => bail!("{message}"),
         other => bail!("unexpected response to a status request: {other:?}"),
     };
+    let permits = Arc::new(Semaphore::new(MAX_CONN_PATH_ASKS));
     let mut asks = JoinSet::new();
     for d in &snapshot.destinations {
         if d.state != DestState::Connected {
             continue;
         }
         let (instance, destination) = (name.to_string(), d.name.clone());
+        let permits = Arc::clone(&permits);
         asks.spawn(async move {
+            let _permit = permits.acquire_owned().await?;
             let Some(mut client) = IpcClient::connect(&instance).await? else {
                 bail!("The client stopped while its status was read");
             };
