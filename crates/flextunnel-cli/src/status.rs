@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use tokio::task::JoinSet;
 
 use crate::instance;
 use crate::ipc::{DestState, IpcClient, Request, Response, StatusSnapshot, WireConnSnapshot};
@@ -24,7 +25,7 @@ pub struct Report {
 
 /// The `--json` document of a running client: `"state": "running"`, the
 /// status snapshot's fields, and `connections` (only connected destinations
-/// have an entry).
+/// have an entry; see [`fetch`]).
 #[derive(Serialize)]
 struct JsonReport<'a> {
     state: &'static str,
@@ -48,7 +49,7 @@ pub fn run(config_path: Option<PathBuf>, name: Option<String>, json: bool) -> Re
         .build()?;
     let report = rt.block_on(async {
         match IpcClient::connect(&located.name).await? {
-            Some(client) => fetch(client).await.map(Some),
+            Some(client) => fetch(&located.name, client).await.map(Some),
             None => Ok(None),
         }
     })?;
@@ -75,27 +76,46 @@ pub fn run(config_path: Option<PathBuf>, name: Option<String>, json: bool) -> Re
 }
 
 /// The status snapshot, then the connection of each destination it shows
-/// connected.
-async fn fetch(mut client: IpcClient) -> Result<Report> {
+/// connected. Each of those is asked for on its own connection, all at once:
+/// the session answers each after probing that destination's custom relays,
+/// which can take a few seconds, so the wait is one probe rather than one per
+/// destination.
+///
+/// A destination that disconnected between the two answers has no paths left;
+/// it gets no `connections` entry, rather than one saying it is not connected
+/// next to a state that says it is.
+async fn fetch(name: &str, mut client: IpcClient) -> Result<Report> {
     let snapshot = match client.request(&Request::Status).await? {
         Response::Status(snapshot) => *snapshot,
         Response::Error { message } => bail!("{message}"),
         other => bail!("unexpected response to a status request: {other:?}"),
     };
-    let mut connections = BTreeMap::new();
+    let mut asks = JoinSet::new();
     for d in &snapshot.destinations {
         if d.state != DestState::Connected {
             continue;
         }
-        let request = Request::ConnPath {
-            name: d.name.clone(),
-        };
-        let connection = match client.request(&request).await? {
-            Response::ConnPath(connection) => connection,
-            Response::Error { message } => bail!("{}: {message}", d.name),
-            other => bail!("unexpected response to a conn-path request: {other:?}"),
-        };
-        connections.insert(d.name.clone(), connection);
+        let (instance, destination) = (name.to_string(), d.name.clone());
+        asks.spawn(async move {
+            let Some(mut client) = IpcClient::connect(&instance).await? else {
+                bail!("The client stopped while its status was read");
+            };
+            let request = Request::ConnPath {
+                name: destination.clone(),
+            };
+            match client.request(&request).await? {
+                Response::ConnPath(connection) => Ok((destination, connection)),
+                Response::Error { message } => bail!("{destination}: {message}"),
+                other => bail!("unexpected response to a conn-path request: {other:?}"),
+            }
+        });
+    }
+    let mut connections = BTreeMap::new();
+    while let Some(answer) = asks.join_next().await {
+        let (destination, connection) = answer.context("A conn-path request failed")??;
+        if !connection.paths.is_empty() {
+            connections.insert(destination, connection);
+        }
     }
     Ok(Report {
         snapshot,
