@@ -3824,6 +3824,13 @@ impl App {
     /// Whether an import has to wait, and say so if it does: it closes the
     /// destination's form, and one with changes that are not saved is not
     /// closed unasked.
+    ///
+    /// A known limit: the forward's form is closed by an import without
+    /// being asked about, whatever was typed into it and whether or not the
+    /// file has forwards. The unsaved-changes guard is for the two forms
+    /// that take the whole pane (see [`Self::holds_unsaved_form`]); the
+    /// short inline ones — a forward's, a key's, the proxies' — are dropped
+    /// by whatever closes them, a click in the sidebar included.
     fn import_waits_for_form(&mut self) -> bool {
         let unsaved = (self.destination_form.as_ref())
             .is_some_and(|form| form.is_dirty(&self.client.destinations));
