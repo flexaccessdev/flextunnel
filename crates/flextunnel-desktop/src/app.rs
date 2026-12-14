@@ -316,15 +316,15 @@ impl Armed {
 impl Message {
     /// Whether a discard asked about (see [`App::holds_unsaved_form`]) is
     /// still asked after this: after what the user did not do — the clock,
-    /// a window event, a result coming in — and at the clicks it holds
-    /// back, which answer it themselves.
+    /// a result coming in — and at the clicks it holds back, which answer it
+    /// themselves. Closing the window withdraws it, by the title bar or by
+    /// the tray's icon: both arrive as [`Message::WindowClosed`].
     fn keeps_discard_question(&self) -> bool {
         match self {
             Message::Tick
             | Message::SetupTray
             | Message::TrayIcon(_)
             | Message::WindowOpened
-            | Message::WindowClosed(_)
             | Message::ServerRoutesFetched(..)
             | Message::ExportPicked(_)
             | Message::ImportPicked(_)
@@ -5455,6 +5455,7 @@ mod tests {
             Message::ServerRoutedDomainsChanged("d".into()),
             Message::CopyText("x".into()),
             Message::DestinationFormCancel,
+            Message::WindowClosed(window::Id::unique()),
             Message::TrayMenu(tray::MENU_TOGGLE_CLIENT.to_string()),
         ] {
             assert!(!withdraws.keeps_discard_question(), "{withdraws:?}");
