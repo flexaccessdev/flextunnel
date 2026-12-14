@@ -6,8 +6,8 @@
 //! path and re-logs whenever it changes (e.g. relay -> direct).
 
 use crate::transport::endpoint::RelayConfig;
-pub use flexaccess_iroh::relay_health::CustomRelayStatus;
 use flexaccess_iroh::relay_health::probe_custom_relay_health;
+pub use flexaccess_iroh::relay_health::{CustomRelayStatus, HEALTHZ_TIMEOUT};
 use iroh::TransportAddr;
 use iroh::endpoint::{Connection, PathList};
 use n0_future::StreamExt;

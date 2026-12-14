@@ -1,6 +1,6 @@
 //! Local control channel between a running `flextunnel client start` and the
-//! commands that attach to it: `flextunnel client control` and
-//! `flextunnel client nc`.
+//! commands that attach to it: `flextunnel client control`,
+//! `flextunnel client status` and `flextunnel client nc`.
 //!
 //! Transport: a Unix domain socket (`~/.config/flextunnel/client-<name>.sock`,
 //! a long name shortened — see [`socket_stem`]) or a Windows named pipe
@@ -40,6 +40,7 @@ use flextunnel_core::forwards::validate_remote_host;
 use flextunnel_core::proxy::client::{TUNNEL_OPEN_TIMEOUT, TUNNEL_RECOVERY_HOLD};
 use flextunnel_core::proxy::signaling::Target;
 use flextunnel_core::proxy::{DestinationState, TunnelDialer, TunnelStream};
+use flextunnel_core::transport::paths::HEALTHZ_TIMEOUT;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -61,6 +62,11 @@ use crate::pipe_security;
 const MAX_LINE: usize = 1024 * 1024;
 /// Client-side timeout for connect and for each request round trip.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Client-side timeout for a [`Request::ConnPath`] answer, which waits on the
+/// custom relays' `/healthz` checks: past their own timeout, so a relay that
+/// does not answer reads as down rather than failing the request.
+const CONN_PATH_TIMEOUT: Duration =
+    Duration::from_secs(HEALTHZ_TIMEOUT.as_secs() + REQUEST_TIMEOUT.as_secs());
 /// Client-side timeout for a [`Request::Connect`] answer: past everything the
 /// session may spend on it — holding the request while the destination
 /// connects, then opening the stream — so the session's own error arrives
@@ -739,7 +745,7 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Client side (used by `flextunnel client control` and `flextunnel client nc`)
+// Client side (used by `flextunnel client control`, `status` and `nc`)
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
@@ -804,7 +810,8 @@ impl IpcClient {
         }
     }
 
-    /// One request → response round trip, bounded by [`REQUEST_TIMEOUT`].
+    /// One request → response round trip, bounded by [`REQUEST_TIMEOUT`]
+    /// ([`CONN_PATH_TIMEOUT`] for a [`Request::ConnPath`]).
     ///
     /// On timeout the stream is discarded rather than reused: a response may
     /// still be in flight, and pairing it with the *next* request would return
@@ -813,7 +820,11 @@ impl IpcClient {
         if self.stream.is_none() {
             self.reconnect().await?;
         }
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.round_trip(request)).await {
+        let timeout = match request {
+            Request::ConnPath { .. } => CONN_PATH_TIMEOUT,
+            _ => REQUEST_TIMEOUT,
+        };
+        match tokio::time::timeout(timeout, self.round_trip(request)).await {
             Ok(result) => result,
             Err(_) => {
                 self.stream = None;

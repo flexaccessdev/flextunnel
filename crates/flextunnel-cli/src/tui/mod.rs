@@ -133,6 +133,12 @@ fn run_panel(mut app: App, backend: &mut dyn ControlBackend) -> Result<()> {
     res
 }
 
+/// A running client's report (see `status.rs`) as the plain text
+/// `client status` prints, in the panel's own words.
+pub fn plain_report(report: &crate::status::Report) -> String {
+    view::plain_report(report)
+}
+
 fn request_snapshot(backend: &mut dyn ControlBackend, request: Request) -> Result<StatusSnapshot> {
     match backend.request(request)? {
         Response::Status(snapshot) => Ok(*snapshot),
