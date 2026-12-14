@@ -39,7 +39,7 @@ use iced::futures::Stream;
 use iced::{Element, Size, Subscription, Task, window};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
 
@@ -234,6 +234,105 @@ pub enum Selection {
     Logs,
 }
 
+/// How a [`Notice`] reads, and how long it stays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoticeKind {
+    /// Something was done: it goes away by itself.
+    Done,
+    /// Something to know or to do next: it stays until dismissed or replaced.
+    Note,
+    /// Something did not work: it stays until dismissed or replaced.
+    Failed,
+}
+
+/// The window's one status line: what the last action did, or why it did
+/// not. It is drawn over the bottom of the detail pane, not in it, so it is
+/// seen wherever the pane is scrolled to and moves nothing when it comes and
+/// goes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
+    shown_at: Instant,
+}
+
+impl Notice {
+    fn new(kind: NoticeKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            shown_at: Instant::now(),
+        }
+    }
+
+    /// Whether a notice shown for `age` has been up long enough to go: only
+    /// one that says something was done, after the time it takes to read —
+    /// three seconds and a little more per character, twelve at most.
+    fn expired(&self, age: Duration) -> bool {
+        let reading = Duration::from_millis(3000 + 60 * self.text.chars().count() as u64);
+        self.kind == NoticeKind::Done && age >= reading.min(Duration::from_secs(12))
+    }
+}
+
+/// An action that takes two clicks: the first arms it — its button then says
+/// what a second click does — and the second does it (see [`Armed`]). One is
+/// armed at a time, app-wide.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Confirm {
+    DeleteDestination(DestinationId),
+    /// By forward id.
+    DeleteForward(String),
+    /// By key id.
+    DeleteKey(String),
+    /// Copy the secret of the key with this id to the clipboard.
+    ExportKey(String),
+    DeleteServer,
+    /// By public key ID.
+    RemoveClient(String),
+    /// Copy the server's identity secret to the clipboard.
+    ExportServerSecret,
+    /// Copy the server's authentication key secret to the clipboard.
+    ExportServerAuthSecret,
+    /// Leave a destination or server settings form whose changes are not
+    /// saved.
+    DiscardForm,
+}
+
+/// The armed [`Confirm`], and since when.
+struct Armed {
+    what: Confirm,
+    at: Instant,
+}
+
+impl Armed {
+    /// A second click sooner than this is the other half of a double click,
+    /// not a confirmation: the button it lands on is the one just clicked.
+    const SETTLE: Duration = Duration::from_millis(500);
+    /// Left alone this long, the action is no longer armed: a button that
+    /// deletes on one click is not left behind for a later, unrelated click.
+    const EXPIRY: Duration = Duration::from_secs(8);
+}
+
+/// Take a click on a two-click action at `now`: whether it is the confirming
+/// one. The first click arms `what` (in place of whatever was armed) and the
+/// next one on it confirms — unless it follows too closely to be meant (see
+/// [`Armed::SETTLE`]), which leaves it armed.
+fn confirm_click(armed: &mut Option<Armed>, what: Confirm, now: Instant) -> bool {
+    match armed {
+        Some(current) if current.what == what => {
+            if now.duration_since(current.at) < Armed::SETTLE {
+                return false;
+            }
+            *armed = None;
+            true
+        }
+        _ => {
+            *armed = Some(Armed { what, at: now });
+            false
+        }
+    }
+}
+
 /// How a destination stands in the client session right now.
 pub enum DestinationLive<'a> {
     /// The client is not running: nothing reaches any destination.
@@ -276,6 +375,15 @@ pub enum Message {
     /// An edit attempt on a read-only field (shown in a text input only so
     /// its value can be selected and copied by hand): ignored.
     ReadOnlyEdited,
+    /// Put the [`Notice`] away.
+    DismissNotice,
+    /// Tab and Shift+Tab: move the keyboard focus to the next or the
+    /// previous field.
+    FocusNext,
+    FocusPrevious,
+    /// Escape, with no field focused: put away what is on top — the
+    /// connection-path modal, an armed two-click action, the notice.
+    Escape,
     /// Fetch the selected destination's current iroh connection path
     /// (relay/direct) once and open the modal showing it.
     ShowConnPath,
@@ -451,6 +559,13 @@ impl std::fmt::Display for LogFilter {
         })
     }
 }
+
+/// The fields that take the keyboard focus when their form opens to add
+/// something, by widget id.
+pub const FIELD_DESTINATION_NAME: &str = "destination-name";
+pub const FIELD_KEY_NAME: &str = "key-name";
+pub const FIELD_FORWARD_LABEL: &str = "forward-label";
+pub const FIELD_CLIENT_KEY_ID: &str = "client-public-key-id";
 
 /// A comma-separated list field, trimmed, empty entries dropped.
 fn split_list(value: &str) -> Vec<String> {
@@ -789,6 +904,43 @@ struct FormRouting {
 impl DestinationForm {
     pub fn is_edit(&self) -> bool {
         self.editing_id.is_some()
+    }
+
+    /// What the form's fields hold, to tell whether any was changed.
+    fn fields(&self) -> ([&str; 8], bool) {
+        (
+            [
+                &self.name,
+                &self.server_node_id,
+                &self.server_fingerprint,
+                &self.routed_domains,
+                &self.routed_cidrs,
+                &self.auth_key_id,
+                &self.relay_urls,
+                &self.relay_auth_token,
+            ],
+            self.relay_quic_addr_discovery,
+        )
+    }
+
+    /// Whether this is a form to add a destination with nothing entered yet:
+    /// one just opened, which is not told what it lacks until something is.
+    pub fn is_blank(&self) -> bool {
+        !self.is_edit() && self.fields() == Self::default().fields()
+    }
+
+    /// Whether closing the form would lose something: its fields are not as
+    /// they were when it opened — the destination's own, or empty — or its
+    /// add-key form has something typed into it.
+    pub fn is_dirty(&self, destinations: &[Destination]) -> bool {
+        let editing = self.editing_id.as_deref();
+        let opened = match destinations.iter().find(|d| Some(d.id.as_str()) == editing) {
+            Some(destination) => Self::edit(destination),
+            None => Self::default(),
+        };
+        self.fields() != opened.fields()
+            || (self.new_key.as_ref())
+                .is_some_and(|key| !(key.name.is_empty() && key.secret.is_empty()))
     }
 
     /// What it takes to ask the form's server for its routes — the server, the
@@ -1407,6 +1559,33 @@ impl ServerForm {
         }
     }
 
+    /// What the settings form's fields hold, to tell whether any was changed.
+    fn fields(&self) -> ([&str; 5], [bool; 2]) {
+        (
+            [
+                &self.routed_domains,
+                &self.routed_cidrs,
+                &self.relay_urls,
+                &self.relay_auth_token,
+                &self.direct_paths.exclude_direct_paths,
+            ],
+            [
+                self.relay_quic_addr_discovery,
+                self.direct_paths.exclude_vpn_paths,
+            ],
+        )
+    }
+
+    /// Whether closing the form would lose something: the settings form's
+    /// fields are not `current`'s. The setup form holds nothing that takes
+    /// effort to enter again — an identity is generated, or pasted.
+    pub fn is_dirty(&self, current: Option<&ServerConfig>) -> bool {
+        match (&self.identity, current) {
+            (None, Some(current)) => self.fields() != Self::edit(current).fields(),
+            _ => false,
+        }
+    }
+
     /// The server this form describes: a new one (no clients yet) when
     /// setting up, else `current` with the form's settings.
     pub fn validate(&self, current: Option<&ServerConfig>) -> Result<ServerConfig, String> {
@@ -1560,6 +1739,26 @@ impl ForwardForm {
         self.editing_id.is_some()
     }
 
+    /// The id of the forward being edited (`None` when adding), so the client
+    /// pane can show the form in that forward's place.
+    pub fn editing_id(&self) -> Option<&str> {
+        self.editing_id.as_deref()
+    }
+
+    /// Whether this is a form to add a forward with nothing entered yet: one
+    /// just opened, which is not told what it lacks until something is.
+    pub fn is_blank(&self) -> bool {
+        !self.is_edit()
+            && [
+                &self.label,
+                &self.local_port,
+                &self.remote_host,
+                &self.remote_port,
+            ]
+            .iter()
+            .all(|field| field.is_empty())
+    }
+
     fn add() -> Self {
         Self {
             editing_id: None,
@@ -1704,30 +1903,16 @@ pub struct App {
     pub identity_form: Option<IdentityChoice>,
     /// The server pane's open "replace authentication key" form.
     pub server_key_form: Option<ServerKeyChoice>,
-    /// Two-click removal guard for an authorized client, by public key ID.
-    pub confirm_remove_client: Option<String>,
-    /// Two-click guard for copying the server's identity secret.
-    pub confirm_export_server_secret: bool,
-    /// Two-click guard for copying the server's authentication key secret.
-    pub confirm_export_server_auth_secret: bool,
     /// The client pane's open forward form.
     pub forward_form: Option<ForwardForm>,
-    /// Two-click delete guard: the destination whose Delete was clicked once.
-    pub confirm_delete: Option<DestinationId>,
-    /// Two-click delete guard for the Keys pane.
-    pub confirm_delete_key: Option<String>,
-    /// Two-click delete guard for the server.
-    pub confirm_delete_server: bool,
-    /// Two-click export guard for the Keys pane: the key whose Export was
-    /// clicked once; the second click copies its secret to the clipboard.
-    pub confirm_export_key: Option<String>,
-    /// Transient status line in the detail pane (save results/failures).
-    pub notice: Option<String>,
+    /// The two-click action its first click has armed, if any (see
+    /// [`Confirm`]).
+    confirm: Option<Armed>,
+    /// What the last action did, or why it did not (see [`Notice`]).
+    pub notice: Option<Notice>,
     /// Open connection-path modal: a point-in-time path snapshot (`ezvpn
     /// status`-style), overlaid until dismissed. `None` when closed.
     pub conn_path_modal: Option<ConnectionSnapshot>,
-    /// Transient export/import result shown in the sidebar.
-    pub io_notice: Option<String>,
     /// The roles locked because their part of this launch's store is not
     /// what is on disk — its sealed secrets all empty, or all of it.
     pub resets: Resets,
@@ -1820,17 +2005,10 @@ impl App {
             client_form: None,
             identity_form: None,
             server_key_form: None,
-            confirm_remove_client: None,
-            confirm_export_server_secret: false,
-            confirm_export_server_auth_secret: false,
             forward_form: None,
-            confirm_delete: None,
-            confirm_delete_key: None,
-            confirm_delete_server: false,
-            confirm_export_key: None,
+            confirm: None,
             notice: None,
             conn_path_modal: None,
-            io_notice: None,
             resets: Resets::new(client_reset, server_reset),
             reset_error: None,
             forward_errors: HashMap::new(),
@@ -1913,6 +2091,28 @@ impl App {
             // while no window exists; tray events wake the runtime instantly.
             iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick),
             window::close_events().map(Message::WindowClosed),
+            // Key presses no widget took: a focused field takes its own
+            // (text, and Escape to give up the focus), but not Tab.
+            iced::keyboard::listen().filter_map(|event| {
+                use iced::keyboard::key::Named;
+                use iced::keyboard::{Event, Key};
+                match event {
+                    Event::KeyPressed {
+                        key: Key::Named(Named::Tab),
+                        modifiers,
+                        ..
+                    } => Some(if modifiers.shift() {
+                        Message::FocusPrevious
+                    } else {
+                        Message::FocusNext
+                    }),
+                    Event::KeyPressed {
+                        key: Key::Named(Named::Escape),
+                        ..
+                    } => Some(Message::Escape),
+                    _ => None,
+                }
+            }),
             Subscription::run(tray_events),
         ])
     }
@@ -1978,6 +2178,9 @@ impl App {
                 Task::none()
             }
             Message::Select(selection) => {
+                if self.holds_unsaved_form() {
+                    return Task::none();
+                }
                 self.selection = selection;
                 self.close_forms();
                 self.conn_path_modal = None;
@@ -1985,7 +2188,26 @@ impl App {
             }
             Message::ReadOnlyEdited => Task::none(),
             Message::CopyText(text) => {
-                self.copy_text(text);
+                self.copy_noticed(text);
+                Task::none()
+            }
+            Message::DismissNotice => {
+                self.notice = None;
+                Task::none()
+            }
+            Message::FocusNext => iced::widget::operation::focus_next(),
+            Message::FocusPrevious => iced::widget::operation::focus_previous(),
+            Message::Escape => {
+                if self.conn_path_modal.take().is_some() {
+                } else if let Some(armed) = self.confirm.take() {
+                    // The notice that said a second click discards the form
+                    // goes with it.
+                    if armed.what == Confirm::DiscardForm {
+                        self.notice = None;
+                    }
+                } else {
+                    self.notice = None;
+                }
                 Task::none()
             }
             Message::ShowConnPath => {
@@ -2124,17 +2346,17 @@ impl App {
             ),
             Message::ExportPicked(path) => {
                 if let Some(path) = path {
-                    self.io_notice = Some(match config::export_client(&path, &self.client) {
-                        Ok(()) => format!(
+                    match config::export_client(&path, &self.client) {
+                        Ok(()) => self.done(format!(
                             "Exported {} destination(s), {} forward(s).",
                             self.client.destinations.len(),
                             self.client.forwards.len()
-                        ),
+                        )),
                         Err(e) => {
                             log::error!("{e:#}");
-                            format!("Export failed: {e:#}")
+                            self.failed(format!("Export failed: {e:#}"));
                         }
-                    });
+                    }
                 }
                 Task::none()
             }
@@ -2145,9 +2367,12 @@ impl App {
                 Task::none()
             }
             Message::AddDestination => {
+                if self.holds_unsaved_form() {
+                    return Task::none();
+                }
                 self.close_forms();
                 self.destination_form = Some(DestinationForm::default());
-                Task::none()
+                iced::widget::operation::focus(FIELD_DESTINATION_NAME)
             }
             Message::EditDestination(id) => {
                 if let Some(destination) = self.client.destination(&id) {
@@ -2214,6 +2439,7 @@ impl App {
                     && form.new_key.is_none()
                 {
                     form.new_key = Some(KeyForm::default());
+                    return iced::widget::operation::focus(FIELD_KEY_NAME);
                 }
                 Task::none()
             }
@@ -2244,20 +2470,19 @@ impl App {
             }
             Message::DestinationFormCancel => {
                 self.destination_form = None;
+                self.drop_discard_guard();
                 Task::none()
             }
             Message::AddKey => {
                 self.key_form = Some(KeyForm::default());
-                self.confirm_delete_key = None;
-                self.confirm_export_key = None;
+                self.confirm = None;
                 self.notice = None;
-                Task::none()
+                iced::widget::operation::focus(FIELD_KEY_NAME)
             }
             Message::EditKey(id) => {
                 if let Some(key) = config::find_key(&self.keys, &id) {
                     self.key_form = Some(KeyForm::edit(key));
-                    self.confirm_delete_key = None;
-                    self.confirm_export_key = None;
+                    self.confirm = None;
                     self.notice = None;
                 }
                 Task::none()
@@ -2305,7 +2530,7 @@ impl App {
                 self.proxy_form = None;
                 self.direct_paths_form = None;
                 self.forward_form = Some(ForwardForm::add());
-                Task::none()
+                iced::widget::operation::focus(FIELD_FORWARD_LABEL)
             }
             Message::EditForward(forward_id) => {
                 if let Some(forward) = self.client.forwards.iter().find(|f| f.id == forward_id) {
@@ -2316,6 +2541,9 @@ impl App {
                 Task::none()
             }
             Message::DeleteForward(forward_id) => {
+                if !self.confirmed(Confirm::DeleteForward(forward_id.clone())) {
+                    return Task::none();
+                }
                 let before = self.client.forwards.len();
                 self.client.forwards.retain(|f| f.id != forward_id);
                 if self.client.forwards.len() != before {
@@ -2377,7 +2605,12 @@ impl App {
                 self.forward_form = None;
                 Task::none()
             }
-            Message::SetUpServer => self.set_up_server(),
+            Message::SetUpServer => {
+                if self.holds_unsaved_form() {
+                    return Task::none();
+                }
+                self.set_up_server()
+            }
             Message::BeginServerSetup => {
                 if self.server.is_none() {
                     self.close_forms();
@@ -2472,15 +2705,16 @@ impl App {
             }
             Message::ServerFormCancel => {
                 self.server_form = None;
+                self.drop_discard_guard();
                 Task::none()
             }
             Message::AuthorizeClient => {
                 self.client_form = Some(ClientForm::default());
                 self.identity_form = None;
                 self.server_key_form = None;
-                self.confirm_remove_client = None;
+                self.confirm = None;
                 self.notice = None;
-                Task::none()
+                iced::widget::operation::focus(FIELD_CLIENT_KEY_ID)
             }
             Message::ClientNameChanged(value) => {
                 if let Some(form) = &mut self.client_form {
@@ -2518,8 +2752,7 @@ impl App {
                 });
                 self.server_key_form = None;
                 self.client_form = None;
-                self.confirm_export_server_secret = false;
-                self.confirm_export_server_auth_secret = false;
+                self.confirm = None;
                 self.notice = None;
                 Task::none()
             }
@@ -2561,8 +2794,7 @@ impl App {
                 });
                 self.identity_form = None;
                 self.client_form = None;
-                self.confirm_export_server_secret = false;
-                self.confirm_export_server_auth_secret = false;
+                self.confirm = None;
                 self.notice = None;
                 Task::none()
             }
@@ -2607,7 +2839,7 @@ impl App {
             }
             Message::CopyLogs => {
                 let text = self.log_text.clone();
-                self.copy_text(text);
+                self.copy_noticed(text);
                 Task::none()
             }
         }
@@ -2746,16 +2978,14 @@ impl App {
         if self.client.destinations.is_empty() {
             self.destination_form = Some(DestinationForm::default());
         }
-        self.notice = Some(blocker);
+        self.note(blocker);
         self.show_window()
     }
 
     fn delete_destination(&mut self, id: DestinationId) {
-        if self.confirm_delete.as_deref() != Some(id.as_str()) {
-            self.confirm_delete = Some(id);
+        if !self.confirmed(Confirm::DeleteDestination(id.clone())) {
             return;
         }
-        self.confirm_delete = None;
         let Some(pos) = self.client.destinations.iter().position(|d| d.id == id) else {
             return;
         };
@@ -2793,14 +3023,81 @@ impl App {
         self.identity_form = None;
         self.server_key_form = None;
         self.forward_form = None;
-        self.confirm_delete = None;
-        self.confirm_delete_key = None;
-        self.confirm_delete_server = false;
-        self.confirm_export_key = None;
-        self.confirm_remove_client = None;
-        self.confirm_export_server_secret = false;
-        self.confirm_export_server_auth_secret = false;
+        self.confirm = None;
         self.notice = None;
+    }
+
+    /// Whether `what` is armed: its button says what the next click does.
+    pub fn confirming(&self, what: &Confirm) -> bool {
+        (self.confirm.as_ref()).is_some_and(|armed| armed.what == *what)
+    }
+
+    /// Take a click on the two-click action `what`: whether it is the one
+    /// that confirms it (see [`confirm_click`]).
+    fn confirmed(&mut self, what: Confirm) -> bool {
+        confirm_click(&mut self.confirm, what, Instant::now())
+    }
+
+    /// Whether a click that would close the open destination or server
+    /// settings form is held back, because the form has changes that are not
+    /// saved: the first such click says so, and the next goes through and
+    /// discards them. Cancel in the form itself is not asked twice.
+    fn holds_unsaved_form(&mut self) -> bool {
+        let unsaved = (self.destination_form.as_ref())
+            .is_some_and(|form| form.is_dirty(&self.client.destinations))
+            || (self.server_form.as_ref()).is_some_and(|form| form.is_dirty(self.server.as_ref()));
+        if !unsaved || self.confirmed(Confirm::DiscardForm) {
+            return false;
+        }
+        self.note(
+            "This form has changes that are not saved. Click again to discard them, or save \
+             the form first.",
+        );
+        true
+    }
+
+    /// The form [`Self::holds_unsaved_form`] held is gone by its own Cancel:
+    /// so is the question it asked, and the notice that asked it.
+    fn drop_discard_guard(&mut self) {
+        if self.confirming(&Confirm::DiscardForm) {
+            self.confirm = None;
+            self.notice = None;
+        }
+    }
+
+    /// Say that something was done.
+    fn done(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice::new(NoticeKind::Done, text));
+    }
+
+    /// Say something to know or to do next.
+    fn note(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice::new(NoticeKind::Note, text));
+    }
+
+    /// Say that something did not work.
+    fn failed(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice::new(NoticeKind::Failed, text));
+    }
+
+    /// Let go of what has been up long enough: a notice that something was
+    /// done, and a two-click action nobody clicked a second time.
+    fn expire(&mut self, now: Instant) {
+        if (self.notice.as_ref())
+            .is_some_and(|notice| notice.expired(now.duration_since(notice.shown_at)))
+        {
+            self.notice = None;
+        }
+        if let Some(armed) = &self.confirm
+            && now.duration_since(armed.at) >= Armed::EXPIRY
+        {
+            // The notice that said a second click discards the form goes
+            // with it: that click would now be a first one.
+            if armed.what == Confirm::DiscardForm {
+                self.notice = None;
+            }
+            self.confirm = None;
+        }
     }
 
     /// Show the server pane: with no server yet, its welcome — what a server
@@ -2865,16 +3162,16 @@ impl App {
         // is not in the keychain (the pane offers importing it or a new one).
         self.selection = Selection::Server;
         self.close_forms();
-        self.notice = server.start_blocker().map(String::from);
+        if let Some(blocker) = server.start_blocker() {
+            self.note(blocker);
+        }
         self.show_window()
     }
 
     fn delete_server(&mut self) {
-        if !self.confirm_delete_server {
-            self.confirm_delete_server = true;
+        if !self.confirmed(Confirm::DeleteServer) {
             return;
         }
-        self.confirm_delete_server = false;
         if self.server.take().is_none() {
             return;
         }
@@ -2931,7 +3228,7 @@ impl App {
             .is_some_and(|s| s.authorized_clients.is_empty())
         {
             self.client_form = Some(ClientForm::default());
-            self.notice = Some(if setting_up {
+            self.done(if setting_up {
                 "Server created. Authorize a client so it can connect.".into()
             } else {
                 format!(
@@ -2940,7 +3237,7 @@ impl App {
                 )
             });
         } else {
-            self.notice = Some(Self::server_saved_notice("Saved", restarted));
+            self.done(Self::server_saved_notice("Saved", restarted));
         }
     }
 
@@ -2978,7 +3275,7 @@ impl App {
         // Restarted with the client.
         let restarted = self.apply_server();
         if self.notice.is_none() {
-            self.notice = Some(Self::server_saved_notice(
+            self.done(Self::server_saved_notice(
                 &format!("Authorized \"{name}\""),
                 restarted,
             ));
@@ -2986,27 +3283,28 @@ impl App {
     }
 
     fn remove_client(&mut self, public_key_id: String) {
-        self.confirm_export_server_secret = false;
-        self.confirm_export_server_auth_secret = false;
-        if self.confirm_remove_client.as_deref() != Some(public_key_id.as_str()) {
-            self.confirm_remove_client = Some(public_key_id);
+        if !self.confirmed(Confirm::RemoveClient(public_key_id.clone())) {
             return;
         }
-        self.confirm_remove_client = None;
         let Some(server) = &mut self.server else {
             return;
         };
-        let before = server.authorized_clients.len();
-        server
-            .authorized_clients
-            .retain(|c| c.public_key_id != public_key_id);
-        if server.authorized_clients.len() == before {
+        let Some(pos) =
+            (server.authorized_clients.iter()).position(|c| c.public_key_id == public_key_id)
+        else {
             return;
-        }
+        };
+        let name = server.authorized_clients.remove(pos).name;
         self.notice = None;
         self.persist_server();
         // Restarted without the client: with none left it refuses everyone.
-        self.apply_server();
+        let restarted = self.apply_server();
+        if self.notice.is_none() {
+            self.done(Self::server_saved_notice(
+                &format!("Removed \"{name}\""),
+                restarted,
+            ));
+        }
     }
 
     /// Two-click export: the second click puts the identity secret on the
@@ -3014,52 +3312,46 @@ impl App {
     /// file). The clipboard is the export channel on purpose — the secret
     /// never lands in a file or on screen.
     fn export_server_secret(&mut self) {
-        self.confirm_remove_client = None;
-        self.confirm_export_server_auth_secret = false;
-        if !self.confirm_export_server_secret {
-            self.confirm_export_server_secret = true;
+        if !self.confirmed(Confirm::ExportServerSecret) {
             return;
         }
-        self.confirm_export_server_secret = false;
         let Some(secret) = self.server.as_ref().map(|s| s.secret.clone()) else {
             return;
         };
         if secret.is_empty() {
             return;
         }
-        self.notice = Some(if self.copy_text(secret) {
-            "Identity key copied — import it on the other computer, then delete the \
-             server here: one identity must run on one server only."
-                .into()
+        if self.copy_text(secret) {
+            self.done(
+                "Identity key copied — import it on the other computer, then delete the \
+                 server here: one identity must run on one server only.",
+            );
         } else {
-            "Clipboard unavailable — the identity key was not copied.".into()
-        });
+            self.failed("Clipboard unavailable — the identity key was not copied.");
+        }
     }
 
     /// Two-click export of the authentication key's secret, as
     /// [`Self::export_server_secret`] is of the identity's: a server moved to
     /// another computer (or to a CLI server's `auth_key_file`) takes both.
     fn export_server_auth_secret(&mut self) {
-        self.confirm_remove_client = None;
-        self.confirm_export_server_secret = false;
-        if !self.confirm_export_server_auth_secret {
-            self.confirm_export_server_auth_secret = true;
+        if !self.confirmed(Confirm::ExportServerAuthSecret) {
             return;
         }
-        self.confirm_export_server_auth_secret = false;
         let Some(secret) = self.server.as_ref().map(|s| s.auth_secret.clone()) else {
             return;
         };
         if secret.is_empty() {
             return;
         }
-        self.notice = Some(if self.copy_text(secret) {
-            "Authentication key copied — import it on the other computer, with the \
-             identity key, so clients keep the fingerprint they pinned."
-                .into()
+        if self.copy_text(secret) {
+            self.done(
+                "Authentication key copied — import it on the other computer, with the \
+                 identity key, so clients keep the fingerprint they pinned.",
+            );
         } else {
-            "Clipboard unavailable — the authentication key was not copied.".into()
-        });
+            self.failed("Clipboard unavailable — the authentication key was not copied.");
+        }
     }
 
     fn save_server_key_form(&mut self) {
@@ -3083,12 +3375,11 @@ impl App {
         }
         self.server_key_form = None;
         if self.notice.is_none() {
-            self.notice = Some(if changed {
+            self.done(if changed {
                 "New authentication key saved — every client must enter the new key \
                  fingerprint."
-                    .into()
             } else {
-                "Authentication key restored.".into()
+                "Authentication key restored."
             });
         }
         // An imported key makes a stopped server startable again; a new one
@@ -3117,10 +3408,10 @@ impl App {
         }
         self.identity_form = None;
         if self.notice.is_none() {
-            self.notice = Some(if changed {
-                "New identity saved — every client must switch to the new endpoint id.".into()
+            self.done(if changed {
+                "New identity saved — every client must switch to the new endpoint id."
             } else {
-                "Identity key restored.".into()
+                "Identity key restored."
             });
         }
         // A re-imported identity makes a stopped server startable again; a
@@ -3183,6 +3474,7 @@ impl App {
         self.client_snapshot = self.controller.client_snapshot();
         self.server_snapshot = self.controller.server_snapshot();
         self.sync_launch_at_login(false);
+        self.expire(Instant::now());
 
         // Runs every tick so a forward whose setup failed snaps back to
         // stopped promptly.
@@ -3250,7 +3542,7 @@ impl App {
         // The first destination is what an enabled client was waiting for.
         self.apply_client();
         if self.notice.is_none() {
-            self.notice = Some("Saved.".into());
+            self.done("Saved.");
         }
     }
 
@@ -3304,7 +3596,7 @@ impl App {
         self.direct_paths_form = None;
         self.apply_client();
         if self.notice.is_none() {
-            self.notice = Some("Saved.".into());
+            self.done("Saved.");
         }
     }
 
@@ -3328,7 +3620,7 @@ impl App {
         // A taken port is what a failed client was waiting to have changed.
         self.apply_client();
         if self.notice.is_none() {
-            self.notice = Some("Saved.".into());
+            self.done("Saved.");
         }
     }
 
@@ -3389,12 +3681,11 @@ impl App {
         // with it.
         self.apply_client();
         if self.notice.is_none() {
-            self.notice = Some("Saved.".into());
+            self.done("Saved.");
         }
     }
 
     fn delete_key(&mut self, id: String) {
-        self.confirm_export_key = None;
         // Shared keys never delete out from under a destination; repoint or
         // delete the destinations first.
         if let Some(user) = self
@@ -3403,19 +3694,18 @@ impl App {
             .iter()
             .find(|d| d.auth_key_id == id)
         {
-            self.notice = Some(format!(
-                "This key is used by destination \"{}\" — repoint or delete that destination \
-                 first.",
-                user.name
+            let user = user.name.clone();
+            self.note(format!(
+                "This key is used by destination \"{user}\" — repoint or delete that \
+                 destination first."
             ));
-            self.confirm_delete_key = None;
+            self.confirm = None;
             return;
         }
-        if self.confirm_delete_key.as_deref() != Some(id.as_str()) {
-            self.confirm_delete_key = Some(id);
+        if !self.confirmed(Confirm::DeleteKey(id.clone())) {
             return;
         }
-        self.confirm_delete_key = None;
+        self.notice = None;
         self.keys.retain(|k| k.id != id);
         self.key_form = None;
         // The sealed blob is rebuilt from the retained keys, so this also
@@ -3428,12 +3718,9 @@ impl App {
     /// app's key import). The clipboard is the export channel on purpose —
     /// no secret ever lands in a file.
     fn export_key(&mut self, id: String) {
-        self.confirm_delete_key = None;
-        if self.confirm_export_key.as_deref() != Some(id.as_str()) {
-            self.confirm_export_key = Some(id);
+        if !self.confirmed(Confirm::ExportKey(id.clone())) {
             return;
         }
-        self.confirm_export_key = None;
         // The view never offers export for a secretless key, but the list can
         // change between the two clicks.
         let Some(key) = config::find_key(&self.keys, &id).filter(|k| !k.secret.is_empty()) else {
@@ -3442,13 +3729,13 @@ impl App {
         let (name, secret) = (key.name.clone(), key.secret.clone());
         // Announce "copied" only when the clipboard write actually took —
         // a false success here would have the user paste nothing elsewhere.
-        self.notice = Some(if self.copy_text(secret) {
-            format!(
+        if self.copy_text(secret) {
+            self.done(format!(
                 "Secret key of \"{name}\" copied — paste it into the key form of another install."
-            )
+            ));
         } else {
-            "Clipboard unavailable — the secret key was not copied.".into()
-        });
+            self.failed("Clipboard unavailable — the secret key was not copied.");
+        }
     }
 
     fn save_forward_form(&mut self) {
@@ -3485,7 +3772,7 @@ impl App {
             Ok(merged) => merged,
             Err(e) => {
                 log::error!("Import failed: {e}");
-                self.io_notice = Some(format!("Import failed: {e}"));
+                self.failed(format!("Import failed: {e}"));
                 return;
             }
         };
@@ -3495,8 +3782,12 @@ impl App {
         // it was editing has changed.
         let previous = std::mem::replace(&mut self.client, client);
         if !self.persist_client() {
+            // The save's own failure, when it was one, says why; a locked
+            // client's warning is back up instead.
             self.client = previous;
-            self.io_notice = Some("Import failed: the settings could not be saved.".into());
+            if self.notice.is_none() {
+                self.failed("Import failed: the settings could not be saved.");
+            }
             return;
         }
         // Imported: a form opened on the settings from before is obsolete.
@@ -3507,7 +3798,12 @@ impl App {
             self.forward_errors.remove(id);
         }
         self.controller.set_forwards(self.client.forwards.clone());
-        self.io_notice = Some(summary.to_string());
+        // What still has to be done by hand stays up until it is read.
+        if summary.forwards_skipped > 0 || !summary.relay_tokens_needed.is_empty() {
+            self.note(summary.to_string());
+        } else {
+            self.done(summary.to_string());
+        }
         // Added destinations still need an auth key picked, which the client
         // pane says; land there unless something that still exists is shown.
         let shown = match &self.selection {
@@ -3586,7 +3882,7 @@ impl App {
             Err(e) => {
                 let failure = format!("Failed to save the {}'s settings: {e:#}", role.name());
                 log::error!("{failure}");
-                self.notice = Some(failure);
+                self.failed(failure);
                 false
             }
         }
@@ -3598,6 +3894,17 @@ impl App {
 
     fn persist_server(&mut self) -> bool {
         self.persist(Role::Server)
+    }
+
+    /// Copy `text` to the clipboard for a Copy button, and say whether it
+    /// got there: a button that does nothing to see leaves the user to paste
+    /// and find out.
+    fn copy_noticed(&mut self, text: String) {
+        if self.copy_text(text) {
+            self.done("Copied.");
+        } else {
+            self.failed("Clipboard unavailable — nothing was copied.");
+        }
     }
 
     /// Copy `text` to the clipboard; false (with a log) when the clipboard is
@@ -4997,5 +5304,130 @@ mod tests {
         form.set_name(String::new());
         form.set_public_key_id(format!("{bob} bob phone"));
         assert_eq!(pasted(&form), ("bob phone".into(), bob));
+    }
+
+    /// A two-click action takes two clicks that are each meant: the second
+    /// half of a double click lands on the button it just armed, and is not
+    /// one.
+    #[test]
+    fn a_two_click_action_is_not_confirmed_by_a_double_click() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut armed = None;
+
+        assert!(!confirm_click(&mut armed, Confirm::DeleteServer, at(0)));
+        // The other half of the double click: still armed, nothing done.
+        assert!(!confirm_click(&mut armed, Confirm::DeleteServer, at(150)));
+        assert!(armed.is_some());
+        // A click that is meant confirms, and disarms.
+        assert!(confirm_click(&mut armed, Confirm::DeleteServer, at(900)));
+        assert!(armed.is_none());
+
+        // One is armed at a time: a click on another action arms that one,
+        // and what was armed before needs its two clicks again.
+        let (a, b) = (
+            Confirm::DeleteKey("a".into()),
+            Confirm::DeleteKey("b".into()),
+        );
+        assert!(!confirm_click(&mut armed, a.clone(), at(2000)));
+        assert!(!confirm_click(&mut armed, b.clone(), at(3000)));
+        assert!(!confirm_click(&mut armed, a.clone(), at(4000)));
+        assert!(confirm_click(&mut armed, a, at(5000)));
+        assert!(!confirm_click(&mut armed, b, at(6000)));
+    }
+
+    /// Only a notice that something was done goes away by itself, and not
+    /// before it can be read.
+    #[test]
+    fn a_notice_stays_as_long_as_it_takes() {
+        let secs = Duration::from_secs;
+        let copied = Notice::new(NoticeKind::Done, "Copied.");
+        assert!(!copied.expired(secs(3)));
+        assert!(copied.expired(secs(4)));
+
+        let long = Notice::new(NoticeKind::Done, "x".repeat(100));
+        assert!(!long.expired(secs(8)));
+        assert!(long.expired(secs(9)));
+        // Twelve seconds at most, however long it is.
+        let longest = Notice::new(NoticeKind::Done, "x".repeat(1000));
+        assert!(!longest.expired(secs(11)));
+        assert!(longest.expired(secs(12)));
+
+        for kind in [NoticeKind::Note, NoticeKind::Failed] {
+            assert!(!Notice::new(kind, "x").expired(secs(3600)));
+        }
+    }
+
+    /// A form to add a destination is blank until something is entered, and
+    /// a destination form has something to lose once it differs from what it
+    /// opened with.
+    #[test]
+    fn a_destination_form_knows_what_was_entered() {
+        let fresh = DestinationForm::default();
+        assert!(fresh.is_blank());
+        assert!(!fresh.is_dirty(&[]));
+
+        let typed = DestinationForm {
+            name: "n".into(),
+            ..DestinationForm::default()
+        };
+        assert!(!typed.is_blank());
+        assert!(typed.is_dirty(&[]));
+
+        // Opening the add-key form enters nothing; typing into it does.
+        let mut adding_key = DestinationForm {
+            new_key: Some(KeyForm::default()),
+            ..DestinationForm::default()
+        };
+        assert!(adding_key.is_blank());
+        assert!(!adding_key.is_dirty(&[]));
+        adding_key.new_key = Some(KeyForm {
+            name: "laptop".into(),
+            ..KeyForm::default()
+        });
+        assert!(adding_key.is_dirty(&[]));
+
+        // An edit form opens with its destination's settings: never blank,
+        // and with nothing to lose until one is changed — or changed back.
+        let saved = [existing_destination("a")];
+        let mut editing = DestinationForm::edit(&saved[0]);
+        assert!(!editing.is_blank());
+        assert!(!editing.is_dirty(&saved));
+        editing.routed_cidrs = "10.0.0.0/8".into();
+        assert!(editing.is_dirty(&saved));
+        editing.routed_cidrs.clear();
+        assert!(!editing.is_dirty(&saved));
+        editing.relay_quic_addr_discovery = false;
+        assert!(editing.is_dirty(&saved));
+    }
+
+    /// The server's settings form has something to lose once it differs
+    /// from the server; its setup form never does.
+    #[test]
+    fn a_server_form_knows_what_was_changed() {
+        let current = valid_server_form().validate(None).unwrap();
+        assert!(!ServerForm::add().is_dirty(None));
+        assert!(!valid_server_form().is_dirty(None));
+
+        let mut form = ServerForm::edit(&current);
+        assert!(!form.is_dirty(Some(&current)));
+        form.relay_urls = "https://relay.example".into();
+        assert!(form.is_dirty(Some(&current)));
+        form.relay_urls.clear();
+        form.direct_paths.exclude_vpn_paths = !form.direct_paths.exclude_vpn_paths;
+        assert!(form.is_dirty(Some(&current)));
+    }
+
+    /// A form to add a forward is blank until something is entered.
+    #[test]
+    fn a_forward_form_knows_what_was_entered() {
+        let mut form = ForwardForm::add();
+        assert!(form.is_blank());
+        // The Enabled tick is not something entered.
+        form.enabled = false;
+        assert!(form.is_blank());
+        form.local_port = "8".into();
+        assert!(!form.is_blank());
+        assert!(!ForwardForm::edit(&existing_forward("f", 8080)).is_blank());
     }
 }
