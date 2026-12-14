@@ -28,6 +28,7 @@ mod nc;
 #[cfg(windows)]
 mod pipe_security;
 mod prompt;
+mod status;
 mod tui;
 
 use flextunnel_core::app;
@@ -245,6 +246,27 @@ enum ClientAction {
         #[arg(short = 'n', long)]
         name: Option<String>,
     },
+    /// Print the status of a running client: its listeners, its destinations
+    /// with their state and, for a connected one, the connection's paths
+    /// (direct or relay, and which is in use) and its custom relays' health,
+    /// and its port forwards. Asking never makes a destination connect. The
+    /// client is picked the same way as for `client control`; when it is not
+    /// running, this says so and exits 0.
+    Status {
+        /// Config file path (TOML) of the client to query. With no flags,
+        /// ~/.config/flextunnel/client.toml selects it.
+        #[arg(short = 'c', long)]
+        config: Option<PathBuf>,
+        /// Query the client with this name directly (overrides the config
+        /// file).
+        #[arg(short = 'n', long)]
+        name: Option<String>,
+        /// Print the status as JSON: `"state": "running"` with the client's
+        /// snapshot and a `connections` object of each connected
+        /// destination's paths, or `"state": "not_running"`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Relay stdin/stdout through the running client to HOST:PORT behind one
     /// of its destinations, for SSH's `ProxyCommand`:
     /// `ProxyCommand flextunnel client nc %h %p`. HOST is routed like a port
@@ -276,12 +298,14 @@ fn log_version() {
 /// Whether the command runs with the stderr logger. Not for `client start
 /// --quick`, whose in-process TUI must own the terminal without a logger
 /// writing over it, nor `client nc`, which runs under ssh and only reports
-/// its own errors.
+/// its own errors, nor `client status`, whose output is all it prints.
 fn wants_logger(command: &Command) -> bool {
     !matches!(
         command,
         Command::Client {
-            action: ClientAction::Start { quick: true, .. } | ClientAction::Nc { .. }
+            action: ClientAction::Start { quick: true, .. }
+                | ClientAction::Nc { .. }
+                | ClientAction::Status { .. }
         }
     )
 }
@@ -300,6 +324,10 @@ fn main() -> Result<()> {
         Command::Client {
             action: ClientAction::Control { config, name },
         } => tui::run(config, name),
+        // Runs its own small runtime, like `client control`.
+        Command::Client {
+            action: ClientAction::Status { config, name, json },
+        } => status::run(config, name, json),
         // Runs its own small runtime, like `client control`.
         Command::Client {
             action:
@@ -852,6 +880,21 @@ mod cli_tests {
             Command::Client {
                 action: ClientAction::Control { name: Some(name), config: None }
             } if name == "work"
+        ));
+        let args = Args::try_parse_from([
+            "flextunnel",
+            "client",
+            "status",
+            "-c",
+            "work.toml",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Client {
+                action: ClientAction::Status { name: None, config: Some(config), json: true }
+            } if config == Path::new("work.toml")
         ));
         // `nc` with no selector uses the default client; HOST and PORT follow.
         let args = Args::try_parse_from([

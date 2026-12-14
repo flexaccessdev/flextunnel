@@ -14,6 +14,7 @@ use crate::ipc::{
 };
 
 use super::{App, Mode};
+use crate::status::Report;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
@@ -413,6 +414,62 @@ fn footer_line(app: &App) -> Line<'static> {
     Line::from(Span::styled(hints, DIM))
 }
 
+/// The panel's content as plain text, for `client status`: the client header,
+/// then each destination's row and details, with the connection path of a
+/// connected one, then the port forwards. Built from the panel's own lines so
+/// the two say the same thing.
+pub(super) fn plain_report(report: &Report) -> String {
+    let s = &report.snapshot;
+    let mut out = String::new();
+    let mut push = |indent: &str, lines: Vec<Line<'_>>| {
+        for line in lines {
+            let text: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            let text = text.trim_end();
+            if !text.is_empty() {
+                out.push_str(indent);
+                out.push_str(text);
+            }
+            out.push('\n');
+        }
+    };
+
+    push("", header_lines(s));
+    push(
+        "",
+        vec![Line::default(), section("Destinations:".to_string())],
+    );
+    if s.destinations.is_empty() {
+        push("  ", destination_lines(&s.destinations, 0));
+    }
+    for (i, d) in s.destinations.iter().enumerate() {
+        // No row is the panel's highlighted one.
+        push("", destination_lines(std::slice::from_ref(d), 1));
+        push("    ", details_lines(d, &s.status_page_host));
+        if let Some(connection) = report.connections.get(&d.name) {
+            push(
+                "    ",
+                vec![Line::default(), section("Connection path:".to_string())],
+            );
+            push("    ", conn_path_lines(connection));
+        }
+        if i + 1 < s.destinations.len() {
+            push("", vec![Line::default()]);
+        }
+    }
+    push(
+        "",
+        vec![Line::default(), section("Port forwards:".to_string())],
+    );
+    // Forward rows carry their own indent; the "none" line does not.
+    let indent = if s.forwards.is_empty() { "  " } else { "" };
+    push(indent, forward_lines(&s.forwards));
+    out
+}
+
 /// A centered `width` x `height` rect clamped to `area`.
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
@@ -567,5 +624,69 @@ mod tests {
             "{}",
             rows.join("\n")
         );
+    }
+
+    #[test]
+    fn plain_report_shows_each_destination_and_a_connected_ones_path() {
+        let mut up = destination("m1", DestState::Connected);
+        up.connected_secs = Some(65);
+        up.open_streams = 2;
+        let report = Report {
+            snapshot: StatusSnapshot {
+                name: "work".into(),
+                socks_addr: Some("127.0.0.1:1080".parse().unwrap()),
+                http_addr: None,
+                status_page_host: "flextunnel.internal".into(),
+                idle_timeout_secs: None,
+                destinations: vec![up, destination("m2", DestState::Idle)],
+                forwards: Vec::new(),
+            },
+            connections: [(
+                "m1".to_string(),
+                WireConnSnapshot {
+                    paths: vec![
+                        crate::ipc::WireConnPath {
+                            kind: "direct".into(),
+                            display: "Direct 192.0.2.1:5000".into(),
+                            selected: true,
+                        },
+                        crate::ipc::WireConnPath {
+                            kind: "relay".into(),
+                            display: "Relay https://relay.example/".into(),
+                            selected: false,
+                        },
+                    ],
+                    custom_relays: Vec::new(),
+                },
+            )]
+            .into(),
+        };
+        let text = plain_report(&report);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with("work   socks5 127.0.0.1:1080   http off"),
+            "{text}"
+        );
+        assert!(
+            lines.contains(&"  m1  ● connected  for 1m 05s  2 open"),
+            "{text}"
+        );
+        assert!(
+            lines.contains(&"  m2  ● idle  connects on first use"),
+            "{text}"
+        );
+        assert!(lines.contains(&"    Connection path:"), "{text}");
+        assert!(
+            lines.contains(&"    Direct 192.0.2.1:5000  ● active"),
+            "{text}"
+        );
+        assert!(
+            lines.contains(&"    Relay https://relay.example/"),
+            "{text}"
+        );
+        // Only the connected destination has a path section.
+        assert_eq!(text.matches("Connection path:").count(), 1, "{text}");
+        assert!(text.ends_with("Port forwards:\n  no port forwards — declare them as [[forwards]] in the client config\n"), "{text}");
+        assert!(!lines.iter().any(|l| l.ends_with(' ')), "{text}");
     }
 }

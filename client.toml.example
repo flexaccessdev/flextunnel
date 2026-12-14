@@ -17,8 +17,9 @@
 # CLI flags override the top-level values. Unknown keys are rejected.
 
 # Optional name of this client instance. It keys the single-instance lock and
-# the control socket, so `flextunnel client control` and `flextunnel client nc`
-# find the running client from this config (or with `-n <name>`), and two
+# the control socket, so `flextunnel client control`, `flextunnel client status`
+# and `flextunnel client nc` find the running client from this config (or with
+# `-n <name>`), and two
 # clients can run side by side under different names. Lowercase letters,
 # digits, `-` and `_`. Default: "default".
 # name = "work"

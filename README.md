@@ -140,8 +140,8 @@ User guides live on flexaccess.dev:
 
 - [Get started with the CLI](https://flexaccess.dev/flextunnel/cli) — the
   client on Linux, macOS and Windows: install, its key, destinations,
-  `--quick`, the status pages, `client control`, and running a client under
-  systemd.
+  `--quick`, the status pages, `client control` and `client status`, and
+  running a client under systemd.
 - [Set up a server on Linux](https://flexaccess.dev/flextunnel/server) — keys,
   authorized clients, the server config, systemd or a container, and relays.
   On macOS and Windows, the desktop app runs the server.
