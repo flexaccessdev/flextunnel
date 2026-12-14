@@ -313,6 +313,30 @@ impl Armed {
     const EXPIRY: Duration = Duration::from_secs(8);
 }
 
+impl Message {
+    /// Whether a discard asked about (see [`App::holds_unsaved_form`]) is
+    /// still asked after this: after what the user did not do — the clock,
+    /// a window event, a result coming in — and at the clicks it holds
+    /// back, which answer it themselves.
+    fn keeps_discard_question(&self) -> bool {
+        match self {
+            Message::Tick
+            | Message::SetupTray
+            | Message::TrayIcon(_)
+            | Message::WindowOpened
+            | Message::WindowClosed(_)
+            | Message::ServerRoutesFetched(..)
+            | Message::ExportPicked(_)
+            | Message::ImportPicked(_)
+            | Message::Select(_)
+            | Message::AddDestination
+            | Message::SetUpServer => true,
+            Message::TrayMenu(id) => id == tray::MENU_SET_UP_SERVER,
+            _ => false,
+        }
+    }
+}
+
 /// Take a click on a two-click action at `now`: whether it is the confirming
 /// one. The first click arms `what` (in place of whatever was armed) and the
 /// next one on it confirms — unless it follows too closely to be meant (see
@@ -2131,6 +2155,12 @@ impl App {
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
+        // A discard that was asked about is answered by what the user does
+        // next: the same kind of click discards, and anything else —
+        // dismissing the question, typing on — withdraws it.
+        if !message.keeps_discard_question() {
+            self.drop_discard_guard();
+        }
         match message {
             Message::Tick => {
                 self.refresh();
@@ -2195,17 +2225,14 @@ impl App {
                 self.notice = None;
                 Task::none()
             }
+            // A known limit: the field focused is not scrolled into view (iced
+            // has no operation for it), so Tab past the fold of a long form —
+            // the destination's relay fields in a small window — focuses a
+            // field that has to be scrolled to.
             Message::FocusNext => iced::widget::operation::focus_next(),
             Message::FocusPrevious => iced::widget::operation::focus_previous(),
             Message::Escape => {
-                if self.conn_path_modal.take().is_some() {
-                } else if let Some(armed) = self.confirm.take() {
-                    // The notice that said a second click discards the form
-                    // goes with it.
-                    if armed.what == Confirm::DiscardForm {
-                        self.notice = None;
-                    }
-                } else {
+                if self.conn_path_modal.take().is_none() && self.confirm.take().is_none() {
                     self.notice = None;
                 }
                 Task::none()
@@ -2334,16 +2361,21 @@ impl App {
                 },
                 Message::ExportPicked,
             ),
-            Message::ImportClient => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .add_filter("JSON", &["json"])
-                        .pick_file()
-                        .await
-                        .map(|file| file.path().to_path_buf())
-                },
-                Message::ImportPicked,
-            ),
+            Message::ImportClient => {
+                if self.import_waits_for_form() {
+                    return Task::none();
+                }
+                Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .add_filter("JSON", &["json"])
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_path_buf())
+                    },
+                    Message::ImportPicked,
+                )
+            }
             Message::ExportPicked(path) => {
                 if let Some(path) = path {
                     match config::export_client(&path, &self.client) {
@@ -2361,7 +2393,11 @@ impl App {
                 Task::none()
             }
             Message::ImportPicked(path) => {
-                if let Some(path) = path {
+                // Asked again: the form may have been typed into while the
+                // file was picked.
+                if let Some(path) = path
+                    && !self.import_waits_for_form()
+                {
                     self.import_client(&path);
                 }
                 Task::none()
@@ -2470,7 +2506,6 @@ impl App {
             }
             Message::DestinationFormCancel => {
                 self.destination_form = None;
-                self.drop_discard_guard();
                 Task::none()
             }
             Message::AddKey => {
@@ -2605,12 +2640,7 @@ impl App {
                 self.forward_form = None;
                 Task::none()
             }
-            Message::SetUpServer => {
-                if self.holds_unsaved_form() {
-                    return Task::none();
-                }
-                self.set_up_server()
-            }
+            Message::SetUpServer => self.set_up_server(),
             Message::BeginServerSetup => {
                 if self.server.is_none() {
                     self.close_forms();
@@ -2705,7 +2735,6 @@ impl App {
             }
             Message::ServerFormCancel => {
                 self.server_form = None;
-                self.drop_discard_guard();
                 Task::none()
             }
             Message::AuthorizeClient => {
@@ -2972,11 +3001,14 @@ impl App {
             return Task::none();
         };
         // Show what is missing; with nowhere to go yet, that is a destination
-        // (its form open).
-        self.close_forms();
-        self.selection = Selection::Client;
-        if self.client.destinations.is_empty() {
-            self.destination_form = Some(DestinationForm::default());
+        // (its form open). A form with changes that are not saved stays as it
+        // is — the tray's menu leads here too — and is told over.
+        if !self.has_unsaved_form() {
+            self.close_forms();
+            self.selection = Selection::Client;
+            if self.client.destinations.is_empty() {
+                self.destination_form = Some(DestinationForm::default());
+            }
         }
         self.note(blocker);
         self.show_window()
@@ -3043,21 +3075,28 @@ impl App {
     /// saved: the first such click says so, and the next goes through and
     /// discards them. Cancel in the form itself is not asked twice.
     fn holds_unsaved_form(&mut self) -> bool {
-        let unsaved = (self.destination_form.as_ref())
-            .is_some_and(|form| form.is_dirty(&self.client.destinations))
-            || (self.server_form.as_ref()).is_some_and(|form| form.is_dirty(self.server.as_ref()));
-        if !unsaved || self.confirmed(Confirm::DiscardForm) {
+        if !self.has_unsaved_form() || self.confirmed(Confirm::DiscardForm) {
             return false;
         }
-        self.note(
+        // Not through `say`, which withdraws the question this one asks.
+        self.notice = Some(Notice::new(
+            NoticeKind::Note,
             "This form has changes that are not saved. Click again to discard them, or save \
              the form first.",
-        );
+        ));
         true
     }
 
-    /// The form [`Self::holds_unsaved_form`] held is gone by its own Cancel:
-    /// so is the question it asked, and the notice that asked it.
+    /// Whether the open destination or server settings form has changes that
+    /// are not saved.
+    fn has_unsaved_form(&self) -> bool {
+        (self.destination_form.as_ref())
+            .is_some_and(|form| form.is_dirty(&self.client.destinations))
+            || (self.server_form.as_ref()).is_some_and(|form| form.is_dirty(self.server.as_ref()))
+    }
+
+    /// Withdraw the question [`Self::holds_unsaved_form`] asked, with the
+    /// notice that asked it.
     fn drop_discard_guard(&mut self) {
         if self.confirming(&Confirm::DiscardForm) {
             self.confirm = None;
@@ -3067,17 +3106,26 @@ impl App {
 
     /// Say that something was done.
     fn done(&mut self, text: impl Into<String>) {
-        self.notice = Some(Notice::new(NoticeKind::Done, text));
+        self.say(NoticeKind::Done, text.into());
     }
 
     /// Say something to know or to do next.
     fn note(&mut self, text: impl Into<String>) {
-        self.notice = Some(Notice::new(NoticeKind::Note, text));
+        self.say(NoticeKind::Note, text.into());
     }
 
     /// Say that something did not work.
     fn failed(&mut self, text: impl Into<String>) {
-        self.notice = Some(Notice::new(NoticeKind::Failed, text));
+        self.say(NoticeKind::Failed, text.into());
+    }
+
+    /// Put a notice up, in place of the one that was: a discard that one
+    /// asked about is no longer asked.
+    fn say(&mut self, kind: NoticeKind, text: String) {
+        if self.confirming(&Confirm::DiscardForm) {
+            self.confirm = None;
+        }
+        self.notice = Some(Notice::new(kind, text));
     }
 
     /// Let go of what has been up long enough: a notice that something was
@@ -3106,6 +3154,11 @@ impl App {
     fn set_up_server(&mut self) -> Task<Message> {
         // Already showing it (a setup form half filled in, say): left as is.
         if self.selection != Selection::Server || self.destination_form.is_some() {
+            // A form with changes is asked about first — in the window, which
+            // the tray's menu leads here without.
+            if self.holds_unsaved_form() {
+                return self.show_window();
+            }
             self.close_forms();
         }
         self.selection = Selection::Server;
@@ -3160,8 +3213,12 @@ impl App {
         }
         // Show what is missing: the identity secret or the authentication key
         // is not in the keychain (the pane offers importing it or a new one).
-        self.selection = Selection::Server;
-        self.close_forms();
+        // A form with changes that are not saved stays as it is, and is told
+        // over.
+        if !self.has_unsaved_form() {
+            self.selection = Selection::Server;
+            self.close_forms();
+        }
         if let Some(blocker) = server.start_blocker() {
             self.note(blocker);
         }
@@ -3764,6 +3821,21 @@ impl App {
         self.controller.set_forwards(self.client.forwards.clone());
     }
 
+    /// Whether an import has to wait, and say so if it does: it closes the
+    /// destination's form, and one with changes that are not saved is not
+    /// closed unasked.
+    fn import_waits_for_form(&mut self) -> bool {
+        let unsaved = (self.destination_form.as_ref())
+            .is_some_and(|form| form.is_dirty(&self.client.destinations));
+        if unsaved {
+            self.note(
+                "Save or cancel the destination's form first: an import closes it, and its \
+                 changes are not saved.",
+            );
+        }
+        unsaved
+    }
+
     fn import_client(&mut self, path: &std::path::Path) {
         let merged = config::import_client(path)
             .map_err(|e| format!("{e:#}"))
@@ -3790,8 +3862,12 @@ impl App {
             }
             return;
         }
-        // Imported: a form opened on the settings from before is obsolete.
-        self.close_forms();
+        // Imported: a form opened on a destination or a forward from before
+        // is obsolete, and so is a click asked of one. The other forms — the
+        // server's above all — are on what an import leaves alone.
+        self.destination_form = None;
+        self.forward_form = None;
+        self.confirm = None;
         // A replaced forward comes back stopped, like any fresh load; the
         // session (if live) reconciles to the merged list.
         for id in &summary.forwards_replaced {
@@ -5355,6 +5431,33 @@ mod tests {
 
         for kind in [NoticeKind::Note, NoticeKind::Failed] {
             assert!(!Notice::new(kind, "x").expired(secs(3600)));
+        }
+    }
+
+    /// The question a held discard asks stands for one action: a dismissed
+    /// warning, or a form typed on, leaves no click armed behind it.
+    #[test]
+    fn a_discard_asked_about_is_withdrawn_by_anything_else_the_user_does() {
+        // Not by what merely happens, and not by the clicks it holds back.
+        for kept in [
+            Message::Tick,
+            Message::Select(Selection::Client),
+            Message::AddDestination,
+            Message::SetUpServer,
+            Message::TrayMenu(tray::MENU_SET_UP_SERVER.to_string()),
+        ] {
+            assert!(kept.keeps_discard_question(), "{kept:?}");
+        }
+        for withdraws in [
+            Message::DismissNotice,
+            Message::Escape,
+            Message::DestinationNameChanged("n".into()),
+            Message::ServerRoutedDomainsChanged("d".into()),
+            Message::CopyText("x".into()),
+            Message::DestinationFormCancel,
+            Message::TrayMenu(tray::MENU_TOGGLE_CLIENT.to_string()),
+        ] {
+            assert!(!withdraws.keeps_discard_question(), "{withdraws:?}");
         }
     }
 

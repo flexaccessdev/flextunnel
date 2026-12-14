@@ -790,11 +790,14 @@ fn detail_pane(app: &App) -> Element<'_, Message> {
     } else {
         0.0
     };
-    let pane = container(content).padding(16).width(Fill).height(Fill);
-    match &app.notice {
-        Some(notice) => stack![pane, notice_bar(notice, lift)].into(),
-        None => pane.into(),
+    // The notice's layer comes and goes over a stack that is always there:
+    // a pane that became a stack's when a notice came up would be built
+    // anew, scrolled back to its top and with no field focused.
+    let mut layers = stack![container(content).padding(16).width(Fill).height(Fill)];
+    if let Some(notice) = &app.notice {
+        layers = layers.push(notice_bar(notice, lift));
     }
+    layers.into()
 }
 
 /// The notice, as a layer over the bottom of the detail pane, `lift` above
@@ -1493,7 +1496,8 @@ fn forward_card<'a>(app: &'a App, forward: &'a PortForward) -> Element<'a, Messa
 
     // The controls share the name's line, and the route under it has the
     // card's whole width: a destination's loopback name fits on one line.
-    let header = row![title, space().width(Fill), controls]
+    // The name has what the controls leave, however long it is.
+    let header = row![title.width(Fill), controls]
         .spacing(12)
         .align_y(Center);
     let mut info = column![header, route].spacing(5).width(Fill);
