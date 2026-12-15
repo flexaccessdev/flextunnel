@@ -21,13 +21,11 @@
 mod view;
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use tokio::sync::mpsc;
 
-use crate::instance;
 use crate::ipc::{
     DestinationRow, IpcClient, IpcCmd, Request, Response, StatusSnapshot, WireConnSnapshot,
 };
@@ -93,15 +91,13 @@ struct App {
     notice: Option<String>,
 }
 
-pub fn run(config_path: Option<PathBuf>, name: Option<String>) -> Result<()> {
-    let located = instance::locate(config_path, name)?;
-
+pub fn run() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
 
-    let Some(client) = rt.block_on(IpcClient::connect(&located.name))? else {
-        eprintln!("{}", located.not_running());
+    let Some(client) = rt.block_on(IpcClient::connect())? else {
+        eprintln!("{}", crate::ipc::NOT_RUNNING);
         std::process::exit(1);
     };
     let mut backend = IpcBackend { rt, client };
@@ -330,7 +326,6 @@ mod tests {
 
     fn app(names: &[&str]) -> App {
         App::new(StatusSnapshot {
-            name: "work".into(),
             socks_addr: None,
             http_addr: None,
             status_page_host: "flextunnel.internal".into(),

@@ -9,12 +9,10 @@
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::instance;
 use crate::ipc::{DestState, IpcClient, Request, Response, StatusSnapshot, WireConnSnapshot};
 use crate::tui;
 
@@ -41,20 +39,17 @@ struct JsonReport<'a> {
 
 /// The `--json` document when nothing listens on the client's control socket.
 #[derive(Serialize)]
-struct JsonNotRunning<'a> {
+struct JsonNotRunning {
     state: &'static str,
-    name: &'a str,
 }
 
-pub fn run(config_path: Option<PathBuf>, name: Option<String>, json: bool) -> Result<()> {
-    let located = instance::locate(config_path, name)?;
-
+pub fn run(json: bool) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let report = rt.block_on(async {
-        match IpcClient::connect(&located.name).await? {
-            Some(client) => fetch(&located.name, client).await.map(Some),
+        match IpcClient::connect().await? {
+            Some(client) => fetch(client).await.map(Some),
             None => Ok(None),
         }
     })?;
@@ -71,10 +66,9 @@ pub fn run(config_path: Option<PathBuf>, name: Option<String>, json: bool) -> Re
         }
         (None, true) => print_json(&JsonNotRunning {
             state: "not_running",
-            name: &located.name,
         }),
         (None, false) => {
-            println!("{}", located.not_running());
+            println!("{}", crate::ipc::NOT_RUNNING);
             Ok(())
         }
     }
@@ -90,7 +84,7 @@ pub fn run(config_path: Option<PathBuf>, name: Option<String>, json: bool) -> Re
 /// A destination that disconnected between the two answers has no paths left;
 /// it gets no `connections` entry, rather than one saying it is not connected
 /// next to a state that says it is.
-async fn fetch(name: &str, mut client: IpcClient) -> Result<Report> {
+async fn fetch(mut client: IpcClient) -> Result<Report> {
     let snapshot = match client.request(&Request::Status).await? {
         Response::Status(snapshot) => *snapshot,
         Response::Error { message } => bail!("{message}"),
@@ -102,11 +96,11 @@ async fn fetch(name: &str, mut client: IpcClient) -> Result<Report> {
         if d.state != DestState::Connected {
             continue;
         }
-        let (instance, destination) = (name.to_string(), d.name.clone());
+        let destination = d.name.clone();
         let permits = Arc::clone(&permits);
         asks.spawn(async move {
             let _permit = permits.acquire_owned().await?;
-            let Some(mut client) = IpcClient::connect(&instance).await? else {
+            let Some(mut client) = IpcClient::connect().await? else {
                 bail!("The client stopped while its status was read");
             };
             let request = Request::ConnPath {
@@ -146,7 +140,6 @@ mod tests {
     #[test]
     fn json_report_nests_connections_by_destination() {
         let snapshot = StatusSnapshot {
-            name: "work".into(),
             socks_addr: Some("127.0.0.1:1080".parse().unwrap()),
             http_addr: None,
             status_page_host: "flextunnel.internal".into(),
@@ -186,7 +179,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value["state"], "running");
-        assert_eq!(value["name"], "work");
         assert_eq!(value["socks_addr"], "127.0.0.1:1080");
         assert_eq!(value["destinations"][0]["state"], "connected");
         let path = &value["connections"]["m1"]["paths"][0];
@@ -195,12 +187,8 @@ mod tests {
 
         let value = serde_json::to_value(JsonNotRunning {
             state: "not_running",
-            name: "work",
         })
         .unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({"state": "not_running", "name": "work"})
-        );
+        assert_eq!(value, serde_json::json!({"state": "not_running"}));
     }
 }

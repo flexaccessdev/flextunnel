@@ -12,17 +12,12 @@
 # One client reaches any number of servers. Each `[[destinations]]` table below
 # gives a server a name; the client connects to a server only when
 # something is actually sent to it, and closes the connection again once it
-# has been unused for a while.
+# has been unused for a while. So a user runs one client: a second
+# `client start` refuses to run while it does, and `flextunnel client control`,
+# `flextunnel client status` and `flextunnel client nc` reach it with no flags.
+# `--quick` sessions have no instance limit and run alongside it.
 #
 # CLI flags override the top-level values. Unknown keys are rejected.
-
-# Optional name of this client instance. It keys the single-instance lock and
-# the control socket, so `flextunnel client control`, `flextunnel client status`
-# and `flextunnel client nc` find the running client from this config (or with
-# `-n <name>`), and two
-# clients can run side by side under different names. Lowercase letters,
-# digits, `-` and `_`. Default: "default".
-# name = "work"
 
 # Optional local SOCKS5 listener port. Unset means disabled. Listeners bind
 # 127.0.0.1 only (they are unauthenticated, so they are never exposed beyond

@@ -1,14 +1,15 @@
-//! Per-user client single-instance locks: one client per (user, instance
-//! name) — see `instance.rs` — so two clients started from the same config
-//! cannot run at once, while clients with different names coexist. (The server
-//! lock, one per identity, is shared with the desktop app and lives in
+//! The per-user client single-instance lock: one `flextunnel client start` per
+//! user. One client reaches any number of servers, each connected only while
+//! in use, so a second one is never needed; `client start --quick` takes no
+//! lock and runs alongside it. (The server lock, one per identity, is shared
+//! with the desktop app and lives in
 //! [`flextunnel_core::server::acquire_server_lock`].)
 //!
-//! The lock files live under the user's own config dir
-//! (`~/.config/flextunnel/`), so each user gets independent locks. This guards
-//! against the accidental misconfiguration of launching two processes with
-//! the same identity. The locking mechanics live in
-//! [`flextunnel_core::lock`]; this module only picks the per-user paths.
+//! The lock file lives under the user's own config dir
+//! (`~/.config/flextunnel/`), so each user gets an independent lock. This
+//! guards against the accidental misconfiguration of launching two clients.
+//! The locking mechanics live in [`flextunnel_core::lock`]; this module only
+//! picks the per-user path.
 //!
 //! The client lock is deliberately a dedicated file rather than the control
 //! socket: a Unix socket file persists after a crash and offers no
@@ -18,22 +19,29 @@
 
 use anyhow::{Context, Result};
 use flextunnel_core::lock::InstanceLock;
+use std::path::PathBuf;
 
-use crate::instance;
+/// The per-user directory holding the client's lock and, on Unix, its control
+/// socket (`~/.config/flextunnel`), matching the config-file convention in
+/// [`flextunnel_core::config`]. Errors if the home dir is unknown — there is
+/// deliberately no temp-dir fallback, which would let two clients each take a
+/// lock of their own.
+pub fn client_dir() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("Could not determine the home directory")?;
+    Ok(home.join(".config").join("flextunnel"))
+}
 
-/// Acquire the per-(user, instance name) client lock
-/// (`~/.config/flextunnel/client-<name>.lock`), held for the process lifetime.
-/// Holding it is also what makes removing a stale control socket before bind
-/// safe (see `ipc.rs`).
-pub fn acquire_client(name: &str) -> Result<InstanceLock> {
-    let path = instance::instance_dir()
+/// Acquire the user's client lock (`~/.config/flextunnel/client.lock`), held
+/// for the process lifetime. Holding it is also what makes removing a stale
+/// control socket before bind safe (see `ipc.rs`).
+pub fn acquire_client() -> Result<InstanceLock> {
+    let path = client_dir()
         .context("The client single-instance lock cannot be enforced")?
-        .join(format!("client-{name}.lock"));
+        .join("client.lock");
     InstanceLock::acquire(
         &path,
-        &format!(
-            "Another flextunnel client named '{name}' is already running. To run a second \
-             client alongside it, give this one a different `name` in its config."
-        ),
+        "Another flextunnel client is already running for this user. One client \
+         reaches every destination in its config; for a temporary second one, use \
+         `flextunnel client start --quick`.",
     )
 }

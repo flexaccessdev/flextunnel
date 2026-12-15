@@ -2,10 +2,9 @@
 //! commands that attach to it: `flextunnel client control`,
 //! `flextunnel client status` and `flextunnel client nc`.
 //!
-//! Transport: a Unix domain socket (`~/.config/flextunnel/client-<name>.sock`,
-//! a long name shortened — see [`socket_stem`]) or a Windows named pipe
-//! (`\\.\pipe\flextunnel-client-<user SID>-<name>`), where `<name>` is the
-//! client's instance name (see `instance.rs`). Protocol:
+//! Transport: a Unix domain socket (`~/.config/flextunnel/client.sock`) or a
+//! Windows named pipe (`\\.\pipe\flextunnel-client-<user SID>`) — one per
+//! user, as there is one client per user (see `lock.rs`). Protocol:
 //! JSON Lines, strict request → response over a long-lived connection. Both
 //! ends are this one binary and the repo has a no-compatibility policy, so
 //! there is no protocol version field.
@@ -21,19 +20,18 @@
 //! user's network and a tunnel reaches into it, so the Unix socket is chmod'd
 //! 0600 (owner only), in a 0700 directory. Windows pipe names are one
 //! machine-wide namespace and the default pipe descriptor lets Everyone read,
-//! so the name carries the user's SID (two users' clients of one name do not
-//! collide), each pipe instance gets an owner-only descriptor, and attaching
+//! so the name carries the user's SID (two users' clients do not collide),
+//! each pipe instance gets an owner-only descriptor, and attaching
 //! commands refuse a pipe another user owns (see `pipe_security.rs`).
 //!
 //! The socket is not the single-instance lock — see `lock.rs` for why. But
 //! *because* the caller holds that lock, unconditionally removing a stale
-//! socket file before bind is safe: no other live client of this instance can
-//! own it.
+//! socket file before bind is safe: no other live client of this user can own
+//! it.
 //!
-//! macOS caps `sun_path` at 104 bytes; the socket's file name is kept to
-//! [`MAX_SOCKET_FILE_NAME`] bytes whatever the instance name, so under
-//! `~/.config/flextunnel/` the path fits for a home directory of up to 50
-//! bytes. A longer home path still surfaces as a clear bind error.
+//! macOS caps `sun_path` at 104 bytes, which `~/.config/flextunnel/client.sock`
+//! fits for a home directory of up to 72 bytes. A longer home path surfaces as
+//! a clear bind error.
 
 use anyhow::{Context, Result};
 use flextunnel_core::forwards::validate_remote_host;
@@ -52,11 +50,15 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 // Windows derives everything from the pipe name; only the Unix socket path
-// lives under the instance dir.
+// lives under the client dir.
 #[cfg(unix)]
-use crate::instance;
+use crate::lock;
 #[cfg(windows)]
 use crate::pipe_security;
+
+/// What the attaching commands say when nothing listens on the control
+/// channel.
+pub const NOT_RUNNING: &str = "The flextunnel client is not running.";
 
 /// Cap on one JSON line in either direction.
 const MAX_LINE: usize = 1024 * 1024;
@@ -213,8 +215,6 @@ pub struct DestinationRow {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StatusSnapshot {
-    /// The client's instance name (see `instance.rs`).
-    pub name: String,
     pub socks_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
     /// Reserved host the client itself answers with its status page.
@@ -307,50 +307,28 @@ impl TunnelOpener for TunnelDialer {
 // Naming
 // ---------------------------------------------------------------------------
 
-/// Longest control-socket file name, in bytes: macOS's `sun_path` holds 103
-/// bytes plus a NUL, and `<home>/.config/flextunnel/` takes 20 past the home
-/// directory, so this fits under a home path of up to 50 bytes.
-#[cfg(any(unix, test))]
-const MAX_SOCKET_FILE_NAME: usize = 33;
-/// Longest stem — the part of the file name that comes from the instance name.
-#[cfg(any(unix, test))]
-const MAX_SOCKET_STEM: usize = MAX_SOCKET_FILE_NAME - "client-".len() - ".sock".len();
-
-/// The part of the control socket's file name that stands for the instance
-/// `name`: the name itself when it fits, else its start and a hash of all of
-/// it, joined by a `.` — which no instance name contains, so a shortened stem
-/// is never another instance's name. Only the socket file is named this way;
-/// the instance is still selected, locked and shown by its full name. The
-/// client that binds and the commands that attach both derive it here.
-#[cfg(any(unix, test))]
-fn socket_stem(name: &str) -> String {
-    if name.len() <= MAX_SOCKET_STEM {
-        return name.to_string();
-    }
-    // FNV-1a: fixed by definition, so every build names the socket alike.
-    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    let digest = format!("{:08x}", hash as u32);
-    // Instance names are ASCII, so any byte offset is a character boundary.
-    let kept = MAX_SOCKET_STEM - 1 - digest.len();
-    format!("{}.{digest}", &name[..kept])
-}
-
+/// Where the control channel is served: the socket file on Unix, the pipe name
+/// on Windows.
 #[cfg(unix)]
-fn socket_path(name: &str) -> Result<std::path::PathBuf> {
-    Ok(instance::instance_dir()?.join(format!("client-{}.sock", socket_stem(name))))
+type Address = std::path::PathBuf;
+#[cfg(windows)]
+type Address = String;
+
+/// This user's control socket, `~/.config/flextunnel/client.sock`. The client
+/// that binds and the commands that attach both derive it here.
+#[cfg(unix)]
+fn address() -> Result<Address> {
+    Ok(lock::client_dir()?.join("client.sock"))
 }
 
-/// The control pipe of this user's client named `name`. Pipe names are one
-/// machine-wide namespace, so the user's SID is part of it: another user's
-/// client of the same name gets a pipe of its own instead of finding this one
-/// taken. The client that serves and the commands that attach both derive it
-/// here.
+/// This user's control pipe. Pipe names are one machine-wide namespace, so the
+/// user's SID is part of it: another user's client gets a pipe of its own
+/// instead of finding this one taken. The client that serves and the commands
+/// that attach both derive it here.
 #[cfg(windows)]
-fn pipe_name(name: &str) -> std::io::Result<String> {
-    let sid = pipe_security::current_user_sid()?;
-    Ok(format!(r"\\.\pipe\flextunnel-client-{sid}-{name}"))
+fn address() -> Result<Address> {
+    let sid = pipe_security::current_user_sid().context("Failed to read the current user's SID")?;
+    Ok(format!(r"\\.\pipe\flextunnel-client-{sid}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -373,22 +351,20 @@ impl Drop for IpcServerGuard {
     }
 }
 
-/// Start serving the control channel for the instance `name`, opening `client
-/// nc` tunnels through `opener`. The caller must already hold the instance
-/// lock (that is what makes the stale-socket removal safe).
+/// Start serving this user's control channel, opening `client nc` tunnels
+/// through `opener`. The caller must already hold the client lock (that is
+/// what makes the stale-socket removal safe).
 pub fn spawn_ipc_server(
-    name: &str,
     tx: mpsc::Sender<IpcCmd>,
     opener: impl TunnelOpener,
 ) -> Result<IpcServerGuard> {
     #[cfg(unix)]
     {
-        spawn_unix(socket_path(name)?, tx, opener)
+        spawn_unix(address()?, tx, opener)
     }
     #[cfg(windows)]
     {
-        let pipe = pipe_name(name).context("Failed to read the current user's SID")?;
-        spawn_pipe(pipe, tx, opener)
+        spawn_pipe(address()?, tx, opener)
     }
 }
 
@@ -402,7 +378,7 @@ fn spawn_unix(
 
     // Owner-only directory before the bind: the socket is created with umask
     // permissions and only chmod'd below, so the directory is what keeps other
-    // users out in between. It usually exists already (the instance lock
+    // users out in between. It usually exists already (the client lock
     // creates it with umask permissions), so tighten it rather than only
     // creating it that way.
     if let Some(dir) = socket.parent() {
@@ -414,7 +390,7 @@ fn spawn_unix(
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("Failed to set permissions on {}", dir.display()))?;
     }
-    // Safe unconditionally: the instance lock guarantees no live owner.
+    // Safe unconditionally: the client lock guarantees no live owner.
     let _ = std::fs::remove_file(&socket);
     let listener = tokio::net::UnixListener::bind(&socket)
         .with_context(|| format!("Failed to bind control socket {}", socket.display()))?;
@@ -449,7 +425,7 @@ fn spawn_pipe(
 
     let sid = pipe_security::current_user_sid().context("Failed to read the current user's SID")?;
     // `first_pipe_instance` makes creation fail if another process already
-    // owns the name — defense in depth on top of the instance lock, and what
+    // owns the name — defense in depth on top of the client lock, and what
     // keeps another user's squatted pipe from being joined.
     let mut first = ServerOptions::new();
     first.first_pipe_instance(true);
@@ -754,23 +730,27 @@ type ClientStream = tokio::net::UnixStream;
 type ClientStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 pub struct IpcClient {
-    /// The instance name, kept so a request that had to discard its stream
-    /// (see [`request`]) can reconnect on the next call.
+    /// Where the client listens, kept so a request that had to discard its
+    /// stream (see [`request`]) can reconnect on the next call.
     ///
     /// [`request`]: IpcClient::request
-    name: String,
+    address: Address,
     /// `None` after a timed-out request left a half-consumed response on the
     /// wire; the next request reconnects before sending.
     stream: Option<BufReader<ClientStream>>,
 }
 
 impl IpcClient {
-    /// Connect to the running client with the given instance name. `Ok(None)`
-    /// means nothing is listening — the client is not running.
-    pub async fn connect(name: &str) -> Result<Option<Self>> {
-        match tokio::time::timeout(REQUEST_TIMEOUT, Self::open(name)).await {
+    /// Connect to this user's running client. `Ok(None)` means nothing is
+    /// listening — the client is not running.
+    pub async fn connect() -> Result<Option<Self>> {
+        Self::connect_to(address()?).await
+    }
+
+    async fn connect_to(address: Address) -> Result<Option<Self>> {
+        match tokio::time::timeout(REQUEST_TIMEOUT, Self::open(&address)).await {
             Ok(Ok(stream)) => Ok(Some(Self {
-                name: name.to_string(),
+                address,
                 stream: Some(BufReader::new(stream)),
             })),
             Ok(Err(e)) if is_not_running(&e) => Ok(None),
@@ -780,23 +760,21 @@ impl IpcClient {
     }
 
     #[cfg(unix)]
-    async fn open(name: &str) -> std::io::Result<ClientStream> {
-        let path = socket_path(name).map_err(|e| std::io::Error::other(e.to_string()))?;
+    async fn open(path: &Address) -> std::io::Result<ClientStream> {
         tokio::net::UnixStream::connect(path).await
     }
 
     #[cfg(windows)]
-    async fn open(name: &str) -> std::io::Result<ClientStream> {
+    async fn open(name: &Address) -> std::io::Result<ClientStream> {
         use tokio::net::windows::named_pipe::ClientOptions;
 
         const ERROR_PIPE_BUSY: i32 = 231;
-        let name = pipe_name(name)?;
         let sid = pipe_security::current_user_sid()?;
         // All pipe instances can be momentarily busy between one attacher
         // connecting and the server pre-creating the next instance; retry
         // briefly (the outer connect() timeout still bounds the wait).
         loop {
-            match ClientOptions::new().open(&name) {
+            match ClientOptions::new().open(name) {
                 // Only a pipe this user's client created is the client.
                 Ok(stream) => {
                     pipe_security::check_owner(&stream, &sid)?;
@@ -837,7 +815,7 @@ impl IpcClient {
 
     /// Re-establish the connection after a prior request discarded its stream.
     async fn reconnect(&mut self) -> Result<()> {
-        match tokio::time::timeout(REQUEST_TIMEOUT, Self::open(&self.name)).await {
+        match tokio::time::timeout(REQUEST_TIMEOUT, Self::open(&self.address)).await {
             Ok(Ok(stream)) => {
                 self.stream = Some(BufReader::new(stream));
                 Ok(())
@@ -866,7 +844,7 @@ impl IpcClient {
     ) -> Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
         let mut stream = match self.stream.take() {
             Some(stream) => stream,
-            None => BufReader::new(Self::open(&self.name).await?),
+            None => BufReader::new(Self::open(&self.address).await?),
         };
         let request = Request::Connect {
             host: host.to_string(),
@@ -928,7 +906,6 @@ mod tests {
 
     fn snapshot() -> StatusSnapshot {
         StatusSnapshot {
-            name: "work".into(),
             socks_addr: Some("127.0.0.1:1080".parse().unwrap()),
             http_addr: None,
             status_page_host: "flextunnel.internal".into(),
@@ -1040,42 +1017,45 @@ mod tests {
         tx
     }
 
+    /// A control address of this test's own, so parallel `cargo test` runs
+    /// never meet: a socket in a temp dir (kept alive by the returned guard),
+    /// or a pipe name carrying the process id (pipe names are machine-wide).
+    fn test_address(tag: &str) -> (Option<tempfile::TempDir>, Address) {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("client-{tag}.sock"));
+            (Some(dir), path)
+        }
+        #[cfg(windows)]
+        {
+            let pipe = format!(
+                r"\\.\pipe\flextunnel-client-test-{tag}-{}",
+                std::process::id()
+            );
+            (None, pipe)
+        }
+    }
+
+    /// Serve the stub session at `address` over the real platform transport.
+    fn spawn_at(address: Address) -> IpcServerGuard {
+        #[cfg(unix)]
+        {
+            spawn_unix(address, stub_session(), EchoOpener).unwrap()
+        }
+        #[cfg(windows)]
+        {
+            spawn_pipe(address, stub_session(), EchoOpener).unwrap()
+        }
+    }
+
     /// Spin up the real platform transport (UDS here, named pipe on Windows)
     /// against the stub session and drive it through the real `IpcClient`.
     #[tokio::test]
     async fn loopback_status_and_conn_path() {
-        // Unique per test run: instance names (and thus pipe names on
-        // Windows) are global, and parallel `cargo test` runs must not collide.
-        let instance = format!("test-ipc-{}", std::process::id());
-
-        #[cfg(unix)]
-        let (_dir, guard) = {
-            // Keep the socket out of the real ~/.config: bind at a temp path
-            // through the same internal entry point the public API uses.
-            let dir = tempfile::tempdir().unwrap();
-            let guard = spawn_unix(
-                dir.path().join(format!("client-{instance}.sock")),
-                stub_session(),
-                EchoOpener,
-            )
-            .unwrap();
-            (dir, guard)
-        };
-        #[cfg(windows)]
-        let guard = spawn_pipe(pipe_name(&instance).unwrap(), stub_session(), EchoOpener).unwrap();
-
-        #[cfg(unix)]
-        let mut client = {
-            let path = _dir.path().join(format!("client-{instance}.sock"));
-            IpcClient {
-                name: instance.clone(),
-                stream: Some(BufReader::new(
-                    tokio::net::UnixStream::connect(path).await.unwrap(),
-                )),
-            }
-        };
-        #[cfg(windows)]
-        let mut client = IpcClient::connect(&instance)
+        let (_dir, address) = test_address("ipc");
+        let guard = spawn_at(address.clone());
+        let mut client = IpcClient::connect_to(address)
             .await
             .unwrap()
             .expect("running");
@@ -1083,7 +1063,6 @@ mod tests {
         // Status.
         match client.request(&Request::Status).await.unwrap() {
             Response::Status(s) => {
-                assert_eq!(s.name, "work");
                 assert_eq!(s.destinations[0].name, "machine1");
             }
             other => panic!("expected Status, got {other:?}"),
@@ -1148,53 +1127,26 @@ mod tests {
     /// a way to attach fresh connections to it.
     struct Served {
         guard: IpcServerGuard,
-        #[cfg(unix)]
-        _dir: tempfile::TempDir,
-        #[cfg(unix)]
-        path: std::path::PathBuf,
-        #[cfg(windows)]
-        instance: String,
+        _dir: Option<tempfile::TempDir>,
+        address: Address,
     }
 
     impl Served {
-        fn start(name: &str) -> Self {
-            let instance = format!("test-{name}-{}", std::process::id());
-            #[cfg(unix)]
-            {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join(format!("client-{instance}.sock"));
-                let guard = spawn_unix(path.clone(), stub_session(), EchoOpener).unwrap();
-                Self {
-                    guard,
-                    _dir: dir,
-                    path,
-                }
-            }
-            #[cfg(windows)]
-            {
-                let pipe = pipe_name(&instance).unwrap();
-                let guard = spawn_pipe(pipe, stub_session(), EchoOpener).unwrap();
-                Self { guard, instance }
+        fn start(tag: &str) -> Self {
+            let (dir, address) = test_address(tag);
+            let guard = spawn_at(address.clone());
+            Self {
+                guard,
+                _dir: dir,
+                address,
             }
         }
 
         async fn attach(&self) -> IpcClient {
-            #[cfg(unix)]
-            {
-                IpcClient {
-                    name: String::new(),
-                    stream: Some(BufReader::new(
-                        tokio::net::UnixStream::connect(&self.path).await.unwrap(),
-                    )),
-                }
-            }
-            #[cfg(windows)]
-            {
-                IpcClient::connect(&self.instance)
-                    .await
-                    .unwrap()
-                    .expect("running")
-            }
+            IpcClient::connect_to(self.address.clone())
+                .await
+                .unwrap()
+                .expect("running")
         }
     }
 
@@ -1270,58 +1222,6 @@ mod tests {
         copy.await.unwrap().unwrap();
     }
 
-    /// The socket's file name fits macOS's socket address limit for any
-    /// instance name, under a home directory of up to 50 bytes.
-    #[test]
-    fn the_socket_file_name_is_bounded() {
-        // Short names are used as they are.
-        for name in ["default", "work", &"x".repeat(MAX_SOCKET_STEM)] {
-            assert_eq!(socket_stem(name), name);
-        }
-        // Longer ones keep their start and gain a digest of the whole name.
-        let longest = "a".repeat(32);
-        let stem = socket_stem(&longest);
-        assert_eq!(stem.len(), MAX_SOCKET_STEM);
-        assert!(stem.starts_with("aaaaaaaaaaaa."), "{stem}");
-        assert_eq!(stem, socket_stem(&longest), "the same on every call");
-        // Names that share a start do not share a socket, and a shortened
-        // stem (it has a dot) is never some other instance's own name.
-        let sibling = format!("{}b", "a".repeat(31));
-        assert_ne!(socket_stem(&sibling), stem);
-
-        // `<50-byte home>/.config/flextunnel/client-<stem>.sock`, NUL included.
-        let home = format!("/{}", "h".repeat(49));
-        let path = format!("{home}/.config/flextunnel/client-{stem}.sock");
-        assert_eq!(home.len(), 50);
-        assert!(path.len() < 104, "{} bytes", path.len());
-        assert_eq!(format!("client-{stem}.sock").len(), MAX_SOCKET_FILE_NAME);
-    }
-
-    /// Bind and attach agree on the path of a long-named instance, and it is
-    /// short enough to bind where the unshortened name would not be.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_long_instance_name_binds_and_attaches() {
-        let name = "n".repeat(32);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir
-            .path()
-            .join(format!("client-{}.sock", socket_stem(&name)));
-        let guard = spawn_unix(path.clone(), stub_session(), EchoOpener).unwrap();
-        let mut client = IpcClient {
-            name: name.clone(),
-            stream: Some(BufReader::new(
-                tokio::net::UnixStream::connect(&path).await.unwrap(),
-            )),
-        };
-        assert!(matches!(
-            client.request(&Request::Status).await.unwrap(),
-            Response::Status(_)
-        ));
-        assert_eq!(socket_path(&name).unwrap().file_name(), path.file_name());
-        drop(guard);
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn socket_dir_is_tightened_to_owner_only() {
@@ -1365,9 +1265,9 @@ mod tests {
 
     #[tokio::test]
     async fn not_running_is_none() {
-        // No client is serving this instance name.
-        let missing = format!("test-missing-{}", std::process::id());
-        assert!(IpcClient::connect(&missing).await.unwrap().is_none());
+        // Nothing is serving this address.
+        let (_dir, address) = test_address("missing");
+        assert!(IpcClient::connect_to(address).await.unwrap().is_none());
     }
 
     #[tokio::test]

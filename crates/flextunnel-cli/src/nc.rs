@@ -10,26 +10,17 @@
 //! is `machine1.localhost.flextunnel.internal` reaches that machine's sshd.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use crate::instance;
 use crate::ipc::{self, IpcClient};
 
-pub fn run(
-    config_path: Option<PathBuf>,
-    name: Option<String>,
-    host: String,
-    port: u16,
-) -> Result<()> {
-    let located = instance::locate(config_path, name)?;
-
+pub fn run(host: String, port: u16) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let res = rt.block_on(async {
-        let Some(client) = IpcClient::connect(&located.name).await? else {
-            return Err(located.not_running());
+        let Some(client) = IpcClient::connect().await? else {
+            anyhow::bail!(ipc::NOT_RUNNING);
         };
         let tunnel = client.open_tunnel(&host, port).await?;
         relay(tunnel).await
