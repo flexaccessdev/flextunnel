@@ -13,6 +13,9 @@ document of their own.
   client ids and their pitfalls, a signaling-server path for prompt
   duplicate-server detection, and client-side acknowledgement and flagging
   of duplicates.
+- [Scriptable quick mode](quick-mode-roadmap.md): `--quick` on both sides
+  with no terminal: inputs as flags and stdin, JSON-lines output, and a
+  lifecycle a script can drive.
 - [Client blocking mode](#client-blocking-mode): refusing targets that no
   destination routes instead of connecting them directly.
 - [Under consideration](#under-consideration): items not yet planned.

@@ -219,6 +219,8 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
   own (dynamic configuration, for when uptime matters).
 - [`docs/http-proxy-roadmap.md`](docs/http-proxy-roadmap.md) — remaining HTTP
   proxy work.
+- [`docs/quick-mode-roadmap.md`](docs/quick-mode-roadmap.md) — scriptable
+  quick mode, for non-interactive use.
 - [`crates/flextunnel-desktop/README.md`](crates/flextunnel-desktop/README.md)
   — working on the desktop app: building, packaging and its layout.
 
