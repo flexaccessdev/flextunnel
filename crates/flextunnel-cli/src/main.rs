@@ -21,7 +21,6 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 mod client_session;
-mod instance;
 mod ipc;
 mod lock;
 mod nc;
@@ -167,8 +166,9 @@ enum ClientAction {
     /// config's `[[destinations]]`; each is connected on first use. Needs at
     /// least one flag: `-c`/other options load a config (the default
     /// ~/.config/flextunnel/client.toml when no -c is given), or `--quick`
-    /// prompts for the connection details without persisting them. Run with no
-    /// arguments to print this help.
+    /// prompts for the connection details without persisting them. One client
+    /// runs per user (`--quick` sessions aside). Run with no arguments to
+    /// print this help.
     #[command(arg_required_else_help = true)]
     Start {
         /// Config file path (TOML). CLI flags override file values. Without
@@ -228,39 +228,22 @@ enum ClientAction {
         /// made for this session (enter it on the quick server, which admits
         /// that key alone), and prompt for the server's EndpointId and key
         /// fingerprint (pairs with `server start --quick`). Nothing is
-        /// persisted.
+        /// persisted. Quick sessions have no instance limit: any number run at
+        /// once, alongside the user's one `client start` and each other.
         #[arg(long, conflicts_with_all = ["config", "auth_key", "auth_key_file"])]
         quick: bool,
     },
     /// Attach the read-only control panel to a running client: live status of
     /// its destinations and of its config-declared port forwards (in this
-    /// terminal). The client is identified by its name; with no flags, the
-    /// default config (~/.config/flextunnel/client.toml) gives it, else the
-    /// name `default`.
-    Control {
-        /// Config file path (TOML) of the client to attach to. With no flags,
-        /// ~/.config/flextunnel/client.toml selects it.
-        #[arg(short = 'c', long)]
-        config: Option<PathBuf>,
-        /// Attach by client name directly (overrides the config file).
-        #[arg(short = 'n', long)]
-        name: Option<String>,
-    },
+    /// terminal). A user runs one client at a time, so there is nothing to
+    /// pick.
+    Control,
     /// Print the status of a running client: its listeners, its destinations
     /// with their state and, for a connected one, the connection's paths
     /// (direct or relay, and which is in use) and its custom relays' health,
-    /// and its port forwards. Asking never makes a destination connect. The
-    /// client is picked the same way as for `client control`; when it is not
-    /// running, this says so and exits 0.
+    /// and its port forwards. Asking never makes a destination connect. When
+    /// the client is not running, this says so and exits 0.
     Status {
-        /// Config file path (TOML) of the client to query. With no flags,
-        /// ~/.config/flextunnel/client.toml selects it.
-        #[arg(short = 'c', long)]
-        config: Option<PathBuf>,
-        /// Query the client with this name directly (overrides the config
-        /// file).
-        #[arg(short = 'n', long)]
-        name: Option<String>,
         /// Print the status as JSON: `"state": "running"` with the client's
         /// snapshot and a `connections` object of each connected
         /// destination's paths, or `"state": "not_running"`.
@@ -271,18 +254,9 @@ enum ClientAction {
     /// of its destinations, for SSH's `ProxyCommand`:
     /// `ProxyCommand flextunnel client nc %h %p`. HOST is routed like a port
     /// forward: a destination's own name reaches that server's loopback, and
-    /// the destination connects if it is not connected. The client is picked
-    /// the same way as for `client control`.
+    /// the destination connects if it is not connected.
     #[command(arg_required_else_help = true)]
     Nc {
-        /// Config file path (TOML) of the client to use. With no flags,
-        /// ~/.config/flextunnel/client.toml selects it.
-        #[arg(short = 'c', long)]
-        config: Option<PathBuf>,
-        /// Use the client with this name directly (overrides the config
-        /// file).
-        #[arg(short = 'n', long)]
-        name: Option<String>,
         /// Target host: a destination's <name>.localhost.flextunnel.internal,
         /// or one a destination routes.
         host: String,
@@ -322,22 +296,16 @@ fn main() -> Result<()> {
         // loop (and a small runtime for the IPC calls), so it never enters the
         // shared multi-thread runtime below.
         Command::Client {
-            action: ClientAction::Control { config, name },
-        } => tui::run(config, name),
+            action: ClientAction::Control,
+        } => tui::run(),
         // Runs its own small runtime, like `client control`.
         Command::Client {
-            action: ClientAction::Status { config, name, json },
-        } => status::run(config, name, json),
+            action: ClientAction::Status { json },
+        } => status::run(json),
         // Runs its own small runtime, like `client control`.
         Command::Client {
-            action:
-                ClientAction::Nc {
-                    config,
-                    name,
-                    host,
-                    port,
-                },
-        } => nc::run(config, name, host, port),
+            action: ClientAction::Nc { host, port },
+        } => nc::run(host, port),
         Command::GenerateIrohKey {
             output,
             force,
@@ -517,7 +485,6 @@ async fn run_async(command: Command) -> Result<()> {
                 .await;
             }
             let cli = config::ClientConfig {
-                name: None, // config-file only; no CLI flag
                 socks_port,
                 http_port,
                 auth_key,
@@ -873,30 +840,21 @@ mod cli_tests {
     }
 
     #[test]
-    fn attaching_commands_select_a_client_by_name_or_config() {
-        let args = Args::try_parse_from(["flextunnel", "client", "control", "-n", "work"]).unwrap();
+    fn attaching_commands_take_no_client_selector() {
+        let args = Args::try_parse_from(["flextunnel", "client", "control"]).unwrap();
         assert!(matches!(
             args.command,
             Command::Client {
-                action: ClientAction::Control { name: Some(name), config: None }
-            } if name == "work"
+                action: ClientAction::Control
+            }
         ));
-        let args = Args::try_parse_from([
-            "flextunnel",
-            "client",
-            "status",
-            "-c",
-            "work.toml",
-            "--json",
-        ])
-        .unwrap();
+        let args = Args::try_parse_from(["flextunnel", "client", "status", "--json"]).unwrap();
         assert!(matches!(
             args.command,
             Command::Client {
-                action: ClientAction::Status { name: None, config: Some(config), json: true }
-            } if config == Path::new("work.toml")
+                action: ClientAction::Status { json: true }
+            }
         ));
-        // `nc` with no selector uses the default client; HOST and PORT follow.
         let args = Args::try_parse_from([
             "flextunnel",
             "client",
@@ -908,28 +866,19 @@ mod cli_tests {
         assert!(matches!(
             args.command,
             Command::Client {
-                action: ClientAction::Nc { name: None, config: None, host, port: 22 }
+                action: ClientAction::Nc { host, port: 22 }
             } if host == "machine1.localhost.flextunnel.internal"
         ));
-        let args = Args::try_parse_from([
-            "flextunnel",
-            "client",
-            "nc",
-            "-c",
-            "work.toml",
-            "machine1.internal",
-            "22",
-        ])
-        .unwrap();
-        assert!(matches!(
-            args.command,
-            Command::Client {
-                action: ClientAction::Nc {
-                    config: Some(_),
-                    ..
-                }
-            }
-        ));
+        for args in [
+            &["flextunnel", "client", "control", "-n", "work"][..],
+            &["flextunnel", "client", "status", "-c", "work.toml"],
+            &["flextunnel", "client", "nc", "-c", "work.toml", "h", "22"],
+        ] {
+            let Err(error) = Args::try_parse_from(args) else {
+                panic!("{args:?} must be rejected");
+            };
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{args:?}");
+        }
     }
 
     /// `--relay-quic-addr-discovery` takes its value, on both roles and

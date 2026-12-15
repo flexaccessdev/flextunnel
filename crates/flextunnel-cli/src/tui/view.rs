@@ -145,7 +145,10 @@ fn header_lines(s: &StatusSnapshot) -> Vec<Line<'static>> {
     };
     vec![
         Line::from(vec![
-            Span::styled(s.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "flextunnel client",
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
             Span::raw("   "),
             proxy("socks5", s.socks_addr),
             Span::raw("   "),
@@ -588,7 +591,6 @@ mod tests {
 
         let name = "a".repeat(63);
         let mut app = App::new(StatusSnapshot {
-            name: "work".into(),
             socks_addr: None,
             http_addr: None,
             status_page_host: "flextunnel.internal".into(),
@@ -633,7 +635,6 @@ mod tests {
         up.open_streams = 2;
         let report = Report {
             snapshot: StatusSnapshot {
-                name: "work".into(),
                 socks_addr: Some("127.0.0.1:1080".parse().unwrap()),
                 http_addr: None,
                 status_page_host: "flextunnel.internal".into(),
@@ -664,7 +665,7 @@ mod tests {
         let text = plain_report(&report);
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            lines[0].starts_with("work   socks5 127.0.0.1:1080   http off"),
+            lines[0].starts_with("flextunnel client   socks5 127.0.0.1:1080   http off"),
             "{text}"
         );
         assert!(

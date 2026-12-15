@@ -37,12 +37,9 @@ use crate::ipc::{
     self, DestinationRow, ForwardRow, ForwardRowState, IpcCmd, StatusSnapshot, WireConnPath,
     WireConnSnapshot, WireCustomRelay, WireForward,
 };
-use crate::{instance, lock};
+use crate::lock;
 
 pub async fn run(r: config::ResolvedClient) -> Result<()> {
-    // The instance name is the client's on-disk identity: lock and control
-    // socket.
-    let name = instance::instance_name(r.name.as_deref())?;
     let proxy_config = r.proxy_config()?;
     // Which keys this client proves, by the public key ID a server operator
     // adds to the authorized clients for each — never a secret, so logged
@@ -58,7 +55,7 @@ pub async fn run(r: config::ResolvedClient) -> Result<()> {
 
     // Held for the process lifetime; also what makes removing a stale control
     // socket safe (see ipc.rs).
-    let _lock = lock::acquire_client(&name)?;
+    let _lock = lock::acquire_client()?;
 
     // Validates the destinations (names, routes, one entry per server).
     // Nothing is bound or dialed by this.
@@ -78,7 +75,7 @@ pub async fn run(r: config::ResolvedClient) -> Result<()> {
         log::info!("Loaded {} port forward(s) from the config", forwards.len());
     }
 
-    let runtime = build_session(client, r.socks_port, r.http_port, name.clone(), forwards).await?;
+    let runtime = build_session(client, r.socks_port, r.http_port, forwards).await?;
     if runtime.state.socks_addr.is_none() && runtime.state.http_addr.is_none() {
         log::info!("No local proxy listeners configured; running in port-forward-only mode");
     }
@@ -87,7 +84,7 @@ pub async fn run(r: config::ResolvedClient) -> Result<()> {
     // the client, and the loop keeps running when the channel closes. `client
     // nc` tunnels go through the session's dialer, like the port forwards.
     drive_session(runtime, move |tx, _initial| {
-        ipc::spawn_ipc_server(&name, tx, dialer).map(IpcSink::Socket)
+        ipc::spawn_ipc_server(tx, dialer).map(IpcSink::Socket)
     })
     .await
 }
@@ -116,8 +113,9 @@ pub struct QuickSession {
 
 /// The self-contained `flextunnel client start --quick` session: an ephemeral
 /// client that runs the live control panel in *this* terminal instead of
-/// detaching. Unlike [`run`] it takes **no single-instance lock** and exposes
-/// **no control socket** — nothing is persisted and nothing else can attach.
+/// detaching. Unlike [`run`] it takes **no single-instance lock** — any number
+/// run at once, alongside the user's client and each other — and exposes **no
+/// control socket** — nothing is persisted and nothing else can attach.
 /// It reads no config, so it has no port forwards. The panel and the session
 /// talk over an in-process channel; quitting the panel drops its sender, closing
 /// the channel, which shuts the session down — so the tunnel disconnects rather
@@ -159,16 +157,8 @@ pub async fn run_quick(quick: QuickSession, client_key: ClientKey) -> Result<()>
         .map_err(|e| anyhow::anyhow!("{e}"))?,
     );
 
-    // No config, so no forwards (the panel cannot declare any). The name is
-    // display-only: no lock or socket is derived from it.
-    let runtime = build_session(
-        client,
-        quick.socks_port,
-        quick.http_port,
-        "quick".to_string(),
-        Vec::new(),
-    )
-    .await?;
+    // No config, so no forwards (the panel cannot declare any).
+    let runtime = build_session(client, quick.socks_port, quick.http_port, Vec::new()).await?;
 
     // Drive the self-contained panel over an in-process channel — no socket is
     // exposed, so `flextunnel client control` cannot attach. The panel runs a
@@ -198,14 +188,12 @@ struct SessionRuntime {
 /// Bind the enabled proxy front-ends (127.0.0.1 only, like the desktop client
 /// — unauthenticated, never exposed off-machine) and assemble the
 /// [`SessionRuntime`]. Shared by [`run`] and [`run_quick`]; the caller supplies
-/// the built client, the instance `name` (status display), and the session's
-/// fixed `forwards`. No endpoint exists yet, so a failure here leaves nothing
+/// the built client and the session's fixed `forwards`. No endpoint exists yet, so a failure here leaves nothing
 /// to close.
 async fn build_session(
     client: Arc<ProxyClient>,
     socks_port: Option<u16>,
     http_port: Option<u16>,
-    name: String,
     forwards: Vec<PortForward>,
 ) -> Result<SessionRuntime> {
     // Bind the enabled proxy front-ends before anything else can take the
@@ -231,7 +219,6 @@ async fn build_session(
     );
 
     let state = SessionState {
-        name,
         socks_addr,
         http_addr,
         disabled_reasons: HashMap::new(),
@@ -407,8 +394,6 @@ fn local_addr(listener: &Option<tokio::net::TcpListener>) -> Option<SocketAddr> 
 
 /// Session-scoped status state shared by the ticker and the IPC arms.
 struct SessionState {
-    /// The client's instance name (see `instance.rs`).
-    name: String,
     socks_addr: Option<SocketAddr>,
     http_addr: Option<SocketAddr>,
     /// Bind-failure reasons of forwards switched off by the ticker, keyed by
@@ -427,7 +412,6 @@ impl SessionState {
         let statuses = fwd_mgr.statuses();
         let now = Instant::now();
         StatusSnapshot {
-            name: self.name.clone(),
             socks_addr: self.socks_addr,
             http_addr: self.http_addr,
             status_page_host: reserved::STATUS_HOST.to_string(),
@@ -704,7 +688,6 @@ mod tests {
     async fn a_forward_needs_a_destination_that_routes_it() {
         let dialer = dialer();
         let state = SessionState {
-            name: "test".into(),
             socks_addr: None,
             http_addr: None,
             disabled_reasons: HashMap::new(),
@@ -759,7 +742,7 @@ mod tests {
             idle_timeout: Some(Duration::from_secs(300)),
         })
         .unwrap();
-        let runtime = build_session(Arc::new(client), None, None, "work".to_string(), Vec::new())
+        let runtime = build_session(Arc::new(client), None, None, Vec::new())
             .await
             .unwrap();
         let snapshot = runtime.state.snapshot(
@@ -768,7 +751,6 @@ mod tests {
             &runtime.fwd_mgr,
             &runtime.client.dialer(),
         );
-        assert_eq!(snapshot.name, "work");
         assert_eq!(snapshot.status_page_host, "flextunnel.internal");
         assert_eq!(snapshot.idle_timeout_secs, Some(300));
         assert!(snapshot.socks_addr.is_none() && snapshot.forwards.is_empty());

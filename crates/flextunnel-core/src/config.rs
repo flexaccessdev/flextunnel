@@ -157,11 +157,6 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
-    /// This client's instance name (e.g. "work", "home"): it keys the
-    /// single-instance lock and the control socket, so several clients can run
-    /// side by side under different names, and titles the status views.
-    /// Lowercase letters, digits, `-` and `_`; defaults to `default`.
-    pub name: Option<String>,
     /// Loopback port for the optional SOCKS5 listener (binds `127.0.0.1`
     /// only, like the desktop client — the front-ends are unauthenticated and
     /// never exposed beyond the local machine). Unset = SOCKS front-end
@@ -249,7 +244,6 @@ pub struct ResolvedServer {
 
 /// Fully-resolved client settings (CLI > file > default), paths tilde-expanded.
 pub struct ResolvedClient {
-    pub name: Option<String>,
     pub socks_port: Option<u16>,
     pub http_port: Option<u16>,
     /// The default credential: an inline key (CLI only) or a key file. A
@@ -485,8 +479,8 @@ pub fn load_client_config(path: Option<&Path>) -> Result<Option<ClientConfig>> {
 
 /// Where [`load_client_config`] looks when no path is given:
 /// `~/.config/flextunnel/client.toml` (which need not exist). `None` only when
-/// the home directory is unknown. Callers use it to name the file in errors.
-pub fn default_client_config_path() -> Option<PathBuf> {
+/// the home directory is unknown.
+fn default_client_config_path() -> Option<PathBuf> {
     default_config_path("client.toml")
 }
 
@@ -649,7 +643,6 @@ pub fn resolve_client(cli: ClientConfig, file: Option<ClientConfig>) -> Resolved
     }
 
     ResolvedClient {
-        name: cli.name.or(file.name),
         // No defaults: each proxy front-end is off unless explicitly configured.
         socks_port: cli.socks_port.or(file.socks_port),
         http_port: cli.http_port.or(file.http_port),
@@ -696,7 +689,6 @@ mod tests {
     #[test]
     fn parse_client_config() {
         let toml = r#"
-            name = "work"
             socks_port = 1085
             auth_key_file = "~/.config/flextunnel/client.key"
             idle_timeout_secs = 60
@@ -717,7 +709,6 @@ mod tests {
             relay_auth_token = "t"
         "#;
         let cfg: ClientConfig = toml::from_str(toml).unwrap();
-        assert_eq!(cfg.name.as_deref(), Some("work"));
         assert_eq!(cfg.socks_port, Some(1085));
         assert_eq!(cfg.idle_timeout_secs, Some(60));
         let destinations = cfg.destinations.as_deref().expect("destinations parsed");
@@ -776,7 +767,6 @@ mod tests {
     fn resolved_with(destinations: Vec<DestinationEntry>) -> ResolvedClient {
         let key = crate::auth::ClientKey::generate().unwrap();
         ResolvedClient {
-            name: None,
             socks_port: None,
             http_port: None,
             auth_key: Some(key.secret_str()),
@@ -1314,7 +1304,6 @@ mod tests {
         assert_eq!(s.relay_quic_addr_discovery, Some(false));
 
         let client = r#"
-            name = "work"
             socks_port = 1080
             http_port = 8081
             auth_key_file = "~/.config/flextunnel/client.key"
@@ -1341,7 +1330,7 @@ mod tests {
             remote_port = 5432
         "#;
         let c: ClientConfig = toml::from_str(client).expect("maximal client config parses");
-        assert!(c.name.is_some() && c.idle_timeout_secs.is_some() && c.relay_auth_token.is_some());
+        assert!(c.idle_timeout_secs.is_some() && c.relay_auth_token.is_some());
         let destination = &c.destinations.as_deref().expect("destinations parsed")[0];
         assert!(destination.auth_key_file.is_some() && destination.relay_urls.is_some());
         assert_eq!(c.forwards.as_deref().map(<[_]>::len), Some(1));
