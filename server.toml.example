@@ -36,7 +36,10 @@ authorized_clients_file = "./authorized_clients"
 # relay_auth_token is an optional shared bearer token sent to every custom
 # relay's WebSocket upgrade; it is only valid with custom relay_urls (rejected
 # with the default iroh relays), and only with https:// or wss:// ones, so it
-# never travels unencrypted.
+# never travels unencrypted, or with http:// or ws:// ones on this machine (a
+# loopback address or localhost), where it never leaves the host: a server
+# beside a relay behind a Cloudflare Tunnel dials it at http://localhost:<port>
+# while clients dial the tunnel's https:// URL, all with the same token.
 # relay_urls = ["https://relay.example"]
 # relay_auth_token = "shared-relay-secret"
 

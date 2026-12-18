@@ -2000,7 +2000,7 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
         form_row(
             "Relay auth token",
             input(
-                "optional, custom https:// or wss:// relays only",
+                "optional, custom https:// or wss:// relays, or http:// on localhost",
                 &form.relay_auth_token,
                 Message::RelayAuthTokenChanged,
             )
@@ -3068,7 +3068,7 @@ fn server_settings_card<'a>(
         form_row(
             "Relay auth token",
             input(
-                "optional, custom https:// or wss:// relays only",
+                "optional, custom https:// or wss:// relays, or http:// on localhost",
                 &form.relay_auth_token,
                 Message::ServerRelayAuthTokenChanged,
             )
