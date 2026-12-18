@@ -189,9 +189,8 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
   and [ezvpn](https://github.com/flexaccessdev/ezvpn):
   [relays and address lookup](https://github.com/flexaccessdev/flexaccess-iroh/blob/main/docs/relays-and-address-lookup.md)
   (default vs custom relays, relay hints, the per-relay startup probe, relay auth
-  tokens) and
-  [self-hosting](https://github.com/flexaccessdev/flexaccess-iroh/blob/main/docs/self-hosting.md)
-  (running your own iroh relay).
+  tokens). Running your own relay is on the website:
+  [Self-host a relay](https://flexaccess.dev/relays/self-hosting).
 - [flexaccess-keys](https://github.com/flexaccessdev/flexaccess-keys) — the
   app-independent ML-DSA-87 key format and tooling shared with tunnel-rs: the
   `mldsa87-sec:` / `mldsa87-pub:` tokens, `mldsa87-id:` public key IDs and
@@ -210,10 +209,6 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
 - [`docs/benchmarks.md`](docs/benchmarks.md) — what a forward or `client nc`
   carries, what limits it, the Linux UDP buffer limit worth raising, and the
   measurements of the current version against an earlier one.
-- [`docs/status-json.md`](docs/status-json.md) — the fields of the client's
-  and servers' `status.json` pages, for scripts.
-- [`docs/other-socks5-tools.md`](docs/other-socks5-tools.md) — `nc -X`,
-  `proxychains-ng` and package managers through the SOCKS5 listener.
 - [`docs/roadmap.md`](docs/roadmap.md) — the roadmap: an index of the topic
   roadmaps, and the items under consideration that have no document of their
   own (dynamic configuration, for when uptime matters).

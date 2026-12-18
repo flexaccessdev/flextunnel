@@ -56,7 +56,8 @@ go to stderr:
 | client | `connected` / `disconnected` | the path in use (direct or relay); for a disconnect, the reason |
 | both | `exit` | `reason` (for example, the key was rejected, or the wait ran out) |
 
-The schema would be documented next to [`status-json.md`](status-json.md).
+The schema would be documented next to the `status.json` fields in the user
+guide ([The JSON fields](https://flexaccess.dev/flextunnel/cli#status-json)).
 The client's `status.json` page, reached through its own proxy, already works
 for a session that has a proxy port.
 

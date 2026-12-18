@@ -106,38 +106,12 @@ install's login item at itself.
 
 ## Recovery
 
-- **Server identity.** The identity key behind the server's endpoint id is
-  kept sealed in the settings store. *Replace identity…* (under the endpoint
-  id in the server pane) generates or imports another, warning first that
-  clients must then switch to the new endpoint id; *Export key…* copies the
-  current one to move the server to another computer. If the keychain loses
-  it, the same place offers *Import key…* to restore it and keep the endpoint
-  id, or *Generate new identity…* when it is gone for good (clients then
-  switch to the new endpoint id).
-- **Server authentication key.** The key the server proves to its clients,
-  who pin its fingerprint, is sealed in the same store and handled the same
-  way under the key fingerprint in the server pane: *Replace key…* generates
-  or imports another (clients must then enter the new fingerprint), *Export
-  key…* copies the current one to move the server with its identity, and a
-  server without one (lost from the keychain, or emptied with the server's
-  other secrets by a reset of its settings) offers *Import key…* or *Generate
-  new key…*.
-- **Settings store.** If a role's file (`client.json` or `server.json`)
-  cannot be loaded or unsealed, or its sealed format version differs, that
-  role is locked — nothing of it is saved or can be changed — and the app
-  offers **Quit**, **Not now** or **Start fresh** for it. Quit preserves the
-  file for recovery. Not now puts the warning away until the next launch with
-  the role still locked, so the other role can be used meanwhile; the locked
-  role's panes offer **Review…** to bring the warning back. Start fresh saves
-  that role's reset state, and the warning stays up, with the error, until
-  that save works. The other role's file is not written in any case, and it
-  keeps running; if both roles are affected, each is asked about in turn. A
-  file holding the other role's settings (the two swapped in a restore) is
-  refused like one that does not parse. A sealed-format mismatch clears the
-  role's secrets and requires re-entering them; to keep them, quit and run
-  the build that wrote the file. If a file does not unseal because the
-  "Flextunnel Safe Storage" keychain entry was deleted or replaced, quit and
-  restore that entry.
+What a user does when the server's identity or authentication key is lost, or
+a role's settings file can't be read (the *Replace…*, *Export key…* and
+*Import key…* actions, and the locked role's **Quit**, **Not now** and
+**Start fresh**), is in the user guide:
+[Recovery](https://flexaccess.dev/flextunnel/desktop#recovery). Keep it in
+step with the views in `view.rs` and `app.rs`.
 
 ## How it fits together
 
