@@ -28,6 +28,7 @@ use crate::tunnel::{
     RoutesQuery,
 };
 use crate::view;
+use flextunnel_core::flexaccess_iroh::local_network::{LocalNetworkStatus, local_network_status};
 use flextunnel_core::forwards::{
     PortForward, disable_failed_forwards, parse_port, validate_label, validate_remote_host,
 };
@@ -562,6 +563,8 @@ pub enum Message {
     // Logs
     LogFilterChanged(LogFilter),
     OpenLogFolder,
+    /// Open the system's Local Network access settings (macOS).
+    OpenLocalNetworkSettings,
     CopyLogs,
 }
 
@@ -1847,6 +1850,21 @@ pub fn format_duration(d: Duration) -> String {
     }
 }
 
+/// System Settings at Privacy & Security, whose Local Network list holds each
+/// app's Local Network access (macOS 26 opens no deeper than Privacy &
+/// Security for this link). Nothing to open elsewhere: the check reports a
+/// denial on macOS only.
+fn open_local_network_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        const PANE: &str =
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
+        if let Err(e) = std::process::Command::new("open").arg(PANE).spawn() {
+            log::error!("Failed to open the Local Network settings: {e}");
+        }
+    }
+}
+
 fn open_log_folder() {
     let Some(dir) = logging::log_dir() else {
         return;
@@ -1973,6 +1991,11 @@ pub struct App {
     pub client_snapshot: ClientSnapshot,
     /// The server session's snapshot, refreshed alongside.
     pub server_snapshot: ServerSnapshot,
+    /// Whether this process can reach its local network, as the shared
+    /// crate's check last found while a client or server endpoint is open
+    /// (see [`local_network_status`]); `None` while none is. Refreshed
+    /// alongside the snapshots.
+    pub local_network: Option<LocalNetworkStatus>,
     /// Whether the app is registered as a login item — the OS's answer
     /// (`autostart::is_enabled`), re-read every tick so a change made in the
     /// system settings shows in the tray checkbox.
@@ -2052,6 +2075,7 @@ impl App {
             clipboard: None,
             client_snapshot: ClientSnapshot::default(),
             server_snapshot: ServerSnapshot::default(),
+            local_network: None,
             launch_at_login: false,
             login_item_set_up,
         };
@@ -2875,6 +2899,10 @@ impl App {
                 self.rebuild_log_text();
                 Task::none()
             }
+            Message::OpenLocalNetworkSettings => {
+                open_local_network_settings();
+                Task::none()
+            }
             Message::OpenLogFolder => {
                 open_log_folder();
                 Task::none()
@@ -3543,6 +3571,7 @@ impl App {
     fn refresh(&mut self) {
         self.client_snapshot = self.controller.client_snapshot();
         self.server_snapshot = self.controller.server_snapshot();
+        self.local_network = local_network_status();
         self.sync_launch_at_login(false);
         self.expire(Instant::now());
 

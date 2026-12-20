@@ -16,6 +16,7 @@ use crate::server_session::ServerPhase;
 use crate::style::{self, AMBER, GRAY, GREEN, RED};
 use crate::tray::clients_connected;
 use crate::tunnel::ClientPhase;
+use flextunnel_core::flexaccess_iroh::local_network::LocalNetworkStatus;
 use flextunnel_core::forwards::{ForwardState, ForwardStatus, PortForward};
 use flextunnel_core::proxy::routed_set::Coverage;
 use flextunnel_core::proxy::signaling::Target;
@@ -901,11 +902,12 @@ fn banner<'a>(
     message: impl text::IntoFragment<'a>,
     action: Option<(&'static str, Message)>,
 ) -> Element<'a, Message> {
-    let mut r = row![dot(color, 8.0), text(message).size(12)]
+    // The message fills what the button leaves, so a long one wraps beside
+    // the button instead of squeezing it.
+    let mut r = row![dot(color, 8.0), text(message).size(12).width(Fill)]
         .spacing(8)
         .align_y(Center);
     if let Some((label, message)) = action {
-        r = r.push(space().width(Fill));
         r = r.push(
             button(text(label).size(11).font(semibold()))
                 .padding([3, 10])
@@ -918,6 +920,23 @@ fn banner<'a>(
         .width(Fill)
         .style(style::banner(color))
         .into()
+}
+
+/// The banner for Local Network access turned off for this app (macOS), on
+/// the client's and the server's pane while their session runs: peers on the
+/// local network are then neither found over mDNS nor reached directly, and
+/// nothing else says so. Every other state of the local network is the log's
+/// (see [`crate::app::App::local_network`]).
+fn local_network_banner(app: &App) -> Option<Element<'_, Message>> {
+    matches!(app.local_network, Some(LocalNetworkStatus::AccessDenied)).then(|| {
+        banner(
+            AMBER,
+            "Local Network access is off for flextunnel, so peers on this network are \
+             neither discovered nor reached directly; relays and other direct paths still \
+             work. Allow it in Privacy & Security > Local Network.",
+            Some(("Open Settings", Message::OpenLocalNetworkSettings)),
+        )
+    })
 }
 
 /// The client pane: its on/off switch and state, the proxy front-ends, and
@@ -1005,6 +1024,9 @@ fn client_detail(app: &App) -> Element<'_, Message> {
             why
         };
         col = col.push(banner(AMBER, why, None));
+    }
+    if running && let Some(banner) = local_network_banner(app) {
+        col = col.push(banner);
     }
     if running {
         col = col.push(
@@ -2234,6 +2256,9 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
             .width(Fill)
             .style(style::banner(AMBER)),
         );
+    }
+    if running && let Some(banner) = local_network_banner(app) {
+        col = col.push(banner);
     }
 
     // The endpoint id is what clients need, so it leads: in full (it is
