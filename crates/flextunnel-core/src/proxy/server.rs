@@ -135,7 +135,7 @@ pub struct ProxyServer {
 
 /// Inputs for [`ProxyServer::new`], grouped into a struct so the many
 /// same-typed collections can't be swapped positionally.
-pub struct ProxyServerParams {
+pub(crate) struct ProxyServerParams {
     pub own_id: EndpointId,
     pub server_key: crate::auth::ServerKey,
     pub authorized_clients: crate::auth::AuthorizedClients,
@@ -153,7 +153,7 @@ pub struct ProxyServerParams {
 }
 
 impl ProxyServer {
-    pub fn new(params: ProxyServerParams) -> Arc<Self> {
+    pub(crate) fn new(params: ProxyServerParams) -> Arc<Self> {
         let ProxyServerParams {
             mut host_aliases,
             allow_implicit_loopback,

@@ -28,5 +28,6 @@ pub use destination::{DestinationConfig, DestinationState, DestinationStatus, En
 pub use forward::{ForwardManager, ForwardSpec, ForwardState, ForwardStatus};
 pub use route_table::{Route, RouteSpec, RouteTable, validate_destination_name};
 pub use routed_set::RoutedSet;
-pub use server::{ProxyServer, ProxyServerParams};
+pub use server::ProxyServer;
+pub(crate) use server::ProxyServerParams;
 pub use server_routes::{ServerRoutes, fetch_server_routes};
