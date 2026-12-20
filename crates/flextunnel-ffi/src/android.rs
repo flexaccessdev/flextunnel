@@ -35,9 +35,12 @@ use jni::{Env, EnvUnowned, jni_str};
 
 use crate::{FlextunnelHandle, fetch_server_routes_inner, start_session, stop_session};
 
-/// The default `log` filter when `RUST_LOG` is unset — the one
-/// [`crate::flextunnel_init_logging`] uses.
-const DEFAULT_LOG_FILTER: &str = "warn,flextunnel_core=info,flextunnel_ffi=info";
+/// The default `log` filter when `RUST_LOG` is unset: flextunnel's own crates
+/// at `info` and the rest at `warn`, but with the mDNS sends quieted as
+/// [`flextunnel_core::app::DEFAULT_LOG_FILTER`] quiets them, and the shared
+/// crate's report of them at `info` in their place.
+const DEFAULT_LOG_FILTER: &str = "warn,flextunnel_core=info,flextunnel_ffi=info,\
+     swarm_discovery::socket=error,flexaccess_iroh::local_network=info";
 
 /// Whether `init` has registered the app context. Held across the check, the
 /// registration and the update, so two concurrent `init`s cannot both reach

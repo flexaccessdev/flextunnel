@@ -6,9 +6,17 @@
 use anyhow::{Context, Result};
 
 /// Default `env_logger` filter for the binaries: flextunnel's own crates at
-/// `info`, the noisy transport deps (iroh and its tracing bridge) at `warn`.
-/// Overridable at runtime via `RUST_LOG`. The FFI passes its own filter instead.
-pub const DEFAULT_LOG_FILTER: &str = "info,iroh=warn,tracing=warn";
+/// `info`, the noisy transport deps (iroh, its tracing bridge and the mDNS
+/// crate under it) at `warn`, and the mDNS sends at `error`: a process that
+/// cannot send on its local network (Local Network access off on macOS)
+/// would log every failed one, which the shared crate's check reports once
+/// instead ([`flexaccess_iroh::local_network`]). The sends' directive also
+/// hides the crate's other socket warnings, of which only a failed multicast
+/// join on the default interface can occur here (the crate carries on past
+/// it). Overridable at runtime via `RUST_LOG`, which brings them back.
+/// The FFI passes its own filter instead.
+pub const DEFAULT_LOG_FILTER: &str =
+    "info,iroh=warn,tracing=warn,swarm_discovery=warn,swarm_discovery::socket=error";
 
 /// Initialize `env_logger` with `default_filter` unless `RUST_LOG` overrides it.
 /// Uses `try_init` so it is idempotent and safe to call more than once (the FFI
