@@ -394,7 +394,8 @@ Examples:
   .\install.ps1 -PreRelease                  # Newest release, prereleases included
   .\install.ps1 -DownloadOnly                # Download latest to current directory
   .\install.ps1 -DownloadOnly vX.Y.Z         # Download specific release
-  `$env:RELEASE_TAG='latest'; .\install.ps1  # Use environment variable
+  `$env:RELEASE_TAG='vX.Y.Z'; .\install.ps1  # Pin a release through the environment
+  Remove-Item Env:RELEASE_TAG                # Unpin: back to the latest stable release
 
 Supported platforms: Windows (amd64)
 
