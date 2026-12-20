@@ -945,7 +945,7 @@ pub unsafe extern "C" fn flextunnel_health(handle: *const FlextunnelHandle) -> c
 ///       "open_streams": 1, "waiting": 0, "client_node_id": "…",
 ///       "failed_attempts": 0, "next_attempt_secs": null, "last_error": null,
 ///       "routed_domains": ["*.corp.example"], "routed_cidrs": ["10.0.0.0/8"],
-///       "relay_urls": [] } ] }
+///       "relay_urls": [], "server_implicit_loopback": true } ] }
 /// ```
 ///
 /// One entry per configured destination, in config order. `state` is one of:
@@ -974,6 +974,12 @@ pub unsafe extern "C" fn flextunnel_health(handle: *const FlextunnelHandle) -> c
 /// (its routed set, host aliases) is its status page,
 /// reachable through the SOCKS proxy at
 /// `http://flextunnel.internal/servers/<name>/status.json`.
+///
+/// `server_implicit_loopback` is whether the server serves its own loopback,
+/// which the destination's loopback name (`<name>.localhost.flextunnel.internal`)
+/// reaches: `false` when the server turned it off (`allow_implicit_loopback =
+/// false`) and refuses that name. It is read with the server's routes on each
+/// connection and kept while idle; `null` until a connection has read them.
 ///
 /// Reading this never causes a connection.
 ///
@@ -1024,6 +1030,10 @@ fn status_json(status: &flextunnel_core::proxy::ClientStatus, now: Instant) -> S
                 "routed_domains": d.routed_domains,
                 "routed_cidrs": d.routed_cidrs,
                 "relay_urls": d.relay_urls,
+                "server_implicit_loopback": d
+                    .server_routes
+                    .as_ref()
+                    .map(|routes| routes.implicit_loopback()),
             })
         })
         .collect();
@@ -1364,8 +1374,38 @@ mod tests {
             assert!(destination["client_node_id"].is_null());
             assert!(destination["connected_secs"].is_null());
             assert_eq!(destination["open_streams"], 0);
+            assert!(
+                destination["server_implicit_loopback"].is_null(),
+                "no connection has read the server's routes"
+            );
         }
         assert!(!handle.task.is_finished(), "the session keeps serving");
+        stop_handle(handle);
+    }
+
+    /// `server_implicit_loopback` says whether the routes a connection read
+    /// list the server's implicit loopback.
+    #[test]
+    fn status_reports_whether_the_server_serves_its_loopback() {
+        let json = config(serde_json::json!([
+            { "name": "m1", "server_node_id": node_id(1), "server_fingerprint": fingerprint() },
+            { "name": "m2", "server_node_id": node_id(2), "server_fingerprint": fingerprint() },
+        ]));
+        let (handle, _) = start_inner(&json).expect("starts");
+        let mut status = handle.client.status();
+        let routes = |domains: &[&str]| flextunnel_core::proxy::ServerRoutes {
+            routed_domains: domains.iter().map(ToString::to_string).collect(),
+            routed_cidrs: Vec::new(),
+        };
+        status.destinations[0].server_routes = Some(routes(&[
+            flextunnel_core::proxy::reserved::IMPLICIT_LOOPBACK_ROUTE,
+            "*.corp.example",
+        ]));
+        status.destinations[1].server_routes = Some(routes(&["*.corp.example"]));
+        let status: serde_json::Value =
+            serde_json::from_str(&status_json(&status, Instant::now())).unwrap();
+        assert_eq!(status["destinations"][0]["server_implicit_loopback"], true);
+        assert_eq!(status["destinations"][1]["server_implicit_loopback"], false);
         stop_handle(handle);
     }
 
