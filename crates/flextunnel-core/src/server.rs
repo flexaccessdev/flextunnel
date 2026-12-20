@@ -134,6 +134,20 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         blocklist_file,
     } = opts;
 
+    // The reserved namespace is the server's own: an alias under it (one for a
+    // loopback name above all, which would outrank the implicit loopback's
+    // wildcard alias) is refused here as well as at config resolution, since
+    // an embedder builds these options directly.
+    if let Some(key) = host_aliases
+        .keys()
+        .find(|key| crate::proxy::reserved::is_reserved_host(key))
+    {
+        anyhow::bail!(
+            "alias '{key}' uses the reserved flextunnel.internal namespace and \
+             cannot be used as a host alias name"
+        );
+    }
+
     match &authorized_clients {
         // Allowed, so a server can be set up before its first client: it runs
         // and refuses every client until one is authorized.
@@ -465,6 +479,23 @@ mod tests {
                 let err = prepare(opts).err().expect("a reserved name");
                 assert!(format!("{err:#}").contains("reserved"), "{name}: {err:#}");
             }
+        }
+    }
+
+    /// Options built directly (not from a config file) cannot alias a
+    /// reserved name either, so no alias outranks the implicit loopback's.
+    #[test]
+    fn prepare_refuses_reserved_alias_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "nas.localhost.flextunnel.internal",
+            crate::proxy::reserved::IMPLICIT_LOOPBACK_ROUTE,
+            "flextunnel.internal",
+        ] {
+            let mut opts = options(dir.path());
+            opts.host_aliases = HashMap::from([(name.to_string(), "192.168.1.20".to_string())]);
+            let err = prepare(opts).err().expect("a reserved alias");
+            assert!(format!("{err:#}").contains("reserved"), "{name}: {err:#}");
         }
     }
 

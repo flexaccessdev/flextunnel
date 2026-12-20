@@ -1875,7 +1875,7 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
             "The name is yours for this server, one DNS label unique among the destinations \
              (letters, digits and hyphens): <name>.localhost.flextunnel.internal:<port> \
              through the proxy, or as a forward's remote host, reaches that port on the \
-             server machine itself.",
+             server machine itself, unless that server turns its implicit loopback off.",
         ),
         form_row(
             "Server node id",
@@ -2127,8 +2127,9 @@ fn server_welcome() -> Element<'static, Message> {
         step(
             "3",
             "What clients reach",
-            "This computer's localhost always. Optionally more — domains or networks \
-             reachable from here (the tunnel set), changeable any time.",
+            "This computer's localhost by default (the Loopback setting turns it off). \
+             Optionally more — domains or networks reachable from here (the tunnel set), \
+             changeable any time.",
         ),
     ]
     .spacing(14);
