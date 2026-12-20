@@ -491,6 +491,15 @@ pub fn server_coverage(
     status?.server_coverage.get(&rule).copied()
 }
 
+/// Whether the running destination (`status`) last read lists in which its
+/// server refuses the destination's loopback name (the server turned its
+/// implicit loopback off). `false` while that is not known.
+pub fn loopback_refused(status: Option<&DestinationStatus>) -> bool {
+    status
+        .and_then(|status| status.server_routes.as_ref())
+        .is_some_and(|routes| !routes.implicit_loopback())
+}
+
 /// The server's iroh identity secret in the server's secret map.
 const SERVER_IDENTITY_SECRET_ID: &str = "identity";
 /// The server's authentication key secret in that map.
@@ -2210,6 +2219,17 @@ mod tests {
                 "{rule}"
             );
         }
+
+        // These lists carry no implicit loopback: the server refuses it.
+        assert!(loopback_refused(Some(&status)));
+        status.server_routes = Some(flextunnel_core::proxy::ServerRoutes {
+            routed_domains: vec!["*.localhost.flextunnel.internal".into()],
+            routed_cidrs: Vec::new(),
+        });
+        assert!(!loopback_refused(Some(&status)));
+        status.server_routes = None;
+        assert!(!loopback_refused(Some(&status)), "not known yet");
+        assert!(!loopback_refused(None));
     }
 
     #[test]

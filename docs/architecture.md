@@ -366,10 +366,12 @@ What a server routes can be read, though, to set a destination up to match:
 config, and makes one connection of its own — endpoint, dial, auth handshake,
 a status stream for `/status.json`, close — returning the two lists from the
 server's status page. While a server serves the implicit loopback, its page
-lists it first among `routed_domains` as `*.localhost.flextunnel.internal`;
-every read of the lists (this one and the per-connection one above) drops that
-entry, which no routed set may hold and a destination reaches by its loopback
-name anyway. It is a single attempt outside any `ProxyClient`, so it
+lists it first among `routed_domains` as `*.localhost.flextunnel.internal`.
+The per-connection read above keeps it and grades the destination's loopback
+name by it like any rule (`allowed` with it, `not allowed` without); this one
+drops it, as does the coverage
+grading, since no routed set may hold it and a destination reaches it by its
+loopback name anyway. It is a single attempt outside any `ProxyClient`, so it
 works before the destination exists. The request runs on a thread and runtime
 of its own that outlive the answer: the endpoint's close comes after it, and
 neither holds the answer back nor is cut short once the caller has it. The

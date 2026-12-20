@@ -1739,9 +1739,18 @@ fn destination_detail<'a>(app: &'a App, destination: &'a Destination) -> Element
 
 fn routes_section<'a>(app: &'a App, destination: &'a Destination) -> Element<'a, Message> {
     let mut col = column![].spacing(3);
-    // The destination's loopback name is always the server itself.
+    // Each rule with what its server said of it on the latest connection;
+    // nothing is shown for a destination not connected yet.
+    let status = match app.destination_live(destination) {
+        DestinationLive::Live(status) => Some(status),
+        _ => None,
+    };
+    // The destination's loopback name is the server itself, unless the
+    // server turned its implicit loopback off.
     col = col.push(text("This server's own loopback, on any port:").size(12));
-    col = col.push(route_row(reserved::loopback_host(&destination.name), None));
+    let badge = config::loopback_refused(status)
+        .then(|| text("server: not allowed").size(11).color(RED).into());
+    col = col.push(route_row(reserved::loopback_host(&destination.name), badge));
 
     col = col.push(space().height(8));
     let (domains, cidrs) = (&destination.routed_domains, &destination.routed_cidrs);
@@ -1762,12 +1771,6 @@ fn routes_section<'a>(app: &'a App, destination: &'a Destination) -> Element<'a,
             .size(12),
         );
     }
-    // Each rule with what its server said of it on the latest connection;
-    // nothing is shown for a destination not connected yet.
-    let status = match app.destination_live(destination) {
-        DestinationLive::Live(status) => Some(status),
-        _ => None,
-    };
     let rules = domains
         .iter()
         .map(|r| (r, false))

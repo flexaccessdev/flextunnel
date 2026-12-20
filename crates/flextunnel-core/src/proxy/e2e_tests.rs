@@ -1006,7 +1006,7 @@ async fn a_destination_checks_its_routes_with_the_server_on_first_use() {
     assert_eq!(
         routes(&status_get(client.socks, "/status.json").await),
         [
-            pair("m1.localhost.flextunnel.internal", "loopback"),
+            pair("m1.localhost.flextunnel.internal", "unchecked"),
             pair("*.other.test", "unchecked"),
             pair("*.corp.test", "unchecked")
         ]
@@ -1023,14 +1023,14 @@ async fn a_destination_checks_its_routes_with_the_server_on_first_use() {
     assert_eq!(
         client.status("m1").server_routes,
         Some(ServerRoutes {
-            routed_domains: strings(&["*.corp.test"]),
+            routed_domains: strings(&[reserved::IMPLICIT_LOOPBACK_ROUTE, "*.corp.test"]),
             routed_cidrs: Vec::new()
         })
     );
     assert_eq!(
         routes(&status_get(client.socks, "/status.json").await),
         [
-            pair("m1.localhost.flextunnel.internal", "loopback"),
+            pair("m1.localhost.flextunnel.internal", "allowed"),
             pair("*.other.test", "not allowed"),
             pair("*.corp.test", "allowed")
         ]
