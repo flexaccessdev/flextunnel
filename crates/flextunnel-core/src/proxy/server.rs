@@ -109,6 +109,11 @@ pub struct ProxyServer {
     /// Host aliases rewritten before connecting. Keys are lowercased and may be an
     /// exact host or a `*.suffix` wildcard; see [`resolve_alias`]/[`apply_alias`].
     host_aliases: HashMap<String, String>,
+    /// Whether a loopback request — a client's
+    /// `<name>.localhost.flextunnel.internal` — reaches this machine's own
+    /// loopback (`allow_implicit_loopback`). Off, it is refused like an off-list
+    /// target; loopback the routed set or an alias names stays reachable.
+    allow_implicit_loopback: bool,
     /// Destinations routed through the tunnel, enforced here as a whitelist: a
     /// request for a target not on the set is rejected (the client routes by
     /// its own lists; this is the server's say — see [`RoutedSet`]).
@@ -135,6 +140,8 @@ pub struct ProxyServerParams {
     pub server_key: crate::auth::ServerKey,
     pub authorized_clients: crate::auth::AuthorizedClients,
     pub host_aliases: HashMap<String, String>,
+    /// Whether loopback requests are served (see [`ProxyServer`]'s field).
+    pub allow_implicit_loopback: bool,
     pub routed_set: RoutedSet,
     pub routed_domains: Vec<String>,
     pub routed_cidrs: Vec<String>,
@@ -153,6 +160,7 @@ impl ProxyServer {
             server_key: params.server_key,
             authorized_clients: params.authorized_clients,
             host_aliases: params.host_aliases,
+            allow_implicit_loopback: params.allow_implicit_loopback,
             routed_set: params.routed_set,
             routed_domains: params.routed_domains,
             routed_cidrs: params.routed_cidrs,
@@ -188,6 +196,17 @@ impl ProxyServer {
         keys.into_iter().map(str::to_owned).collect()
     }
 
+    /// What the status page lists as routed domains: the configured ones,
+    /// led by [`reserved::IMPLICIT_LOOPBACK_ROUTE`] while loopback requests
+    /// are served, so the page shows everything a client can reach.
+    pub(super) fn listed_routed_domains(&self) -> Vec<String> {
+        self.allow_implicit_loopback
+            .then(|| reserved::IMPLICIT_LOOPBACK_ROUTE.to_string())
+            .into_iter()
+            .chain(self.routed_domains.iter().cloned())
+            .collect()
+    }
+
     /// Snapshot the live routing config into the status-page template. Secrets
     /// are never included; the blocklist is exposed as counts only.
     fn build_status_template(&self) -> ServerStatusTemplate {
@@ -196,7 +215,7 @@ impl ProxyServer {
             version: env!("CARGO_PKG_VERSION"),
             protocol: super::signaling::PROTOCOL_VERSION,
             node_id: self.own_id.to_string(),
-            routed_domains: self.routed_domains.clone(),
+            routed_domains: self.listed_routed_domains(),
             routed_cidrs: self.routed_cidrs.clone(),
             host_aliases: self.sorted_host_aliases(),
             blocklist_path: bl.path().display().to_string(),
@@ -701,7 +720,11 @@ async fn handle_socks_stream(
         // A destination's loopback name on the client side. Dialed exactly like
         // `localhost` (dual-stack), outside the routed-set whitelist and host
         // aliases: no operator config is needed to reach the machine the
-        // server runs on.
+        // server runs on — unless the operator turned it off.
+        StreamRequest::Loopback(_) if !server.allow_implicit_loopback => {
+            log::warn!("Loopback request rejected: allow_implicit_loopback is off");
+            return reject_not_allowed(send).await;
+        }
         StreamRequest::Loopback(port) => {
             let target = Target::Domain("localhost".to_string(), port);
             log::debug!("Loopback request -> {target:?}");

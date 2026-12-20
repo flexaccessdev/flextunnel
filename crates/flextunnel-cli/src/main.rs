@@ -415,9 +415,10 @@ async fn run_async(command: Command) -> Result<()> {
                 exclude_vpn_paths,
                 exclude_direct_paths: (!exclude_direct_paths.is_empty())
                     .then_some(exclude_direct_paths),
-                host_aliases: None,   // config-file only; no CLI flag
-                routed_domains: None, // config-file only; no CLI flag
-                routed_cidrs: None,   // config-file only; no CLI flag
+                host_aliases: None,            // config-file only; no CLI flag
+                allow_implicit_loopback: None, // config-file only; no CLI flag
+                routed_domains: None,          // config-file only; no CLI flag
+                routed_cidrs: None,            // config-file only; no CLI flag
             };
             let file = config::load_server_config(config_path.as_deref(), default_config)?;
             run_server(config::resolve_server(cli, file)?, None).await
@@ -611,6 +612,7 @@ async fn run_server(r: config::ResolvedServer, quick: Option<QuickServer>) -> Re
         direct_paths: DirectPaths::from_settings(r.exclude_vpn_paths, &r.exclude_direct_paths)
             .context("Invalid exclude_direct_paths")?,
         host_aliases: r.host_aliases,
+        allow_implicit_loopback: r.allow_implicit_loopback,
         routed_domains: r.routed_domains,
         routed_cidrs: r.routed_cidrs,
         blocklist_file: r.blocklist_file,

@@ -393,6 +393,7 @@ mod tests {
             fingerprint: "f".into(),
             auth_secret: "a".into(),
             authorized_clients: Vec::new(),
+            allow_implicit_loopback: true,
             routed_domains: Vec::new(),
             routed_cidrs: Vec::new(),
             relay_urls: Vec::new(),

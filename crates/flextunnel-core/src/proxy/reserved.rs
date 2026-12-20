@@ -36,6 +36,11 @@ const RESERVED_SUFFIX: &str = ".flextunnel.internal";
 /// The suffix of the destinations' loopback names (see [`loopback_name`]).
 const LOOPBACK_SUFFIX: &str = ".localhost.flextunnel.internal";
 
+/// How a server's status page lists its implicit loopback among its routed
+/// domains, while it serves one: every destination's loopback name. Not a
+/// rule a routed set may hold — a client reading the page drops it.
+pub const IMPLICIT_LOOPBACK_ROUTE: &str = "*.localhost.flextunnel.internal";
+
 /// The host that reaches the loopback of the server behind the destination
 /// called `name`: `<name>.localhost.flextunnel.internal`.
 pub fn loopback_host(name: &str) -> String {
@@ -121,6 +126,7 @@ mod tests {
             assert_eq!(loopback_name(other), None, "{other:?}");
         }
         assert!(is_reserved_host(&loopback_host("machine1")));
+        assert_eq!(IMPLICIT_LOOPBACK_ROUTE, format!("*{LOOPBACK_SUFFIX}"));
     }
 
     #[test]

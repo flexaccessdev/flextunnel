@@ -165,8 +165,9 @@ local app with no translation table. The header is parsed with `read_exact`
 ### 4. Server-side resolve + connect
 The server reads the `StreamRequest`. Two kinds are served outside the
 routed-set whitelist and host aliases: **loopback** is dialed as the server's
-own `localhost` on the requested port, and **status** answers the HTTP request
-that follows with the server status page.
+own `localhost` on the requested port (refused, like an off-list target, when
+the server sets `allow_implicit_loopback = false`), and **status** answers the HTTP
+request that follows with the server status page.
 
 A **connect** request is checked against the routed set before a host alias is
 applied; a name in the reserved `flextunnel.internal` namespace is refused
@@ -364,7 +365,11 @@ What a server routes can be read, though, to set a destination up to match:
 `proxy::fetch_server_routes` takes a server id, a client key and a relay
 config, and makes one connection of its own — endpoint, dial, auth handshake,
 a status stream for `/status.json`, close — returning the two lists from the
-server's status page. It is a single attempt outside any `ProxyClient`, so it
+server's status page. While a server serves the implicit loopback, its page
+lists it first among `routed_domains` as `*.localhost.flextunnel.internal`;
+every read of the lists (this one and the per-connection one above) drops that
+entry, which no routed set may hold and a destination reaches by its loopback
+name anyway. It is a single attempt outside any `ProxyClient`, so it
 works before the destination exists. The request runs on a thread and runtime
 of its own that outlive the answer: the endpoint's close comes after it, and
 neither holds the answer back nor is cut short once the caller has it. The
@@ -568,11 +573,11 @@ catches accidental identity reuse.
   prompts the client's user enters the client key's public key ID on the
   server, and the server's user hands back the server key's fingerprint.
   The ALPN label selects the protocol and carries no credential.
-- Every admitted client can reach the server's own loopback services (a
-  loopback stream request, which a client sends for a destination's
-  `<name>.localhost.flextunnel.internal`)
-  and its status page, whatever the routed set says. Authorize keys
-  accordingly.
+- Every admitted client can reach the server's status page and, unless the
+  server sets `allow_implicit_loopback = false`, its own loopback services (a loopback
+  stream request, which a client sends for a destination's
+  `<name>.localhost.flextunnel.internal`), whatever the routed set says.
+  Authorize keys accordingly.
 - A server only ever sees the targets a client chose to send it. The client's
   routes are local configuration and are never transmitted. The server's
   routed set is its own whitelist; every admitted client can read it, with the

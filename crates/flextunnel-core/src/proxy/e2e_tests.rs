@@ -28,7 +28,7 @@ use crate::proxy::signaling::{self, Hello, HelloResponse, StreamRequest, Target}
 use crate::proxy::{
     ClientConfig, DestinationConfig, DestinationState, DestinationStatus, EndpointProvider,
     ForwardManager, ForwardSpec, HeldDestination, LocalListeners, ProxyClient, ProxyServer,
-    ProxyServerParams, RoutedSet, ServerRoutes, server_routes,
+    ProxyServerParams, RoutedSet, ServerRoutes, reserved, server_routes,
 };
 use crate::transport::endpoint::{ClientEndpoint, DirectPaths, RelayConfig, server_setup};
 use crate::transport::{ALPN, build_quic_transport_config};
@@ -176,6 +176,7 @@ fn spawn_server_task(
         server_key: test_server_key().clone(),
         authorized_clients: test_authorized_clients(),
         host_aliases,
+        allow_implicit_loopback: true,
         routed_set: RoutedSet::new(&routed_domains, &no_cidrs).unwrap(),
         routed_domains,
         routed_cidrs: no_cidrs,
@@ -208,6 +209,7 @@ fn base_params(own_id: iroh::EndpointId, blocklist_path: std::path::PathBuf) -> 
         server_key: test_server_key().clone(),
         authorized_clients: test_authorized_clients(),
         host_aliases: HashMap::new(),
+        allow_implicit_loopback: true,
         routed_set: RoutedSet::default(),
         routed_domains: Vec::new(),
         routed_cidrs: Vec::new(),
@@ -1458,7 +1460,8 @@ async fn a_servers_status_page_is_fetched_through_the_client() {
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing:.60}");
     assert_eq!(client.built(), 0);
 
-    // JSON through SOCKS: the server's own view, node id and routed set.
+    // JSON through SOCKS: the server's own view, node id and routed set,
+    // led by the implicit loopback it serves.
     let response = status_get(client.socks, "/servers/m1/status.json").await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response:.60}");
     let body = response.split_once("\r\n\r\n").expect("headers").1;
@@ -1466,7 +1469,7 @@ async fn a_servers_status_page_is_fetched_through_the_client() {
     assert_eq!(status["server_node_id"], server_id.to_string());
     assert_eq!(
         status["routed_domains"],
-        serde_json::json!(["marker.example.com"])
+        serde_json::json!([reserved::IMPLICIT_LOOPBACK_ROUTE, "marker.example.com"])
     );
     assert_eq!(client.built(), 1, "fetching it connected the destination");
     assert_eq!(client.state("m1"), DestinationState::Connected);
@@ -1959,6 +1962,7 @@ async fn prepared_server_serves_an_authorized_client() {
         relay_quic_addr_discovery: None,
         direct_paths: DirectPaths::default(),
         host_aliases: HashMap::new(),
+        allow_implicit_loopback: true,
         routed_domains: Vec::new(),
         routed_cidrs,
         blocklist_file: bl_path.clone(),
@@ -2330,8 +2334,12 @@ async fn status_request_serves_the_server_status_page() {
         serde_json::from_str(json_body).expect("json status body should parse");
     assert_eq!(
         status["routed_domains"],
-        serde_json::json!(["marker.example.com", "corp.example.com"]),
-        "json status should list the configured routed domains"
+        serde_json::json!([
+            reserved::IMPLICIT_LOOPBACK_ROUTE,
+            "marker.example.com",
+            "corp.example.com"
+        ]),
+        "json status should list the implicit loopback, then the configured routed domains"
     );
     assert_eq!(
         status["host_aliases"],
@@ -2415,6 +2423,72 @@ async fn loopback_request_dials_the_servers_own_loopback() {
         signaling::REP_SUCCESS,
         "closed loopback port must not reply success"
     );
+}
+
+/// The status page lists the implicit loopback among the routed domains
+/// exactly while the server serves it.
+#[test]
+fn the_status_page_lists_the_implicit_loopback_while_it_is_on() {
+    let own_id = SecretKey::generate().public();
+    let listed = |allow_implicit_loopback| {
+        ProxyServer::new(ProxyServerParams {
+            allow_implicit_loopback,
+            routed_domains: strings(&["marker.example.com"]),
+            ..base_params(own_id, temp_blocklist("listed-routes"))
+        })
+        .listed_routed_domains()
+    };
+    assert_eq!(
+        listed(true),
+        [reserved::IMPLICIT_LOOPBACK_ROUTE, "marker.example.com"]
+    );
+    assert_eq!(listed(false), ["marker.example.com"]);
+}
+
+/// A server with `allow_implicit_loopback` off refuses a loopback request as it does an
+/// off-list target, while what its routed set names explicitly — loopback
+/// included — still goes through.
+#[tokio::test]
+async fn loopback_request_is_refused_when_loopback_is_off() {
+    let echo_port = spawn_echo().await;
+    let server_ep = loopback_endpoint(SecretKey::generate(), true).await;
+    let server_addr = EndpointAddr::new(server_ep.id()).with_ip_addr(server_ep.bound_sockets()[0]);
+    let (routed_set, routed_cidrs) = loopback_cidr_set();
+    spawn_server_params(
+        server_ep.clone(),
+        ProxyServerParams {
+            allow_implicit_loopback: false,
+            routed_set,
+            routed_cidrs,
+            ..base_params(server_ep.id(), temp_blocklist("loopback-off"))
+        },
+    );
+
+    let client_ep = loopback_endpoint(SecretKey::generate(), false).await;
+    let (conn, _cs, _cr, resp) = client_handshake(&client_ep, server_addr, 63, false).await;
+    assert!(resp.accepted, "client should be accepted");
+
+    let (_send, _recv, rep) = open_stream(&conn, StreamRequest::Loopback(echo_port)).await;
+    assert_eq!(
+        rep,
+        signaling::REP_NOT_ALLOWED,
+        "a loopback request is refused with allow_implicit_loopback off"
+    );
+
+    // Loopback the routed set lists is an ordinary routed target.
+    let routed = StreamRequest::Connect(Target::Ip(std::net::SocketAddr::from((
+        [127, 0, 0, 1],
+        echo_port,
+    ))));
+    let (_send, mut recv, rep) = open_stream(&conn, routed).await;
+    assert_eq!(
+        rep,
+        signaling::REP_SUCCESS,
+        "routed loopback still goes through"
+    );
+    let mut buf = [0u8; 5];
+    with_timeout(recv.read_exact(&mut buf)).await.unwrap();
+    assert_eq!(&buf, b"HELLO");
 }
 
 /// The reserved `flextunnel.internal` namespace belongs to the client, which
@@ -2533,6 +2607,7 @@ async fn prepared_quick_server_admits_only_the_entered_client() {
         relay_quic_addr_discovery: None,
         direct_paths: DirectPaths::default(),
         host_aliases: HashMap::new(),
+        allow_implicit_loopback: true,
         routed_domains: Vec::new(),
         routed_cidrs,
         blocklist_file: bl_path.clone(),

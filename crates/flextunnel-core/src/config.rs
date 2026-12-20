@@ -64,11 +64,17 @@ pub struct ServerConfig {
     /// `*.suffix` wildcard (subdomains only), the same syntax as `routed_domains`;
     /// an exact key beats a wildcard and the most specific wildcard wins.
     pub host_aliases: Option<HashMap<String, String>>,
+    /// Whether a client reaches this machine's own loopback, on any port,
+    /// under the destination name it gives this server
+    /// (`<name>.localhost.flextunnel.internal`), routed set or not (default:
+    /// it does). `false` refuses those requests; loopback that `routed_cidrs`
+    /// or a `[host_aliases]` entry names explicitly stays reachable.
+    pub allow_implicit_loopback: Option<bool>,
     /// Domains routed through the tunnel (the tunnel set). Exact (`example.com`),
     /// wildcard (`*.example.com`, subdomains only), or `*` to match every host
-    /// (full tunnel). Optional — a client always reaches the server's own
-    /// loopback (under the destination name it gives this server) and its
-    /// status page, routed set or not. A target off this list is rejected;
+    /// (full tunnel). Optional — a client always reaches the server's status
+    /// page, and its own loopback unless `allow_implicit_loopback` is off, routed set
+    /// or not. A target off this list is rejected;
     /// clients route by their own per-destination lists, so list here whatever
     /// they are meant to send. Keep in sync with `routed_cidrs`.
     pub routed_domains: Option<Vec<String>>,
@@ -232,6 +238,8 @@ pub struct ResolvedServer {
     pub exclude_direct_paths: Vec<String>,
     /// Server-side host aliases, keys lowercased for case-insensitive matching.
     pub host_aliases: HashMap<String, String>,
+    /// Whether loopback requests are served (default on).
+    pub allow_implicit_loopback: bool,
     /// Raw routed-set entries (parsed into a `RoutedSet` at startup).
     pub routed_domains: Vec<String>,
     pub routed_cidrs: Vec<String>,
@@ -566,6 +574,10 @@ pub fn resolve_server(cli: ServerConfig, file: Option<ServerConfig>) -> Result<R
             .or(file.exclude_direct_paths)
             .unwrap_or_default(),
         host_aliases,
+        allow_implicit_loopback: cli
+            .allow_implicit_loopback
+            .or(file.allow_implicit_loopback)
+            .unwrap_or(true),
         routed_domains: cli
             .routed_domains
             .or(file.routed_domains)
@@ -1239,6 +1251,15 @@ mod tests {
         let empty = resolve_server(ServerConfig::default(), None).unwrap();
         assert!(empty.routed_domains.is_empty());
         assert!(empty.routed_cidrs.is_empty());
+    }
+
+    #[test]
+    fn allow_implicit_loopback_defaults_on() {
+        let r = resolve_server(ServerConfig::default(), None).unwrap();
+        assert!(r.allow_implicit_loopback);
+        let file: ServerConfig = toml::from_str("allow_implicit_loopback = false").unwrap();
+        let r = resolve_server(ServerConfig::default(), Some(file)).unwrap();
+        assert!(!r.allow_implicit_loopback);
     }
 
     #[test]

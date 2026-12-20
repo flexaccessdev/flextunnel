@@ -55,8 +55,11 @@ pub struct ServerOptions {
     pub direct_paths: DirectPaths,
     /// Server-side host aliases, keys lowercased.
     pub host_aliases: HashMap<String, String>,
-    /// The tunnel set; may be empty (the server's own loopback and status
-    /// page are reachable regardless).
+    /// Whether clients reach this machine's own loopback through a
+    /// destination's `<name>.localhost.flextunnel.internal`.
+    pub allow_implicit_loopback: bool,
+    /// The tunnel set; may be empty (the status page is reachable
+    /// regardless, and the server's own loopback with `allow_implicit_loopback`).
     pub routed_domains: Vec<String>,
     pub routed_cidrs: Vec<String>,
     /// The duplicate-id blocklist (always
@@ -125,6 +128,7 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         relay_quic_addr_discovery,
         direct_paths,
         host_aliases,
+        allow_implicit_loopback,
         routed_domains,
         routed_cidrs,
         blocklist_file,
@@ -166,10 +170,26 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         );
     }
 
-    // The tunnel set may be empty: a client reaches the server's own loopback
-    // and its status page regardless of it.
+    // The tunnel set may be empty: a client reaches the server's status page,
+    // and its own loopback with `allow_implicit_loopback`, regardless of it. With
+    // neither, nothing is routed: allowed (a server set up before its routes),
+    // but said.
     let routed_set = RoutedSet::new(&routed_domains, &routed_cidrs)
         .context("Invalid routed-set configuration")?;
+    if !allow_implicit_loopback {
+        if routed_domains.is_empty() && routed_cidrs.is_empty() {
+            log::warn!(
+                "Nothing is routed: allow_implicit_loopback is off and the tunnel set is empty, so \
+                 clients reach only this server's status page. Add routed_domains / \
+                 routed_cidrs, or turn allow_implicit_loopback back on."
+            );
+        } else {
+            log::info!(
+                "Implicit loopback is off: <name>.localhost.flextunnel.internal is refused \
+                 (loopback the tunnel set names stays reachable)"
+            );
+        }
+    }
 
     let relay_config =
         RelayConfig::from_settings(&relay_urls, relay_auth_token, relay_quic_addr_discovery)
@@ -189,6 +209,7 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         server_key: auth_key,
         authorized_clients,
         host_aliases,
+        allow_implicit_loopback,
         routed_set,
         routed_domains,
         routed_cidrs,
@@ -366,6 +387,7 @@ mod tests {
             relay_quic_addr_discovery: None,
             direct_paths: DirectPaths::default(),
             host_aliases: HashMap::new(),
+            allow_implicit_loopback: true,
             routed_domains: vec!["*".into()],
             routed_cidrs: Vec::new(),
             blocklist_file: dir.join("blocklist.json"),
@@ -412,6 +434,17 @@ mod tests {
             prepare(opts).is_ok(),
             "loopback and status need no routed set"
         );
+    }
+
+    /// Loopback off with an empty tunnel set routes nothing: a warning, not
+    /// a refusal to start.
+    #[test]
+    fn prepare_accepts_nothing_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options(dir.path());
+        opts.allow_implicit_loopback = false;
+        opts.routed_domains.clear();
+        assert!(prepare(opts).is_ok(), "nothing routed is only warned about");
     }
 
     /// One custom relay is reduced-redundancy mode (no failover), not an error.

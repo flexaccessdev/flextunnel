@@ -14,6 +14,7 @@
 
 use super::client_status;
 use super::destination::{dial_server, exchange_hello};
+use super::reserved;
 use super::routed_set::{Coverage, RoutedSet, Rule};
 use super::status_page::{CONTENT_TYPE_JSON, STATUS_JSON_PATH, StatusFormat};
 use crate::auth::{ClientKey, Fingerprint};
@@ -28,7 +29,9 @@ use std::future::Future;
 use tokio::sync::oneshot;
 
 /// What a server routes: its `routed_domains` and `routed_cidrs` as
-/// configured, in the syntax a destination's own lists use.
+/// configured, in the syntax a destination's own lists use. The implicit
+/// loopback its status page lists is not among them: a destination reaches
+/// it by its loopback name, never by a rule of its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerRoutes {
     pub routed_domains: Vec<String>,
@@ -52,10 +55,15 @@ impl ServerRoutes {
     }
 
     /// Read the routes out of a server's JSON status page
-    /// ([`super::status_page`]), which lists them among the rest.
+    /// ([`super::status_page`]), which lists them among the rest, with the
+    /// implicit loopback ([`reserved::IMPLICIT_LOOPBACK_ROUTE`]) left out.
     fn from_status_json(body: &str) -> Result<Self, String> {
-        serde_json::from_str(body)
-            .map_err(|e| format!("the server's status page does not list its routes: {e}"))
+        let mut routes: Self = serde_json::from_str(body)
+            .map_err(|e| format!("the server's status page does not list its routes: {e}"))?;
+        routes
+            .routed_domains
+            .retain(|domain| domain != reserved::IMPLICIT_LOOPBACK_ROUTE);
+        Ok(routes)
     }
 }
 
@@ -241,16 +249,22 @@ mod tests {
         };
 
         let routes = ServerRoutes::from_status_json(&page(
-            &["*.corp.example", "httpbin.org"],
+            &[
+                reserved::IMPLICIT_LOOPBACK_ROUTE,
+                "*.corp.example",
+                "httpbin.org",
+            ],
             &["10.0.0.0/8", "::/0"],
         ))
         .unwrap();
         assert_eq!(routes.routed_domains, ["*.corp.example", "httpbin.org"]);
         assert_eq!(routes.routed_cidrs, ["10.0.0.0/8", "::/0"]);
 
-        // A server that routes nothing but itself says so with empty lists.
+        // The implicit loopback is no route of the destination's: a server
+        // that routes nothing but itself reads as empty lists.
         assert_eq!(
-            ServerRoutes::from_status_json(&page(&[], &[])).unwrap(),
+            ServerRoutes::from_status_json(&page(&[reserved::IMPLICIT_LOOPBACK_ROUTE], &[]))
+                .unwrap(),
             ServerRoutes::default()
         );
     }
