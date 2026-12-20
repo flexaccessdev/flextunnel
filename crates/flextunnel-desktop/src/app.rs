@@ -1859,9 +1859,16 @@ fn open_local_network_settings() {
     {
         const PANE: &str =
             "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
-        if let Err(e) = std::process::Command::new("open").arg(PANE).spawn() {
-            log::error!("Failed to open the Local Network settings: {e}");
-        }
+        // Waited for on a thread of its own, so the finished `open` is reaped.
+        std::thread::spawn(
+            || match std::process::Command::new("open").arg(PANE).status() {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    log::error!("Failed to open the Local Network settings: open {status}")
+                }
+                Err(e) => log::error!("Failed to open the Local Network settings: {e}"),
+            },
+        );
     }
 }
 

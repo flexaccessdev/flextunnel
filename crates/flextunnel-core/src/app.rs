@@ -10,8 +10,11 @@ use anyhow::{Context, Result};
 /// crate under it) at `warn`, and the mDNS sends at `error`: a process that
 /// cannot send on its local network (Local Network access off on macOS)
 /// would log every failed one, which the shared crate's check reports once
-/// instead ([`flexaccess_iroh::local_network`]). Overridable at runtime via
-/// `RUST_LOG`. The FFI passes its own filter instead.
+/// instead ([`flexaccess_iroh::local_network`]). The sends' directive also
+/// hides the crate's other socket warnings, of which only a failed multicast
+/// join on the default interface can occur here (the crate carries on past
+/// it). Overridable at runtime via `RUST_LOG`, which brings them back.
+/// The FFI passes its own filter instead.
 pub const DEFAULT_LOG_FILTER: &str =
     "info,iroh=warn,tracing=warn,swarm_discovery=warn,swarm_discovery::socket=error";
 
