@@ -307,7 +307,7 @@ int flextunnel_health(const FlextunnelHandle *handle);
  *      "open_streams":1,"waiting":0,"client_node_id":"…",
  *      "failed_attempts":0,"next_attempt_secs":null,"last_error":null,
  *      "routed_domains":["*.corp.example"],"routed_cidrs":["10.0.0.0/8"],
- *      "relay_urls":[]}]}
+ *      "relay_urls":[],"server_implicit_loopback":true}]}
  * One entry per configured destination, in config order. state is one of:
  *   "idle"        not connected and nothing is asking for it — the resting
  *                 state. A destination connects when something is first sent
@@ -333,6 +333,12 @@ int flextunnel_health(const FlextunnelHandle *handle);
  * reachable through the SOCKS proxy at
  *   http://flextunnel.internal/servers/<name>/status.json
  * and the client's own at http://flextunnel.internal/status.json.
+ *
+ * server_implicit_loopback is whether the server serves its own loopback,
+ * which the destination's loopback name (<name>.localhost.flextunnel.internal)
+ * reaches: false when the server turned it off (allow_implicit_loopback =
+ * false) and refuses that name. It is read with the server's routes on each
+ * connection and kept while idle; null until a connection has read them.
  *
  * Reading this never causes a connection.
  *
