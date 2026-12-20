@@ -234,7 +234,10 @@ impl RouteTable {
             {
                 return Route::Tunnel {
                     dest,
-                    request: StreamRequest::Loopback(*port),
+                    request: StreamRequest::Connect(Target::Domain(
+                        reserved::loopback_host(&self.entries[dest].name),
+                        *port,
+                    )),
                 };
             }
             if reserved::is_reserved_host(host) {
@@ -414,6 +417,12 @@ mod tests {
         }
     }
 
+    /// What a destination called `name` sends for its loopback name: an
+    /// ordinary connect, which its server routes and aliases to `localhost`.
+    fn loopback(name: &str, port: u16) -> StreamRequest {
+        StreamRequest::Connect(Target::Domain(reserved::loopback_host(name), port))
+    }
+
     #[test]
     fn loopback_name_is_the_servers_loopback() {
         let t = table(&[("machine1", &[], &[]), ("machine2", &[], &[])]).unwrap();
@@ -421,14 +430,15 @@ mod tests {
             t.route(&domain("machine1.localhost.flextunnel.internal", 22)),
             Route::Tunnel {
                 dest: 0,
-                request: StreamRequest::Loopback(22)
+                request: loopback("machine1", 22)
             }
         );
+        // Sent as the destination's own name, whatever the spelling asked.
         assert_eq!(
             t.route(&domain("Machine2.LocalHost.FlexTunnel.Internal", 8080)),
             Route::Tunnel {
                 dest: 1,
-                request: StreamRequest::Loopback(8080)
+                request: loopback("machine2", 8080)
             }
         );
         // The bare name is no host of flextunnel's: it goes where any other
@@ -470,7 +480,7 @@ mod tests {
             t.route(&domain("m1.localhost.flextunnel.internal", 80)),
             Route::Tunnel {
                 dest: 0,
-                request: StreamRequest::Loopback(80)
+                request: loopback("m1", 80)
             }
         );
     }
@@ -770,7 +780,7 @@ mod tests {
                 t.route(&domain(host, 22)),
                 Route::Tunnel {
                     dest: 0,
-                    request: StreamRequest::Loopback(22)
+                    request: loopback("a", 22)
                 },
                 "{host}"
             );

@@ -21,19 +21,23 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// so they cannot drift apart.
 macro_rules! protocol_version {
     () => {
-        15
+        16
     };
 }
 
-/// flextunnel protocol version. v15: authentication is mutual and
-/// post-quantum — the server proves an ML-DSA-87 key the client pinned
-/// ([`ServerProof`]) before the client sends its own proof ([`Hello`]), each a
-/// signature of the connection's TLS session, which is ML-KEM-1024. Quick mode
-/// authenticates the same way, with keys made for the session. A peer on
-/// another version is turned away at the version check, before authentication.
+/// flextunnel protocol version. v16: a destination's loopback name is sent as
+/// an ordinary [`StreamRequest::Connect`] for that name, which a server routes
+/// like any domain (`*.localhost.flextunnel.internal`, aliased to its
+/// `localhost`, while `allow_implicit_loopback` is on); the separate loopback
+/// request is gone. Authentication is mutual and post-quantum — the server
+/// proves an ML-DSA-87 key the client pinned ([`ServerProof`]) before the
+/// client sends its own proof ([`Hello`]), each a signature of the
+/// connection's TLS session, which is ML-KEM-1024. Quick mode authenticates
+/// the same way, with keys made for the session. A peer on another version is
+/// turned away at the version check, before authentication.
 pub const PROTOCOL_VERSION: u16 = protocol_version!();
 
-/// The package version with the protocol it speaks, e.g. `0.0.116 (protocol 15)`:
+/// The package version with the protocol it speaks, e.g. `0.0.116 (protocol 16)`:
 /// what `flextunnel --version` and the startup log print, so a user can compare
 /// a server and a client (CLI or app) at a glance. Releases interoperate exactly
 /// when the protocol numbers match, whatever their package versions. Every
@@ -61,9 +65,7 @@ const STREAM_VERSION: u8 = 1;
 const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
-// flextunnel's own request kinds, outside the SOCKS5 ATYP range.
-/// `[port:u16 BE]` follows: dial that port on the server's own loopback.
-const REQ_LOOPBACK: u8 = 0x10;
+// flextunnel's own request kind, outside the SOCKS5 ATYP range.
 /// Nothing follows: serve the server's status page.
 const REQ_STATUS: u8 = 0x11;
 
@@ -270,12 +272,9 @@ impl Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamRequest {
     /// Connect to `Target` from the server's network. The server enforces its
-    /// routed set, then applies host aliases.
+    /// routed set, then applies host aliases. A destination's loopback name is
+    /// one such target.
     Connect(Target),
-    /// Connect to this port on the server's own loopback — what a client
-    /// destination's loopback name means. Outside the routed set and aliases:
-    /// every admitted client can reach the server's loopback.
-    Loopback(u16),
     /// Serve the server's status page: an HTTP response to the HTTP request
     /// the client writes next.
     Status,
@@ -371,7 +370,6 @@ pub fn decode_hello_response(data: &[u8]) -> io::Result<HelloResponse> {
 
 /// Write the per-stream request header. A [`StreamRequest::Connect`] is
 /// `[ver][atyp][addr][port:u16 BE]` with the SOCKS5 address types; a
-/// [`StreamRequest::Loopback`] is `[ver][0x10][port:u16 BE]`; a
 /// [`StreamRequest::Status`] is `[ver][0x11]`.
 pub async fn write_request<W: AsyncWriteExt + Unpin>(
     w: &mut W,
@@ -396,10 +394,6 @@ pub async fn write_request<W: AsyncWriteExt + Unpin>(
             buf.push(ATYP_DOMAIN);
             buf.push(len);
             buf.extend_from_slice(bytes);
-            buf.extend_from_slice(&port.to_be_bytes());
-        }
-        StreamRequest::Loopback(port) => {
-            buf.push(REQ_LOOPBACK);
             buf.extend_from_slice(&port.to_be_bytes());
         }
         StreamRequest::Status => buf.push(REQ_STATUS),
@@ -442,7 +436,6 @@ pub async fn read_request<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<Stre
                 .map_err(|_| io::Error::other("domain name is not valid UTF-8"))?;
             Ok(StreamRequest::Connect(Target::Domain(host, port)))
         }
-        REQ_LOOPBACK => Ok(StreamRequest::Loopback(r.read_u16().await?)),
         REQ_STATUS => Ok(StreamRequest::Status),
         other => Err(io::Error::other(format!(
             "invalid request kind: 0x{other:02x}"
@@ -525,7 +518,6 @@ mod tests {
                 "[2606:2800:220:1:248:1893:25c8:1946]:80".parse().unwrap(),
             )),
             StreamRequest::Connect(Target::Domain("example.com".to_string(), 443)),
-            StreamRequest::Loopback(22),
             StreamRequest::Status,
         ] {
             let mut buf = Vec::new();

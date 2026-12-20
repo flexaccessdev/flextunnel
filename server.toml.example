@@ -94,9 +94,10 @@ authorized_clients_file = "./authorized_clients"
 # Both lists are optional. Two things are reachable by an authorized client
 # independent of the set: this machine's own `localhost` on any port (at
 # `<name>.localhost.flextunnel.internal`, `<name>` being the client's
-# destination name for this server) unless `allow_implicit_loopback = false` below, and
-# this server's status page, always (`http://flextunnel.internal/servers/<name>/`,
-# through the client's SOCKS5 or HTTP proxy). With both lists omitted, clients
+# destination name for this server) unless `allow_implicit_loopback = false`
+# below, and this server's status page, always
+# (`http://flextunnel.internal/servers/<name>/`, through the client's SOCKS5 or
+# HTTP proxy). With both lists omitted, clients
 # reach just those through this server (an empty set never means "tunnel
 # everything"); with the loopback off as well, nothing is routed — the server
 # still starts, and logs a warning.
@@ -126,9 +127,10 @@ routed_domains = ["*.example.com", "httpbin.org"]
 routed_cidrs = ["10.0.0.0/8", "192.168.1.5"]
 
 # Whether clients reach this machine's own `localhost`, on any port, at
-# `<name>.localhost.flextunnel.internal` (default: true); while on, the status
-# page lists it first among routed_domains as `*.localhost.flextunnel.internal`.
-# `false` refuses those requests ("connection not allowed"); loopback that
+# `<name>.localhost.flextunnel.internal` (default: true). While on, the server
+# adds `*.localhost.flextunnel.internal` to its routed domains and a host alias
+# from it to `localhost`, and the status page lists both. `false` refuses those
+# requests ("connection not allowed"); loopback that
 # `routed_cidrs` (e.g. 127.0.0.0/8) or a [host_aliases] entry names explicitly
 # stays reachable.
 # allow_implicit_loopback = false
@@ -136,10 +138,10 @@ routed_cidrs = ["10.0.0.0/8", "192.168.1.5"]
 # RESERVED namespace: `flextunnel.internal` and any `*.flextunnel.internal`
 # subdomain are reserved by flextunnel and cannot be used as [host_aliases]
 # names (the server rejects such configs at startup). A client answers these
-# names itself and never sends them to a server; its
-# `<name>.localhost.flextunnel.internal` reaches this machine's own loopback
-# (no routed_domains entry needed; `allow_implicit_loopback = false` turns it off). This server's status page is reached
-# through a client at
+# names itself and never sends them to a server, but for its
+# `<name>.localhost.flextunnel.internal`, which reaches this machine's own
+# loopback (no routed_domains entry needed; `allow_implicit_loopback = false`
+# turns it off). This server's status page is reached through a client at
 # `http://flextunnel.internal/servers/<the client's name for this server>/`,
 # or in plain text with:
 #   curl -sS -x socks5h://127.0.0.1:1080 http://flextunnel.internal/servers/machine1/status.txt

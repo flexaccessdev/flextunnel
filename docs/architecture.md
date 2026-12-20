@@ -150,29 +150,32 @@ Request (client→server):  [ver=1][kind]…
     connect   0x01 IPv4 → 4 bytes + [port:u16 BE]
               0x03 DOMAIN → [len:u8][host] + [port:u16 BE]
               0x04 IPv6 → 16 bytes + [port:u16 BE]
-    loopback  0x10 → [port:u16 BE]     the server's own loopback
     status    0x11                     the server's status page
 Reply   (server→client):  [ver=1][rep]      then raw bytes both ways
 ```
 
 The connect kinds reuse the SOCKS5 address types; `signaling::StreamRequest`
-is the enum behind all three. `rep` values are deliberately equal to RFC 1928
+is the enum behind both. A destination's loopback name is sent as a domain
+connect like any other. `rep` values are deliberately equal to RFC 1928
 SOCKS5 reply codes (`REP_SUCCESS=0x00`, `REP_HOST_UNREACHABLE=0x04`, …), so the
 client forwards the server's reply byte straight into its SOCKS5 reply to the
 local app with no translation table. The header is parsed with `read_exact`
 (the kind fixes the length; domains ≤ 255 bytes).
 
 ### 4. Server-side resolve + connect
-The server reads the `StreamRequest`. Two kinds are served outside the
-routed-set whitelist and host aliases: **loopback** is dialed as the server's
-own `localhost` on the requested port (refused, like an off-list target, when
-the server sets `allow_implicit_loopback = false`), and **status** answers the HTTP
-request that follows with the server status page.
+The server reads the `StreamRequest`. **Status** is served outside the
+routed-set whitelist and host aliases: it answers the HTTP request that follows
+with the server status page.
 
 A **connect** request is checked against the routed set before a host alias is
 applied; a name in the reserved `flextunnel.internal` namespace is refused
 before that check, so no `routed_domains = ["*"]` can capture it (the client
-answers that namespace itself and never sends it). The server then applies any
+answers that namespace itself and never sends it). The one exception is a
+destination's loopback name, `<name>.localhost.flextunnel.internal`, while
+`allow_implicit_loopback` is on (the default): `ProxyServer::new` then adds
+`*.localhost.flextunnel.internal` to the routed set and a host alias from it
+to `localhost`, so the name is routed and aliased like any domain, and the
+status page lists both. The server then applies any
 alias and dials locally. Hostnames are resolved through the server's system
 resolver, and the server tries the resolved addresses in
 turn until one accepts. Loopback targets try both IPv4 and IPv6; other literal
@@ -320,7 +323,7 @@ routes by the table it started with. `RouteTable::route` maps a target
 to one of:
 
 1. a destination's loopback, for its `<name>.localhost.flextunnel.internal`
-   (sent as a loopback stream request);
+   (sent as a connect for that name);
 2. the client's own status endpoint (`flextunnel.internal`), or a 404 for
    any other `*.flextunnel.internal` name — including a
    `*.localhost.flextunnel.internal` no destination has;
@@ -576,9 +579,9 @@ catches accidental identity reuse.
   server, and the server's user hands back the server key's fingerprint.
   The ALPN label selects the protocol and carries no credential.
 - Every admitted client can reach the server's status page and, unless the
-  server sets `allow_implicit_loopback = false`, its own loopback services (a loopback
-  stream request, which a client sends for a destination's
-  `<name>.localhost.flextunnel.internal`), whatever the routed set says.
+  server sets `allow_implicit_loopback = false`, its own loopback services (at
+  a destination's `<name>.localhost.flextunnel.internal`), whatever the
+  configured routed set says.
   Authorize keys accordingly.
 - A server only ever sees the targets a client chose to send it. The client's
   routes are local configuration and are never transmitted. The server's
@@ -620,7 +623,7 @@ catches accidental identity reuse.
 | `MAX_HANDSHAKE_SIZE` | 64 KiB | `proxy/signaling.rs` |
 | `MAX_CONTROL_MSG_SIZE` | 16 KiB | `proxy/signaling.rs` |
 | `MAX_HTTP_HEADER` | 64 KiB | `proxy/http.rs` |
-| `PROTOCOL_VERSION` | 15 | `proxy/signaling.rs` |
+| `PROTOCOL_VERSION` | 16 | `proxy/signaling.rs` |
 | auth key encoding | ML-DSA-87, base64url (2592-byte public keys, 4627-byte signatures); public key IDs `mldsa87-id:`, server fingerprints `SHA384:`; a private token and a public key ID end in a 4-byte checksum | flexaccess-keys, flexaccess-iroh `auth` |
 | `ALPN` | `flextunnel/1` | `transport/mod.rs` |
 

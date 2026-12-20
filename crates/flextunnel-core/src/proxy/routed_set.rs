@@ -223,6 +223,17 @@ pub struct RoutedSet {
 }
 
 impl RoutedSet {
+    /// This set with [`reserved::IMPLICIT_LOOPBACK_ROUTE`] added: a server's
+    /// implicit loopback. Not an entry a list may hold (the namespace is
+    /// reserved), so a server adds it here, once its own lists are checked.
+    pub(crate) fn with_implicit_loopback(mut self) -> Self {
+        let suffix = reserved::IMPLICIT_LOOPBACK_ROUTE
+            .strip_prefix('*')
+            .expect("a wildcard");
+        self.domains_suffix.push(suffix.to_string());
+        self
+    }
+
     /// Build a routed set from raw config strings. Returns an error (with the
     /// offending entry) on a malformed domain pattern or CIDR so bad config
     /// fails loudly at startup.
@@ -735,6 +746,9 @@ mod tests {
             "x.flextunnel.internal",
             "*.flextunnel.internal",
             "*.a.flextunnel.internal.",
+            // The implicit loopback is added by a server, never listed.
+            reserved::IMPLICIT_LOOPBACK_ROUTE,
+            "m1.localhost.flextunnel.internal",
         ] {
             let err = RoutedSet::new(&[reserved.to_string()], &[]).unwrap_err();
             assert!(err.to_string().contains("reserved"), "{reserved}: {err}");

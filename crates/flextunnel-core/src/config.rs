@@ -238,7 +238,7 @@ pub struct ResolvedServer {
     pub exclude_direct_paths: Vec<String>,
     /// Server-side host aliases, keys lowercased for case-insensitive matching.
     pub host_aliases: HashMap<String, String>,
-    /// Whether loopback requests are served (default on).
+    /// Whether the implicit loopback is routed (default on).
     pub allow_implicit_loopback: bool,
     /// Raw routed-set entries (parsed into a `RoutedSet` at startup).
     pub routed_domains: Vec<String>,
@@ -1230,11 +1230,19 @@ mod tests {
 
     #[test]
     fn reserved_namespace_wildcard_alias_is_rejected() {
-        // A `*.flextunnel.internal` wildcard collides with the reserved namespace.
-        let toml = "[host_aliases]\n\"*.flextunnel.internal\" = \"127.0.0.1\"\n";
-        let file: ServerConfig = toml::from_str(toml).unwrap();
-        let err = resolve_server(ServerConfig::default(), Some(file)).unwrap_err();
-        assert!(err.to_string().contains("reserved"), "{err}");
+        // A `*.flextunnel.internal` wildcard collides with the reserved
+        // namespace, and the implicit loopback's alias, or one for a single
+        // loopback name, is the server's own to make, never the config's.
+        for name in [
+            "*.flextunnel.internal",
+            crate::proxy::reserved::IMPLICIT_LOOPBACK_ROUTE,
+            "m1.localhost.flextunnel.internal",
+        ] {
+            let toml = format!("[host_aliases]\n\"{name}\" = \"127.0.0.1\"\n");
+            let file: ServerConfig = toml::from_str(&toml).unwrap();
+            let err = resolve_server(ServerConfig::default(), Some(file)).unwrap_err();
+            assert!(err.to_string().contains("reserved"), "{name}: {err}");
+        }
     }
 
     #[test]

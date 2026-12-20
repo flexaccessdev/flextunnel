@@ -109,10 +109,10 @@ pub struct ProxyServer {
     /// Host aliases rewritten before connecting. Keys are lowercased and may be an
     /// exact host or a `*.suffix` wildcard; see [`resolve_alias`]/[`apply_alias`].
     host_aliases: HashMap<String, String>,
-    /// Whether a loopback request — a client's
-    /// `<name>.localhost.flextunnel.internal` — reaches this machine's own
-    /// loopback (`allow_implicit_loopback`). Off, it is refused like an off-list
-    /// target; loopback the routed set or an alias names stays reachable.
+    /// Whether a client's `<name>.localhost.flextunnel.internal` reaches this
+    /// machine's own loopback (`allow_implicit_loopback`): routed and aliased
+    /// like any domain (see [`ProxyServer::new`]), and let past the reserved
+    /// namespace's refusal.
     allow_implicit_loopback: bool,
     /// Destinations routed through the tunnel, enforced here as a whitelist: a
     /// request for a target not on the set is rejected (the client routes by
@@ -140,7 +140,7 @@ pub struct ProxyServerParams {
     pub server_key: crate::auth::ServerKey,
     pub authorized_clients: crate::auth::AuthorizedClients,
     pub host_aliases: HashMap<String, String>,
-    /// Whether loopback requests are served (see [`ProxyServer`]'s field).
+    /// Whether the implicit loopback is routed (see [`ProxyServer::new`]).
     pub allow_implicit_loopback: bool,
     pub routed_set: RoutedSet,
     pub routed_domains: Vec<String>,
@@ -154,15 +154,31 @@ pub struct ProxyServerParams {
 
 impl ProxyServer {
     pub fn new(params: ProxyServerParams) -> Arc<Self> {
+        let ProxyServerParams {
+            mut host_aliases,
+            allow_implicit_loopback,
+            mut routed_set,
+            mut routed_domains,
+            ..
+        } = params;
+        // The implicit loopback is a routed domain like any other, aliased to
+        // this machine's localhost (dialed dual-stack), so the status page
+        // lists both as they are.
+        if allow_implicit_loopback {
+            let route = reserved::IMPLICIT_LOOPBACK_ROUTE.to_string();
+            routed_set = routed_set.with_implicit_loopback();
+            routed_domains.insert(0, route.clone());
+            host_aliases.insert(route, "localhost".to_string());
+        }
         Arc::new(Self {
             own_id: params.own_id,
             server_instance_nonce: rand::rng().random(),
             server_key: params.server_key,
             authorized_clients: params.authorized_clients,
-            host_aliases: params.host_aliases,
-            allow_implicit_loopback: params.allow_implicit_loopback,
-            routed_set: params.routed_set,
-            routed_domains: params.routed_domains,
+            host_aliases,
+            allow_implicit_loopback,
+            routed_set,
+            routed_domains,
             routed_cidrs: params.routed_cidrs,
             registry: Arc::new(Mutex::new(Registry::new())),
             blocklist: Arc::new(Mutex::new(params.blocklist)),
@@ -196,17 +212,6 @@ impl ProxyServer {
         keys.into_iter().map(str::to_owned).collect()
     }
 
-    /// What the status page lists as routed domains: the configured ones,
-    /// led by [`reserved::IMPLICIT_LOOPBACK_ROUTE`] while loopback requests
-    /// are served, so the page shows everything a client can reach.
-    pub(super) fn listed_routed_domains(&self) -> Vec<String> {
-        self.allow_implicit_loopback
-            .then(|| reserved::IMPLICIT_LOOPBACK_ROUTE.to_string())
-            .into_iter()
-            .chain(self.routed_domains.iter().cloned())
-            .collect()
-    }
-
     /// Snapshot the live routing config into the status-page template. Secrets
     /// are never included; the blocklist is exposed as counts only.
     fn build_status_template(&self) -> ServerStatusTemplate {
@@ -215,7 +220,7 @@ impl ProxyServer {
             version: env!("CARGO_PKG_VERSION"),
             protocol: super::signaling::PROTOCOL_VERSION,
             node_id: self.own_id.to_string(),
-            routed_domains: self.listed_routed_domains(),
+            routed_domains: self.routed_domains.clone(),
             routed_cidrs: self.routed_cidrs.clone(),
             host_aliases: self.sorted_host_aliases(),
             blocklist_path: bl.path().display().to_string(),
@@ -717,28 +722,17 @@ async fn handle_socks_stream(
         // An address in domain form is that address, as the routed set reads
         // it: from here on it is an IP, past the aliases and the resolver.
         StreamRequest::Connect(target) => target.into_numeric(),
-        // A destination's loopback name on the client side. Dialed exactly like
-        // `localhost` (dual-stack), outside the routed-set whitelist and host
-        // aliases: no operator config is needed to reach the machine the
-        // server runs on — unless the operator turned it off.
-        StreamRequest::Loopback(_) if !server.allow_implicit_loopback => {
-            log::warn!("Loopback request rejected: allow_implicit_loopback is off");
-            return reject_not_allowed(send).await;
-        }
-        StreamRequest::Loopback(port) => {
-            let target = Target::Domain("localhost".to_string(), port);
-            log::debug!("Loopback request -> {target:?}");
-            return dial::connect_and_pipe(send, recv, &target).await;
-        }
         StreamRequest::Status => return serve_status(send, recv, server).await,
     };
 
     // The reserved `flextunnel.internal` namespace belongs to the client, which
-    // answers it locally and never sends it. Refuse it here before the routed
-    // set, so no `routed_domains = ["*"]` can capture it and hand a name
-    // flextunnel owns to the server's resolver.
+    // answers it locally and never sends it — but for a destination's loopback
+    // name, while this server serves its implicit loopback. Refuse the rest
+    // here before the routed set, so no `routed_domains = ["*"]` can capture
+    // it and hand a name flextunnel owns to the server's resolver.
     if let Target::Domain(host, _) = &requested
         && reserved::is_reserved_host(host)
+        && !(server.allow_implicit_loopback && reserved::loopback_name(host).is_some())
     {
         log::warn!("Tunnel request for reserved name {host} rejected");
         return reject_not_allowed(send).await;

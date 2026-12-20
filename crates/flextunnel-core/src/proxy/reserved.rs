@@ -7,7 +7,9 @@
 //!   [`super::client_status`]);
 //! * `<name>.localhost.flextunnel.internal` is the own loopback of the server
 //!   behind the destination called `<name>` (see [`loopback_name`]) — the
-//!   one reserved name that is tunneled, as a loopback request;
+//!   one reserved name that is tunneled, as a connect for that name, which a
+//!   server routes while it serves its implicit loopback
+//!   ([`IMPLICIT_LOOPBACK_ROUTE`]);
 //! * every other subdomain, including a `*.localhost.flextunnel.internal`
 //!   name no destination has, is reserved for future use and answers with an
 //!   HTTP 404.
@@ -18,11 +20,11 @@
 //! server's status page; both connect to the destination if it is not
 //! connected.
 //!
-//! The names never reach a server. A client destination may not use one as its
-//! host, no `routed_domains` list — a client's or a server's — may name one,
-//! and a server rejects them as `[host_aliases]` names (at config resolution)
-//! and as stream targets, so no `routed_domains = ["*"]` or alias can capture
-//! them.
+//! The other names never reach a server. A client destination may not use one
+//! as its host, no `routed_domains` list — a client's or a server's — may name
+//! one, and a server rejects them as `[host_aliases]` names (at config
+//! resolution) and as stream targets, so no `routed_domains = ["*"]` or alias
+//! can capture them.
 
 use super::routed_set::routing_key;
 

@@ -447,6 +447,27 @@ mod tests {
         assert!(prepare(opts).is_ok(), "nothing routed is only warned about");
     }
 
+    /// The implicit loopback's route is the server's to add: a configured
+    /// list naming it — or any reserved name — is refused, whether the
+    /// implicit loopback is on or off.
+    #[test]
+    fn prepare_refuses_reserved_names_in_the_tunnel_set() {
+        let dir = tempfile::tempdir().unwrap();
+        for allow_implicit_loopback in [true, false] {
+            for name in [
+                crate::proxy::reserved::IMPLICIT_LOOPBACK_ROUTE,
+                "flextunnel.internal",
+                "*.flextunnel.internal",
+            ] {
+                let mut opts = options(dir.path());
+                opts.allow_implicit_loopback = allow_implicit_loopback;
+                opts.routed_domains = vec![name.to_string()];
+                let err = prepare(opts).err().expect("a reserved name");
+                assert!(format!("{err:#}").contains("reserved"), "{name}: {err:#}");
+            }
+        }
+    }
+
     /// One custom relay is reduced-redundancy mode (no failover), not an error.
     #[test]
     fn prepare_accepts_a_single_custom_relay() {
