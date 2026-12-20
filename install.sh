@@ -111,10 +111,64 @@ get_expected_checksum() {
     local release_json="$1"
     local binary_name="$2"
 
-    # Extract sha256 hash for matching asset
-    # The digest field appears ~35 lines after the name field due to nested uploader object
-    echo "$release_json" | grep -A40 "\"name\": \"${binary_name}\"" | \
-        grep '"digest"' | head -1 | grep -o 'sha256:[a-f0-9]*' | cut -d: -f2
+    # Read the JSON token by token, so the result does not depend on how GitHub
+    # lays it out (one line or many, spaces or none). Take the "digest" of the
+    # object in the top-level "assets" array whose "name" is exactly the
+    # binary. Print nothing, so the caller refuses to install, unless exactly
+    # one asset has that name and its digest is a whole sha256.
+    printf '%s\n' "$release_json" | awk -v want="$binary_name" '
+        function asset_open() {
+            return depth == 3 && kind[1] == "{" && kind[2] == "[" && owner[2] == "assets"
+        }
+        {
+            line = $0
+            while (!bad) {
+                sub(/^[ \t\r]+/, "", line)
+                if (line == "") break
+                c = substr(line, 1, 1)
+                if (c == "\"") {
+                    if (!match(line, /^"([^"\\]|\\.)*"/)) { bad = 1; break }
+                    str = substr(line, 2, RLENGTH - 2)
+                    line = substr(line, RLENGTH + 1)
+                    if (prev == ":" && asset_open()) {
+                        if (key[3] == "name") name = str
+                        else if (key[3] == "digest") digest = str
+                    }
+                    prev = "s"
+                } else if (c == "{" || c == "[") {
+                    depth++
+                    kind[depth] = c
+                    key[depth] = ""
+                    owner[depth] = (depth > 1 && prev == ":") ? key[depth - 1] : ""
+                    if (c == "{" && asset_open()) { name = ""; digest = "" }
+                    line = substr(line, 2)
+                    prev = c
+                } else if (c == "}" || c == "]") {
+                    if (c == "}" && asset_open() && name == want) { found++; result = digest }
+                    if (depth > 0) depth--
+                    line = substr(line, 2)
+                    prev = c
+                } else if (c == ":") {
+                    if (prev == "s") key[depth] = str
+                    line = substr(line, 2)
+                    prev = c
+                } else if (c == ",") {
+                    line = substr(line, 2)
+                    prev = c
+                } else if (match(line, /^[-+.0-9A-Za-z]+/)) {
+                    # a number, true, false or null
+                    line = substr(line, RLENGTH + 1)
+                    prev = "v"
+                } else {
+                    bad = 1
+                }
+            }
+        }
+        END {
+            if (!bad && found == 1 && length(result) == 71 && result ~ /^sha256:[0-9a-f]+$/) {
+                print substr(result, 8)
+            }
+        }'
 }
 
 # Compute SHA-256 checksum of a file (cross-platform)
