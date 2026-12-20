@@ -115,11 +115,3 @@ continuous stream rather than as saves. That design would need:
 - **Servers reconfigured in place.** Server settings such as allowlists and
   routed lists change without restarting the server, keeping its clients
   connected.
-
-The branch `desktop-apply-on-save` explored the first three on top of apply on
-save. It has a hold ledger shared across routings, resumable closes in
-`ClientEndpoint`, and listener routing taken after the handshake. Its iroh
-change, a later `Endpoint::close` finishing one that was cut short, is on the
-iroh fork's `flextunnel-1.5.0-apply-on-save` branch. That branch is a starting
-point, not a design: it grew one review finding at a time, so a real design
-should begin from the invariants above.
