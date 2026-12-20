@@ -22,21 +22,6 @@ Expected shape:
 - Decide what local clients see when the cap is full: backpressure in `accept`,
   immediate proxy failure, or a bounded wait.
 
-### Centralized Reply-Code Mapping
-
-HTTP and SOCKS5 reply handling currently map flextunnel `rep` codes separately:
-HTTP status mapping lives in `http::write_reply`, while SOCKS5 reply handling
-lives in `socks5.rs`. Centralize the mapping policy so these surfaces cannot
-drift.
-
-Expected shape:
-
-- Keep the wire `rep` values equal to RFC 1928 SOCKS5 reply codes.
-- Define one shared mapping from `rep` to semantic failure categories.
-- Have SOCKS5 and HTTP translate those categories to their own protocol replies.
-- Cover at least `REP_NOT_ALLOWED`, unreachable/refused/timeout-style failures,
-  and generic failure.
-
 ### Plain-HTTP Keep-Alive Forwarding
 
 Absolute-URI plain-HTTP forwarding currently opens one upstream tunnel per
