@@ -55,8 +55,11 @@ pub struct ServerOptions {
     pub direct_paths: DirectPaths,
     /// Server-side host aliases, keys lowercased.
     pub host_aliases: HashMap<String, String>,
-    /// The tunnel set; may be empty (the server's own loopback and status
-    /// page are reachable regardless).
+    /// Whether clients reach this machine's own loopback through a
+    /// destination's `<name>.localhost.flextunnel.internal`.
+    pub allow_implicit_loopback: bool,
+    /// The tunnel set; may be empty (the status page is reachable
+    /// regardless, and the server's own loopback with `allow_implicit_loopback`).
     pub routed_domains: Vec<String>,
     pub routed_cidrs: Vec<String>,
     /// The duplicate-id blocklist (always
@@ -125,10 +128,25 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         relay_quic_addr_discovery,
         direct_paths,
         host_aliases,
+        allow_implicit_loopback,
         routed_domains,
         routed_cidrs,
         blocklist_file,
     } = opts;
+
+    // The reserved namespace is the server's own: an alias under it (one for a
+    // loopback name above all, which would outrank the implicit loopback's
+    // wildcard alias) is refused here as well as at config resolution, since
+    // an embedder builds these options directly.
+    if let Some(key) = host_aliases
+        .keys()
+        .find(|key| crate::proxy::reserved::is_reserved_host(key))
+    {
+        anyhow::bail!(
+            "alias '{key}' uses the reserved flextunnel.internal namespace and \
+             cannot be used as a host alias name"
+        );
+    }
 
     match &authorized_clients {
         // Allowed, so a server can be set up before its first client: it runs
@@ -166,10 +184,26 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         );
     }
 
-    // The tunnel set may be empty: a client reaches the server's own loopback
-    // and its status page regardless of it.
+    // The tunnel set may be empty: a client reaches the server's status page,
+    // and its own loopback with `allow_implicit_loopback`, regardless of it. With
+    // neither, nothing is routed: allowed (a server set up before its routes),
+    // but said.
     let routed_set = RoutedSet::new(&routed_domains, &routed_cidrs)
         .context("Invalid routed-set configuration")?;
+    if !allow_implicit_loopback {
+        if routed_domains.is_empty() && routed_cidrs.is_empty() {
+            log::warn!(
+                "Nothing is routed: allow_implicit_loopback is off and the tunnel set is empty, so \
+                 clients reach only this server's status page. Add routed_domains / \
+                 routed_cidrs, or turn allow_implicit_loopback back on."
+            );
+        } else {
+            log::info!(
+                "Implicit loopback is off: <name>.localhost.flextunnel.internal is refused \
+                 (loopback the tunnel set names stays reachable)"
+            );
+        }
+    }
 
     let relay_config =
         RelayConfig::from_settings(&relay_urls, relay_auth_token, relay_quic_addr_discovery)
@@ -189,6 +223,7 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         server_key: auth_key,
         authorized_clients,
         host_aliases,
+        allow_implicit_loopback,
         routed_set,
         routed_domains,
         routed_cidrs,
@@ -366,6 +401,7 @@ mod tests {
             relay_quic_addr_discovery: None,
             direct_paths: DirectPaths::default(),
             host_aliases: HashMap::new(),
+            allow_implicit_loopback: true,
             routed_domains: vec!["*".into()],
             routed_cidrs: Vec::new(),
             blocklist_file: dir.join("blocklist.json"),
@@ -412,6 +448,55 @@ mod tests {
             prepare(opts).is_ok(),
             "loopback and status need no routed set"
         );
+    }
+
+    /// Loopback off with an empty tunnel set routes nothing: a warning, not
+    /// a refusal to start.
+    #[test]
+    fn prepare_accepts_nothing_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options(dir.path());
+        opts.allow_implicit_loopback = false;
+        opts.routed_domains.clear();
+        assert!(prepare(opts).is_ok(), "nothing routed is only warned about");
+    }
+
+    /// The implicit loopback's route is the server's to add: a configured
+    /// list naming it — or any reserved name — is refused, whether the
+    /// implicit loopback is on or off.
+    #[test]
+    fn prepare_refuses_reserved_names_in_the_tunnel_set() {
+        let dir = tempfile::tempdir().unwrap();
+        for allow_implicit_loopback in [true, false] {
+            for name in [
+                crate::proxy::reserved::IMPLICIT_LOOPBACK_ROUTE,
+                "flextunnel.internal",
+                "*.flextunnel.internal",
+            ] {
+                let mut opts = options(dir.path());
+                opts.allow_implicit_loopback = allow_implicit_loopback;
+                opts.routed_domains = vec![name.to_string()];
+                let err = prepare(opts).err().expect("a reserved name");
+                assert!(format!("{err:#}").contains("reserved"), "{name}: {err:#}");
+            }
+        }
+    }
+
+    /// Options built directly (not from a config file) cannot alias a
+    /// reserved name either, so no alias outranks the implicit loopback's.
+    #[test]
+    fn prepare_refuses_reserved_alias_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "nas.localhost.flextunnel.internal",
+            crate::proxy::reserved::IMPLICIT_LOOPBACK_ROUTE,
+            "flextunnel.internal",
+        ] {
+            let mut opts = options(dir.path());
+            opts.host_aliases = HashMap::from([(name.to_string(), "192.168.1.20".to_string())]);
+            let err = prepare(opts).err().expect("a reserved alias");
+            assert!(format!("{err:#}").contains("reserved"), "{name}: {err:#}");
+        }
     }
 
     /// One custom relay is reduced-redundancy mode (no failover), not an error.

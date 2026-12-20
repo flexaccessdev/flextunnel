@@ -14,6 +14,7 @@
 
 use super::client_status;
 use super::destination::{dial_server, exchange_hello};
+use super::reserved;
 use super::routed_set::{Coverage, RoutedSet, Rule};
 use super::status_page::{CONTENT_TYPE_JSON, STATUS_JSON_PATH, StatusFormat};
 use crate::auth::{ClientKey, Fingerprint};
@@ -27,8 +28,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use tokio::sync::oneshot;
 
-/// What a server routes: its `routed_domains` and `routed_cidrs` as
-/// configured, in the syntax a destination's own lists use.
+/// What a server routes: its `routed_domains` and `routed_cidrs` as its
+/// status page lists them, in the syntax a destination's own lists use —
+/// led by [`reserved::IMPLICIT_LOOPBACK_ROUTE`] while the server serves its
+/// implicit loopback, which no destination may list (it reaches it by its
+/// loopback name): see [`Self::importable`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerRoutes {
     pub routed_domains: Vec<String>,
@@ -40,7 +44,8 @@ impl ServerRoutes {
     /// the server accepts what is sent under it. Fails when the server's lists
     /// are not a routed set this client can read.
     pub fn coverage_of(&self, own: &RoutedSet) -> anyhow::Result<HashMap<Rule, Coverage>> {
-        let server = RoutedSet::new(&self.routed_domains, &self.routed_cidrs)?;
+        let routes = self.clone().importable();
+        let server = RoutedSet::new(&routes.routed_domains, &routes.routed_cidrs)?;
         Ok(own
             .rules()
             .into_iter()
@@ -49,6 +54,22 @@ impl ServerRoutes {
                 (rule, coverage)
             })
             .collect())
+    }
+
+    /// Whether the server serves its implicit loopback (a destination's
+    /// `<name>.localhost.flextunnel.internal`): its lists say so.
+    pub fn implicit_loopback(&self) -> bool {
+        self.routed_domains
+            .iter()
+            .any(|domain| domain == reserved::IMPLICIT_LOOPBACK_ROUTE)
+    }
+
+    /// The routes a destination can take as its own: these, without the
+    /// implicit loopback.
+    pub fn importable(mut self) -> Self {
+        self.routed_domains
+            .retain(|domain| domain != reserved::IMPLICIT_LOOPBACK_ROUTE);
+        self
     }
 
     /// Read the routes out of a server's JSON status page
@@ -195,7 +216,11 @@ async fn ask(
         return Err(ProxyError::AuthenticationFailed(reason));
     }
 
-    read_routes(connection).await.map_err(ProxyError::Signaling)
+    // Asked to fill in a destination: only what it can list.
+    read_routes(connection)
+        .await
+        .map(ServerRoutes::importable)
+        .map_err(ProxyError::Signaling)
 }
 
 /// Read the routes off the JSON status page of the server on `connection`,
@@ -241,18 +266,33 @@ mod tests {
         };
 
         let routes = ServerRoutes::from_status_json(&page(
-            &["*.corp.example", "httpbin.org"],
+            &[
+                reserved::IMPLICIT_LOOPBACK_ROUTE,
+                "*.corp.example",
+                "httpbin.org",
+            ],
             &["10.0.0.0/8", "::/0"],
         ))
         .unwrap();
-        assert_eq!(routes.routed_domains, ["*.corp.example", "httpbin.org"]);
-        assert_eq!(routes.routed_cidrs, ["10.0.0.0/8", "::/0"]);
-
-        // A server that routes nothing but itself says so with empty lists.
+        assert!(routes.implicit_loopback());
         assert_eq!(
-            ServerRoutes::from_status_json(&page(&[], &[])).unwrap(),
-            ServerRoutes::default()
+            routes.routed_domains,
+            [
+                reserved::IMPLICIT_LOOPBACK_ROUTE,
+                "*.corp.example",
+                "httpbin.org"
+            ]
         );
+        assert_eq!(routes.routed_cidrs, ["10.0.0.0/8", "::/0"]);
+        // The implicit loopback is no route of the destination's.
+        let importable = routes.importable();
+        assert_eq!(importable.routed_domains, ["*.corp.example", "httpbin.org"]);
+        assert!(!importable.implicit_loopback());
+
+        // A server that routes nothing at all says so with empty lists.
+        let nothing = ServerRoutes::from_status_json(&page(&[], &[])).unwrap();
+        assert_eq!(nothing, ServerRoutes::default());
+        assert!(!nothing.implicit_loopback());
     }
 
     /// A request's answer is there as soon as it is sent, and what the request

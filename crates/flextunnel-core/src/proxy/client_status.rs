@@ -135,8 +135,6 @@ struct RuleRef {
 /// What a row's server makes of it ([`RouteView::server`] says it in words).
 #[derive(Clone, Copy)]
 enum ServerCheck {
-    /// A destination's loopback name: its server's loopback, always served.
-    Loopback,
     /// Graded against the server's lists as last read.
     Graded(Coverage),
     /// Not read from the server yet.
@@ -148,7 +146,6 @@ enum ServerCheck {
 impl ServerCheck {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Loopback => "loopback",
             Self::Graded(coverage) => coverage.as_str(),
             Self::Unchecked => "unchecked",
             Self::Held => "held",
@@ -164,10 +161,11 @@ struct RouteView {
     /// `network`.
     kind: &'static str,
     destination: String,
-    /// `loopback` (always served), `allowed`, `partly allowed`, `not allowed`
-    /// (by the server's own lists), `unchecked` (not read from the server
-    /// yet), or `held` (the destination is not set up on this client yet, so
-    /// what the rule matches is refused).
+    /// `allowed`, `partly allowed`, `not allowed` (by the server's own lists;
+    /// a loopback name is allowed while they hold the server's implicit
+    /// loopback), `unchecked` (not read from the server yet), or `held` (the
+    /// destination is not set up on this client yet, so what the rule matches
+    /// is refused).
     server: &'static str,
     /// `server` as the pages act on it.
     #[serde(skip)]
@@ -188,7 +186,7 @@ impl RouteView {
     /// A CSS class for the server check.
     fn server_class(&self) -> &'static str {
         match self.check {
-            ServerCheck::Loopback | ServerCheck::Graded(Coverage::Full) => "connected",
+            ServerCheck::Graded(Coverage::Full) => "connected",
             ServerCheck::Graded(Coverage::Partial) => "backoff",
             ServerCheck::Graded(Coverage::None) => "failed",
             ServerCheck::Unchecked => "idle",
@@ -236,7 +234,18 @@ fn routes(status: &ClientStatus, table: &RouteTable) -> Vec<RouteView> {
             let destination = status.destinations.get(row.dest);
             let (kind, check) = match &row.rule {
                 TableRule::Loopback(_) if destination.is_none() => ("loopback", ServerCheck::Held),
-                TableRule::Loopback(_) => ("loopback", ServerCheck::Loopback),
+                // Graded like a rule: the server's lists hold its implicit
+                // loopback, or not.
+                TableRule::Loopback(_) => {
+                    let check = match destination.and_then(|d| d.server_routes.as_ref()) {
+                        None => ServerCheck::Unchecked,
+                        Some(routes) if routes.implicit_loopback() => {
+                            ServerCheck::Graded(Coverage::Full)
+                        }
+                        Some(_) => ServerCheck::Graded(Coverage::None),
+                    };
+                    ("loopback", check)
+                }
                 TableRule::Routed(rule) => {
                     let kind = match rule {
                         Rule::CatchAll => "catch-all",
@@ -256,7 +265,7 @@ fn routes(status: &ClientStatus, table: &RouteTable) -> Vec<RouteView> {
             // be out of date.
             let graded = match check {
                 ServerCheck::Graded(_) => true,
-                ServerCheck::Loopback | ServerCheck::Unchecked | ServerCheck::Held => false,
+                ServerCheck::Unchecked | ServerCheck::Held => false,
             };
             let server_last_known = graded
                 && destination
@@ -289,7 +298,7 @@ fn server_routes_line(d: &DestinationStatus) -> String {
                 .map(String::as_str)
                 .collect();
             let lists = if all.is_empty() {
-                "none (loopback only)".to_string()
+                "none".to_string()
             } else {
                 all.join(", ")
             };
@@ -781,6 +790,7 @@ async fn respond<S: LocalStream>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::reserved::IMPLICIT_LOOPBACK_ROUTE;
     use crate::proxy::route_table::RouteSpec;
     use crate::proxy::routed_set::RoutedSet;
     use crate::proxy::server_routes::ServerRoutes;
@@ -852,7 +862,7 @@ mod tests {
         answered(
             &mut connected,
             ServerRoutes {
-                routed_domains: strings(&["*.corp.example"]),
+                routed_domains: strings(&[IMPLICIT_LOOPBACK_ROUTE, "*.corp.example"]),
                 routed_cidrs: strings(&["10.0.0.0/9"]),
             },
         );
@@ -960,19 +970,20 @@ mod tests {
                     "m1.localhost.flextunnel.internal",
                     "loopback",
                     "m1",
-                    "loopback"
+                    "allowed"
                 ),
+                // m2's server lists no implicit loopback: it is off there.
                 (
                     "m2.localhost.flextunnel.internal",
                     "loopback",
                     "m2",
-                    "loopback"
+                    "not allowed"
                 ),
                 (
                     "m3.localhost.flextunnel.internal",
                     "loopback",
                     "m3",
-                    "loopback"
+                    "unchecked"
                 ),
                 ("wiki.example", "exact", "m3", "unchecked"),
                 ("*.dev.corp.example", "wildcard", "m2", "not allowed"),
@@ -1008,13 +1019,37 @@ mod tests {
         );
         assert!(text.contains("anything else -> direct"), "{text}");
         assert!(
-            text.contains("server routes: *.corp.example, 10.0.0.0/9"),
+            text.contains(
+                "server routes: *.localhost.flextunnel.internal, *.corp.example, 10.0.0.0/9"
+            ),
             "{text}"
         );
+        assert!(text.contains("server routes: none"), "{text}");
+        // The loopback names, as their servers' lists say: served, off, not
+        // read yet.
+        for line in [
+            "m1.localhost.flextunnel.internal -> m1's server loopback, server: allowed",
+            "m2.localhost.flextunnel.internal -> m2's server loopback, server: not allowed",
+            "m3.localhost.flextunnel.internal -> m3's server loopback, server: unchecked",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
         assert!(text.contains("server routes: unchecked"), "{text}");
 
         let (_, _, html) = render_fixed(StatusFormat::Html);
         assert!(html.contains("Routing"));
+        for (name, class, server) in [
+            ("m1", "connected", "allowed"),
+            ("m2", "failed", "not allowed"),
+            ("m3", "idle", "unchecked"),
+        ] {
+            let row = format!(
+                "<span class=\"mono\">{name}.localhost.flextunnel.internal</span> \
+                 <span class=\"muted\">loopback</span></td><td class=\"mono\">{name}</td>\
+                 <td class=\"{class}\">{server}</td>"
+            );
+            assert!(html.contains(&row), "{row}: {html}");
+        }
         assert!(html.contains("partly allowed"));
         assert!(
             html.contains("contains <span class=\"mono\">m2</span>'s narrower"),
@@ -1115,7 +1150,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("server routes: *.corp.example, 10.0.0.0/9 (last known; reading them again failed: timed out)"),
+            text.contains("server routes: *.localhost.flextunnel.internal, *.corp.example, 10.0.0.0/9 (last known; reading them again failed: timed out)"),
             "{text}"
         );
         let (_, _, html) = render_at(&status, &table, StatusFormat::Html, now);

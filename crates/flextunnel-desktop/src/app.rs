@@ -519,6 +519,7 @@ pub enum Message {
     ServerRoutedCidrsChanged(String),
     ServerRelayUrlsChanged(String),
     ServerRelayAuthTokenChanged(String),
+    ServerAllowImplicitLoopbackToggled(bool),
     ServerRelayQuicAddrDiscoveryToggled(bool),
     ServerExcludeVpnPathsToggled(bool),
     ServerExcludeDirectPathsChanged(String),
@@ -1533,6 +1534,8 @@ pub struct ServerForm {
     /// [`generate_server_auth_key`] gives it; empty when editing the
     /// settings. Replaced, or a moved server's imported, on the server pane.
     new_auth_key: (String, String),
+    /// Whether clients reach this machine's own loopback.
+    pub allow_implicit_loopback: bool,
     pub routed_domains: String,
     pub routed_cidrs: String,
     pub relay_urls: String,
@@ -1545,12 +1548,13 @@ pub struct ServerForm {
 }
 
 /// An empty form: QUIC address discovery is on, as it is for relays that say
-/// nothing of it, and so is keeping off VPN paths.
+/// nothing of it, and so are keeping off VPN paths and the loopback.
 impl Default for ServerForm {
     fn default() -> Self {
         Self {
             identity: None,
             new_auth_key: Default::default(),
+            allow_implicit_loopback: true,
             routed_domains: String::new(),
             routed_cidrs: String::new(),
             relay_urls: String::new(),
@@ -1574,6 +1578,7 @@ impl ServerForm {
         Self {
             identity: None,
             new_auth_key: Default::default(),
+            allow_implicit_loopback: server.allow_implicit_loopback,
             routed_domains: server.routed_domains.join(", "),
             routed_cidrs: server.routed_cidrs.join(", "),
             relay_urls: server.relay_urls.join(", "),
@@ -1584,7 +1589,7 @@ impl ServerForm {
     }
 
     /// What the settings form's fields hold, to tell whether any was changed.
-    fn fields(&self) -> ([&str; 5], [bool; 2]) {
+    fn fields(&self) -> ([&str; 5], [bool; 3]) {
         (
             [
                 &self.routed_domains,
@@ -1594,6 +1599,7 @@ impl ServerForm {
                 &self.direct_paths.exclude_direct_paths,
             ],
             [
+                self.allow_implicit_loopback,
                 self.relay_quic_addr_discovery,
                 self.direct_paths.exclude_vpn_paths,
             ],
@@ -1664,6 +1670,7 @@ impl ServerForm {
             fingerprint,
             auth_secret,
             authorized_clients,
+            allow_implicit_loopback: self.allow_implicit_loopback,
             routed_domains,
             routed_cidrs,
             relay_urls,
@@ -2708,6 +2715,12 @@ impl App {
             Message::ServerRelayAuthTokenChanged(value) => {
                 if let Some(form) = &mut self.server_form {
                     form.relay_auth_token = value;
+                }
+                Task::none()
+            }
+            Message::ServerAllowImplicitLoopbackToggled(value) => {
+                if let Some(form) = &mut self.server_form {
+                    form.allow_implicit_loopback = value;
                 }
                 Task::none()
             }

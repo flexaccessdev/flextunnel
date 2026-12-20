@@ -153,6 +153,7 @@ fn options(server: &ServerConfig) -> anyhow::Result<ServerOptions> {
             .resolve()
             .context("Invalid excluded networks")?,
         host_aliases: HashMap::new(),
+        allow_implicit_loopback: server.allow_implicit_loopback,
         routed_domains: server.routed_domains.clone(),
         routed_cidrs: server.routed_cidrs.clone(),
         blocklist_file,
@@ -345,6 +346,7 @@ mod tests {
                 name: "laptop".into(),
                 public_key_id: flextunnel_core::auth::public_key_id(&client.public_key()),
             }],
+            allow_implicit_loopback: true,
             routed_domains: vec!["*".into()],
             routed_cidrs: Vec::new(),
             relay_urls: Vec::new(),

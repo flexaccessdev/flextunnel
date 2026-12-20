@@ -491,6 +491,15 @@ pub fn server_coverage(
     status?.server_coverage.get(&rule).copied()
 }
 
+/// Whether the running destination (`status`) last read lists in which its
+/// server refuses the destination's loopback name (the server turned its
+/// implicit loopback off). `false` while that is not known.
+pub fn loopback_refused(status: Option<&DestinationStatus>) -> bool {
+    status
+        .and_then(|status| status.server_routes.as_ref())
+        .is_some_and(|routes| !routes.implicit_loopback())
+}
+
 /// The server's iroh identity secret in the server's secret map.
 const SERVER_IDENTITY_SECRET_ID: &str = "identity";
 /// The server's authentication key secret in that map.
@@ -552,8 +561,12 @@ pub struct ServerConfig {
     /// but cannot start until one is added.
     #[serde(default)]
     pub authorized_clients: Vec<AuthorizedClient>,
-    /// The tunnel set; may be empty (clients reach this machine's own
-    /// loopback and the server's status page regardless).
+    /// Whether clients reach this machine's own loopback through a
+    /// destination's `<name>.localhost.flextunnel.internal` (default: they do).
+    #[serde(default = "on")]
+    pub allow_implicit_loopback: bool,
+    /// The tunnel set; may be empty (clients reach the server's status page
+    /// regardless, and this machine's own loopback with `allow_implicit_loopback`).
     #[serde(default)]
     pub routed_domains: Vec<String>,
     #[serde(default)]
@@ -579,6 +592,15 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// Whether clients reach nothing through this server but its status
+    /// page: the loopback is off and the tunnel set empty. Allowed, and
+    /// warned about.
+    pub fn routes_nothing(&self) -> bool {
+        !self.allow_implicit_loopback
+            && self.routed_domains.is_empty()
+            && self.routed_cidrs.is_empty()
+    }
+
     /// Why the server cannot start, if it can't: its identity secret or its
     /// authentication key is missing (the keychain entry was lost — import it
     /// again). A server with no authorized client starts, and refuses every
@@ -1545,6 +1567,7 @@ mod tests {
                 name: "work laptop".into(),
                 public_key_id: "mldsa87-id:abc".into(),
             }],
+            allow_implicit_loopback: true,
             routed_domains: vec!["*.internal".into()],
             routed_cidrs: vec!["10.0.0.0/8".into()],
             relay_urls: vec!["https://relay.example".into()],
@@ -1556,6 +1579,24 @@ mod tests {
             },
             enabled: true,
         }
+    }
+
+    /// A server routes nothing only with the loopback off and both lists
+    /// empty; the loopback is on when a stored server says nothing of it.
+    #[test]
+    fn a_server_routes_nothing_only_without_loopback_or_routes() {
+        let mut server = server();
+        assert!(!server.routes_nothing());
+        server.routed_domains.clear();
+        server.routed_cidrs.clear();
+        assert!(!server.routes_nothing(), "the loopback is still on");
+        server.allow_implicit_loopback = false;
+        assert!(server.routes_nothing());
+        server.routed_cidrs = vec!["10.0.0.0/8".into()];
+        assert!(!server.routes_nothing());
+
+        let stored: ServerConfig = serde_json::from_str(r#"{"endpoint_id": "endpoint"}"#).unwrap();
+        assert!(stored.allow_implicit_loopback);
     }
 
     /// The master key of the tests' sealed stores, and the store that
@@ -2178,6 +2219,17 @@ mod tests {
                 "{rule}"
             );
         }
+
+        // These lists carry no implicit loopback: the server refuses it.
+        assert!(loopback_refused(Some(&status)));
+        status.server_routes = Some(flextunnel_core::proxy::ServerRoutes {
+            routed_domains: vec!["*.localhost.flextunnel.internal".into()],
+            routed_cidrs: Vec::new(),
+        });
+        assert!(!loopback_refused(Some(&status)));
+        status.server_routes = None;
+        assert!(!loopback_refused(Some(&status)), "not known yet");
+        assert!(!loopback_refused(None));
     }
 
     #[test]

@@ -1739,9 +1739,18 @@ fn destination_detail<'a>(app: &'a App, destination: &'a Destination) -> Element
 
 fn routes_section<'a>(app: &'a App, destination: &'a Destination) -> Element<'a, Message> {
     let mut col = column![].spacing(3);
-    // The destination's loopback name is always the server itself.
+    // Each rule with what its server said of it on the latest connection;
+    // nothing is shown for a destination not connected yet.
+    let status = match app.destination_live(destination) {
+        DestinationLive::Live(status) => Some(status),
+        _ => None,
+    };
+    // The destination's loopback name is the server itself, unless the
+    // server turned its implicit loopback off.
     col = col.push(text("This server's own loopback, on any port:").size(12));
-    col = col.push(route_row(reserved::loopback_host(&destination.name), None));
+    let badge = config::loopback_refused(status)
+        .then(|| text("server: not allowed").size(11).color(RED).into());
+    col = col.push(route_row(reserved::loopback_host(&destination.name), badge));
 
     col = col.push(space().height(8));
     let (domains, cidrs) = (&destination.routed_domains, &destination.routed_cidrs);
@@ -1762,12 +1771,6 @@ fn routes_section<'a>(app: &'a App, destination: &'a Destination) -> Element<'a,
             .size(12),
         );
     }
-    // Each rule with what its server said of it on the latest connection;
-    // nothing is shown for a destination not connected yet.
-    let status = match app.destination_live(destination) {
-        DestinationLive::Live(status) => Some(status),
-        _ => None,
-    };
     let rules = domains
         .iter()
         .map(|r| (r, false))
@@ -1872,7 +1875,7 @@ fn destination_form_view<'a>(app: &'a App, form: &'a DestinationForm) -> Element
             "The name is yours for this server, one DNS label unique among the destinations \
              (letters, digits and hyphens): <name>.localhost.flextunnel.internal:<port> \
              through the proxy, or as a forward's remote host, reaches that port on the \
-             server machine itself.",
+             server machine itself, unless that server turns its implicit loopback off.",
         ),
         form_row(
             "Server node id",
@@ -2124,8 +2127,9 @@ fn server_welcome() -> Element<'static, Message> {
         step(
             "3",
             "What clients reach",
-            "This computer's localhost always. Optionally more — domains or networks \
-             reachable from here (the tunnel set), changeable any time.",
+            "This computer's localhost by default (the Loopback setting turns it off). \
+             Optionally more — domains or networks reachable from here (the tunnel set), \
+             changeable any time.",
         ),
     ]
     .spacing(14);
@@ -2334,14 +2338,24 @@ fn server_detail<'a>(app: &'a App, server: &'a ServerConfig) -> Element<'a, Mess
     tunnel = tunnel.push(indented_label(
         "always reachable by clients (<name> is each client's name for this server):",
     ));
-    tunnel = tunnel.push(indented_note_item(
-        "<name>.localhost.flextunnel.internal",
-        "this machine's localhost, on any port",
-    ));
+    if server.allow_implicit_loopback {
+        tunnel = tunnel.push(indented_note_item(
+            "<name>.localhost.flextunnel.internal",
+            "this machine's localhost, on any port",
+        ));
+    }
     tunnel = tunnel.push(indented_note_item(
         "http://flextunnel.internal/servers/<name>/",
         "this server's status page, through a proxy the client has enabled",
     ));
+    if !server.allow_implicit_loopback {
+        tunnel = tunnel.push(indented_label(
+            "<name>.localhost.flextunnel.internal is off (localhost the tunnel set names stays reachable)",
+        ));
+    }
+    if server.routes_nothing() {
+        tunnel = tunnel.push(text(NOTHING_ROUTED).size(12).color(AMBER));
+    }
     let relays = relays_line(&server.relay_urls, server.relay_quic_addr_discovery);
     tunnel = tunnel.push(space().height(4));
     tunnel = tunnel.push(info_row("Relays", relays, None));
@@ -3029,6 +3043,18 @@ fn server_settings_card<'a>(
     let mut card = column![
         form_group("TUNNEL SET"),
         form_row(
+            "Loopback",
+            checkbox(form.allow_implicit_loopback)
+                .label(
+                    "clients may reach this computer's localhost, on any port, at \
+                     <name>.localhost.flextunnel.internal",
+                )
+                .text_size(13)
+                .width(Fill)
+                .on_toggle(Message::ServerAllowImplicitLoopbackToggled)
+                .style(style::check),
+        ),
+        form_row(
             "Routed domains",
             input(
                 "optional, comma-separated, e.g. *.internal — * for all",
@@ -3048,12 +3074,12 @@ fn server_settings_card<'a>(
         ),
         form_hint(
             "The tunnel set decides what else clients may reach through this server; \
-             both lists are optional, since this machine's localhost (at \
-             <name>.localhost.flextunnel.internal, <name> being the client's name for \
-             this server) and its status page (http://flextunnel.internal/servers/<name>/, \
-             through a proxy the client has enabled) are always reachable. A client must \
-             list a route itself to send it here. Clients are authorized on the server \
-             pane.",
+             both lists are optional. This server's status page \
+             (http://flextunnel.internal/servers/<name>/, <name> being the client's name \
+             for this server, through a proxy the client has enabled) is always \
+             reachable, and so is this machine's localhost while Loopback is ticked. A \
+             client must list a route itself to send it here. Clients are authorized on \
+             the server pane.",
         ),
         form_group("RELAYS"),
         form_row(
@@ -3092,18 +3118,27 @@ fn server_settings_card<'a>(
     ));
     let status = match &validated {
         Err(message) => Some(text(message.clone()).size(12).color(AMBER)),
-        // Said before the save, not after it: a running server takes its
-        // settings only at start.
         Ok(server) => {
+            // Said before the save, not after it: a running server takes its
+            // settings only at start.
             let up = matches!(
                 app.server_snapshot.phase,
                 ServerPhase::Starting | ServerPhase::Running
             );
-            (up && app.server.as_ref() != Some(server)).then(|| {
-                text("Saving restarts the server: its clients reconnect.")
-                    .size(12)
-                    .style(style::note_text)
-            })
+            let restarts = up && app.server.as_ref() != Some(server);
+            const RESTARTS: &str = "Saving restarts the server: its clients reconnect.";
+            // Allowed, but worth a look before saving — with the restart
+            // notice too when both apply.
+            match (server.routes_nothing(), restarts) {
+                (true, true) => Some(
+                    text(format!("{NOTHING_ROUTED} {RESTARTS}"))
+                        .size(12)
+                        .color(AMBER),
+                ),
+                (true, false) => Some(text(NOTHING_ROUTED).size(12).color(AMBER)),
+                (false, true) => Some(text(RESTARTS).size(12).style(style::note_text)),
+                (false, false) => None,
+            }
         }
     };
     let footer = form_footer(
@@ -3694,6 +3729,10 @@ fn form_footer<'a>(
 fn form_group<'a>(label: &'static str) -> Element<'a, Message> {
     container(section_label(label)).padding([4, 0]).into()
 }
+
+/// The warning for a server that routes nothing (see
+/// [`ServerConfig::routes_nothing`](crate::config::ServerConfig::routes_nothing)).
+const NOTHING_ROUTED: &str = "Nothing is routed: with the loopback off and the tunnel set empty, clients reach only this server's status page.";
 
 /// A note under the row it explains, in line with the fields.
 fn form_hint<'a>(hint: &'static str) -> Element<'a, Message> {
