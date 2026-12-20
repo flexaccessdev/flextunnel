@@ -2127,9 +2127,9 @@ fn server_welcome() -> Element<'static, Message> {
         step(
             "3",
             "What clients reach",
-            "This computer's localhost by default (the Loopback setting turns it off). \
-             Optionally more — domains or networks reachable from here (the tunnel set), \
-             changeable any time.",
+            "This computer's localhost (on by default; untick Loopback in the server \
+             settings to turn it off). Optionally more — domains or networks reachable \
+             from here (the tunnel set), changeable any time.",
         ),
     ]
     .spacing(14);
