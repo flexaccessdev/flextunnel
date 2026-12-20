@@ -18,6 +18,9 @@ document of their own.
   lifecycle a script can drive.
 - [Client blocking mode](#client-blocking-mode): refusing targets that no
   destination routes instead of connecting them directly.
+- [Loopback refusal in the mobile apps](#loopback-refusal-in-the-mobile-apps):
+  marking a destination whose server turned its implicit loopback off, as the
+  desktop app does.
 - [Under consideration](#under-consideration): items not yet planned.
   - [Dynamic configuration](#dynamic-configuration)
 
@@ -33,6 +36,37 @@ the desktop client, where blocking unrouted traffic can be preferable to
 letting it leak out directly; the iOS client keeps defaulting to
 direct-connect. (A server's `0x02` rejection of a target off its own routed
 set is a separate, server-side control and is unaffected.)
+
+## Loopback refusal in the mobile apps
+
+A destination's `<name>.localhost.flextunnel.internal` reaches its server's
+loopback only while the server serves its implicit loopback
+(`allow_implicit_loopback`, on by default). The client recognizes the name
+either way, so with the setting off the server refuses it. The desktop app
+shows this: its routes section marks the loopback name "server: not allowed"
+when the server's latest status lists no implicit loopback
+(`config::loopback_refused`, from `ServerRoutes::implicit_loopback`).
+
+The iOS and Android apps only say it in words ("unless the server turns its
+loopback off") in the destination editor, the status sheet and the forwarding
+screen. To mark it as the desktop app does, they need the server's answer
+during a session, not only in the editor:
+
+- **What they have.** Each asks a server for its routes once, from the
+  destination editor's fetch button (`flextunnel_fetch_server_routes`). That
+  answer is `ServerRoutes::importable`: the core takes
+  `IMPLICIT_LOOPBACK_ROUTE` out of it, so it can fill a destination's fields,
+  and the flag goes with it.
+- **What it takes.** A session already reads each server's routes, loopback
+  included (`DestinationStatus::server_routes`, which the desktop app uses),
+  but the FFI's session status (`flextunnel_status`,
+  `FlextunnelNative.status`) leaves them out. It would carry whether the
+  server serves its loopback. Then a badge on the loopback row of the iOS
+  status sheet and forwarding screen and of the Android home screen's
+  destination row, worded like the desktop's.
+- **The site.** Refresh the mockups in
+  `../flexaccess.dev/src/guides/flextunnel/ios-mockups.tsx` and
+  `android-mockups.tsx` when the labels change.
 
 ## Under consideration
 

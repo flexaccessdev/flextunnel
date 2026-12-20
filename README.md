@@ -63,14 +63,14 @@ flextunnel lets a set of **trusted clients** reach resources on the **server's**
 side of the network. Both ends are run by the same trusted party: whoever runs
 the server decides which client keys it authorizes. It is **not** a multi-tenant
 service and assumes the peers it admits are trusted. An authorized client can
-reach the server's loopback and any targets the server's `routed_domains` and
-`routed_cidrs` allow. The server checks the requested name before applying any
-host alias or resolving it. Authorize keys accordingly, and use host-level
-controls to restrict which addresses the server itself can reach. It addresses
-on-path attackers with encryption and per-client keypairs, and catches accidental
-misconfiguration (e.g. duplicate-id detection catching two clients or servers
-started with the same identity — an operator guard rail, not an adversary
-defense).
+reach any targets the server's `routed_domains` and `routed_cidrs` allow, and
+the server's loopback unless `allow_implicit_loopback = false`. The server
+checks the requested name before applying any host alias or resolving it.
+Authorize keys accordingly, and use host-level controls to restrict which
+addresses the server itself can reach. It addresses on-path attackers with
+encryption and per-client keypairs, and catches accidental misconfiguration
+(e.g. duplicate-id detection catching two clients or servers started with the
+same identity — an operator guard rail, not an adversary defense).
 
 Connections are post-quantum resistant: TLS 1.3 with an ML-KEM-1024 key
 exchange, and ML-DSA-87 keypairs in the shared
