@@ -236,19 +236,46 @@ pub async fn create_client_endpoint(
         closes,
     )
     .await?;
-    let factory: EndpointFactory = {
+    Ok(ClientEndpoint::from_parts(
+        endpoint,
+        client_endpoint_factory(relay_config, direct_paths),
+    ))
+}
+
+/// [`create_client_endpoint`] for a client that knows how it last reached its
+/// server: the endpoint is returned as soon as it is bound, to dial those
+/// paths at once. Its relay connection and this device's own addresses come
+/// up meanwhile. There is no relay probe, as for a rebuild (see
+/// [`rebuild_client_endpoint`]): the dial names the relay to use.
+pub async fn bind_client_endpoint(
+    relay_config: &RelayConfig,
+    direct_paths: &DirectPaths,
+) -> Result<ClientEndpoint> {
+    let endpoint = base_builder(relay_config, direct_paths, Side::Client)?
+        .bind()
+        .await
+        .context("Failed to create iroh endpoint")?;
+    Ok(ClientEndpoint::from_parts(
+        endpoint,
+        client_endpoint_factory(relay_config, direct_paths),
+    ))
+}
+
+/// How a client endpoint with these settings is rebuilt.
+fn client_endpoint_factory(
+    relay_config: &RelayConfig,
+    direct_paths: &DirectPaths,
+) -> EndpointFactory {
+    let relay_config = relay_config.clone();
+    let direct_paths = direct_paths.clone();
+    Arc::new(move || {
         let relay_config = relay_config.clone();
         let direct_paths = direct_paths.clone();
-        Arc::new(move || {
-            let relay_config = relay_config.clone();
-            let direct_paths = direct_paths.clone();
-            Box::pin(async move {
-                let builder = base_builder(&relay_config, &direct_paths, Side::Client)?;
-                rebuild_client_endpoint(&relay_config, builder).await
-            })
+        Box::pin(async move {
+            let builder = base_builder(&relay_config, &direct_paths, Side::Client)?;
+            rebuild_client_endpoint(&relay_config, builder).await
         })
-    };
-    Ok(ClientEndpoint::from_parts(endpoint, factory))
+    })
 }
 
 /// Mid-session replacement of a client endpoint, the recipe behind an

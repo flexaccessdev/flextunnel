@@ -147,7 +147,7 @@ int flextunnel_client_public_key_id(const char *secret_key, char *out_buf, size_
  *   connection kept off its only direct path uses the relay.
  *   idle_timeout_secs is optional: how long a destination's connection is kept
  *   with no stream open on it. Omitted means 300; 0 means never close one for
- *   idleness.
+ *   idleness. In the background it is 5 at most (flextunnel_set_background).
  *   destinations is required, with at least one entry. name names the server:
  *   one DNS label (letters, digits and inner hyphens, up to 63,
  *   case-insensitive); "<name>.localhost.flextunnel.internal:<port>" through
@@ -267,12 +267,15 @@ int flextunnel_close_listeners(const FlextunnelHandle *handle);
 
 /*
  * Report the app's scene state: 1 when backgrounded, 0 when foregrounded.
- * Backgrounded, the core's app-level heartbeat — the connection's only periodic
- * traffic — slows from 10s to 60s so a connected session wakes the cellular
- * radio once a minute instead of six times; the foreground flip snaps it back
- * and sends any overdue beat immediately, and ends any destination's retry
- * backoff in progress (up to 60s once a long outage has pushed it to the cap)
- * so the next attempt runs at once with a fresh backoff series. Idempotent.
+ * Backgrounded, a destination's connection is closed 5s after its last stream
+ * (or after idle_timeout_secs, if that is shorter; never if that is 0), since an
+ * open one is never quiet and keeps the cellular radio up; the next request
+ * opens it again, which costs it a few round trips. One with a stream open
+ * stays, and its app-level heartbeat slows from 10s to 60s. The foreground flip
+ * restores idle_timeout_secs and the heartbeat, sending any overdue beat
+ * immediately, and ends any destination's retry backoff in progress (up to 60s
+ * once a long outage has pushed it to the cap) so the next attempt runs at once
+ * with a fresh backoff series. Idempotent.
  *
  * Returns 1 on success and -1 for a NULL handle.
  */

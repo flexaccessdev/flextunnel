@@ -242,7 +242,9 @@ buffers are whatever the kernel grants, which on Linux is 208 KB unless
 
 The client sends `ControlMsg::Heartbeat { seq }`; the server replies with
 `HeartbeatAck { seq }`. Frames use the length-prefixed control codec with a
-16 KiB cap. There is no QUIC transport keep-alive configured.
+16 KiB cap. They check liveness; what keeps the connection and its NAT
+mappings alive is iroh, which pings the connection and each of its paths every
+5s from both ends.
 
 Client heartbeats run every 10s in the foreground and every 60s when an
 embedding app reports background mode. The client's acknowledgement timeout is
@@ -252,8 +254,8 @@ The QUIC idle timeout is 180s and can close a silent connection sooner.
 
 Heartbeats refresh the server's duplicate-detection registry. A missing
 heartbeat or acknowledgement ends the connection; the client then follows its
-[connection policy](#connection-policy-client). Heartbeats run only while a
-connection is up, so an idle destination sends nothing at all.
+[connection policy](#connection-policy-client). Heartbeats and iroh's pings run
+only while a connection is up, so an idle destination sends nothing at all.
 
 ## Duplicate-id detection
 
@@ -410,8 +412,12 @@ nobody waiting (used when a request could not be held, and by embedders that
 want an attempt up front).
 
 **Endpoint.** A destination's endpoint exists only while the destination is in
-use: built on the first dial with the shared `create_client_endpoint` (bind,
-relay probe beside it, online wait), closed when the destination goes idle. It is built
+use: built on the first dial with `create_client_endpoint` (bind, relay probe
+beside it, online wait), closed when the destination goes idle. A dial after an
+idle close instead uses `bind_client_endpoint`, with neither the probe nor the
+wait, and dials the paths the closed connection had; the address lookup goes on
+beside them, for a server that has moved since. The paths are used for one dial,
+and a connection that was lost leaves none. An endpoint is built
 in a detached task so that tearing the client down mid-build never drops a
 bound endpoint; `ProxyClient::close` waits for a build in flight, closes what
 it produced, and then waits for the relay probes that close stopped. Every
@@ -445,8 +451,13 @@ rebuild for one unreachable server must not sever the connections to the
 others, and relay settings are endpoint-wide.
 
 **Idle.** A connection with no waiter and no lease for the client's idle
-timeout is closed, and the endpoint with it. With no idle timeout it stays
-until it drops. A destination marked `keep_connected` (quick mode) is always
+timeout is closed, and the endpoint with it. While an embedding app reports
+background mode the timeout is 5s (`BACKGROUND_IDLE_TIMEOUT`) if it is longer
+otherwise, counted from the last use: an open connection is never quiet (iroh's
+pings every 5s, the relay's own about every 15s, a NAT probe every 20-26s), and
+on cellular each send keeps the radio up for some 10s more. A connection with a
+stream open stays, however quiet the stream is. With no idle timeout it stays
+until it drops, in the background too. A destination marked `keep_connected` (quick mode) is always
 wanted: it dials at start, is never idle, and retries for as long as the client
 runs.
 
@@ -609,6 +620,7 @@ catches accidental identity reuse.
 | `REBUILD_CLOSE_TIMEOUT` (client endpoint rebuild, old endpoint close) | 5s | `transport/endpoint.rs` |
 | `IDLE_CLOSE_TIMEOUT` (idle destination, endpoint close) | 5s | `proxy/destination.rs` |
 | `DEFAULT_IDLE_TIMEOUT` (unused connection kept) | 300s | `config.rs` |
+| `BACKGROUND_IDLE_TIMEOUT` (the same, app in the background) | 5s at most | `transport/mod.rs` |
 | `CONNECT_TIMEOUT` (client server connect) | 30s | `proxy/client.rs` |
 | `HANDSHAKE_TIMEOUT` | 10s | `proxy/client.rs`, `proxy/server.rs` |
 | `REQUEST_READ_TIMEOUT` / `REQUEST_HEAD_LIMIT` (status requests) | 5s / 64 KiB | `proxy/status_page.rs` |
