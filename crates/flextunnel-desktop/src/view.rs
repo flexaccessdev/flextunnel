@@ -100,7 +100,7 @@ fn is_full_tunnel(domains: &[String], cidrs: &[String]) -> bool {
 /// host on its routed lists — and matters more for a forward than for the proxy: a
 /// forward never connects directly, so one whose host nothing routes can only
 /// fail.
-fn forward_route<'a>(
+pub fn forward_route<'a>(
     table: Option<&'a RouteTable>,
     forward: &PortForward,
 ) -> Option<Option<&'a str>> {
@@ -1306,6 +1306,7 @@ fn proxy_form_view<'a>(app: &'a App, form: &'a ProxyForm) -> Element<'a, Message
 
 fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Message> {
     let validated = form.validate(&app.client);
+    let collision = form.port_collision(&app.client);
 
     let mut col = column![
         text(if form.is_edit() {
@@ -1327,17 +1328,38 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
                 .on_submit(Message::FormSave)
                 .width(90),
         ),
-        form_row(
-            "Remote host",
-            input(
-                "<name>.localhost.flextunnel.internal, or a route",
-                &form.remote_host,
-                Message::FormRemoteHostChanged,
-            )
-            .on_submit(Message::FormSave),
-        ),
     ]
     .spacing(10);
+    // At its field, and before the rest is filled in: the services of several
+    // destinations tend to want the same local port.
+    if let Some(collision) = &collision {
+        let mut taken = row![
+            text(collision.message.clone())
+                .size(12)
+                .color(AMBER)
+                .width(Fill)
+        ]
+        .spacing(10)
+        .align_y(Center);
+        if let Some(port) = collision.free_port {
+            taken = taken.push(
+                button(text(format!("Use {port}")).size(12))
+                    .padding([4, 10])
+                    .style(style::outlined)
+                    .on_press(Message::FormLocalPortChanged(port.to_string())),
+            );
+        }
+        col = col.push(form_row("", taken));
+    }
+    col = col.push(form_row(
+        "Remote host",
+        input(
+            "<name>.localhost.flextunnel.internal, or a route",
+            &form.remote_host,
+            Message::FormRemoteHostChanged,
+        )
+        .on_submit(Message::FormSave),
+    ));
     // A destination's loopback name is long and easy to mistype: offer each
     // destination by its name, the part that tells them apart, and fill the
     // field above with its loopback name.
@@ -1393,9 +1415,11 @@ fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Mes
         ),
     ]);
 
-    // Only nag once something was typed — a fresh form just opened.
+    // Only nag once something was typed — a fresh form just opened — and not
+    // about a taken port, which its field already says.
     if let Err(message) = &validated
         && !form.is_blank()
+        && collision.is_none()
     {
         col = col.push(text(message.clone()).size(12).color(AMBER));
     }

@@ -161,8 +161,9 @@ server_fingerprint = "<server key fingerprint>"
 # control panel (`flextunnel client control`) shows their state but cannot
 # change them; edit this file and restart the client instead. A forward whose
 # local port cannot bind is switched off with the reason shown next to its
-# row. Local ports must be unique and nonzero. label is optional (display
-# only).
+# row. Local ports must be nonzero and unique, across all destinations and
+# with socks_port and http_port; anything else is a startup error. label is
+# optional (display only).
 #
 # Use a destination's <name>.localhost.flextunnel.internal to reach the
 # server's loopback without any server-side route.

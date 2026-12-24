@@ -69,7 +69,7 @@ pub async fn run(r: config::ResolvedClient) -> Result<()> {
     // the config, before anything is bound. All start enabled; one whose
     // listener fails to bind is switched off by the ticker below.
     let dialer = client.dialer();
-    let forwards = forwards_from_config(&r.forwards, &dialer)
+    let forwards = forwards_from_config(&r.forwards, r.socks_port, r.http_port, &dialer)
         .map_err(|e| anyhow::anyhow!("Invalid [[forwards]] in the client config: {e}"))?;
     if !forwards.is_empty() {
         log::info!("Loaded {} port forward(s) from the config", forwards.len());
@@ -513,13 +513,16 @@ fn forward_target(forward: &PortForward) -> Target {
 /// Build the session's forward set from the config's `[[forwards]]` tables,
 /// enforcing the invariants the running client and the panel rely on: valid
 /// labels and remote hosts, nonzero ports, unique local ports (the local
-/// port identifies a forward on the control channel), and a destination that
+/// port identifies a forward on the control channel) that neither proxy
+/// listener uses, and a destination that
 /// routes each remote host — a forward never connects directly, so one
 /// pointing at a host nobody routes could only ever fail. Hosts and labels are
 /// stored normalized (trimmed, IPv6 brackets stripped). Every forward starts
 /// enabled. Errors name the offending entry by its 1-based position.
 fn forwards_from_config(
     entries: &[ForwardConfig],
+    socks_port: Option<u16>,
+    http_port: Option<u16>,
     dialer: &TunnelDialer,
 ) -> Result<Vec<PortForward>, String> {
     let mut forwards: Vec<PortForward> = Vec::with_capacity(entries.len());
@@ -534,11 +537,29 @@ fn forwards_from_config(
         if entry.remote_port == 0 {
             return Err(format!("forward #{n}: remote_port must be 1-65535"));
         }
-        if let Some(owner) = forwards.iter().find(|f| f.local_port == entry.local_port) {
+        let local_port = Some(entry.local_port);
+        let owner = if socks_port == local_port {
+            Some("the SOCKS5 proxy".to_string())
+        } else if http_port == local_port {
+            Some("the HTTP proxy".to_string())
+        } else {
+            // Named with its destination: the forwards of several often have
+            // much the same name.
+            forwards
+                .iter()
+                .find(|f| f.local_port == entry.local_port)
+                .map(|f| {
+                    let name = f.display_name();
+                    match dialer.destination_for(&forward_target(f)) {
+                        Some(destination) => format!("forward \"{name}\" via {destination}"),
+                        None => format!("forward \"{name}\""),
+                    }
+                })
+        };
+        if let Some(owner) = owner {
             return Err(format!(
-                "forward #{n}: local_port {} is already used by {}",
-                entry.local_port,
-                owner.display_name()
+                "forward #{n}: local_port {} is already used by {owner}",
+                entry.local_port
             ));
         }
         let forward = PortForward {
@@ -634,6 +655,8 @@ mod tests {
         let dialer = dialer();
         let forwards = forwards_from_config(
             &[entry(5000, "db.internal"), entry(5001, "other.internal")],
+            None,
+            None,
             &dialer,
         )
         .expect("valid");
@@ -644,30 +667,46 @@ mod tests {
 
         let err = forwards_from_config(
             &[entry(5000, "a.internal"), entry(5000, "b.internal")],
+            None,
+            None,
             &dialer,
         )
         .unwrap_err();
-        assert!(err.contains("forward #2") && err.contains("5000"), "{err}");
+        assert_eq!(
+            err,
+            "forward #2: local_port 5000 is already used by forward \"a.internal:5432\" via m1"
+        );
+        let on_proxy = |socks, http| {
+            forwards_from_config(&[entry(5000, "db.internal")], socks, http, &dialer).unwrap_err()
+        };
+        assert_eq!(
+            on_proxy(Some(5000), None),
+            "forward #1: local_port 5000 is already used by the SOCKS5 proxy"
+        );
+        assert_eq!(
+            on_proxy(Some(1080), Some(5000)),
+            "forward #1: local_port 5000 is already used by the HTTP proxy"
+        );
         assert!(
-            forwards_from_config(&[entry(0, "db.internal")], &dialer).is_err(),
+            forwards_from_config(&[entry(0, "db.internal")], None, None, &dialer).is_err(),
             "zero local port"
         );
         assert!(
-            forwards_from_config(&[entry(5000, "bad..host")], &dialer).is_err(),
+            forwards_from_config(&[entry(5000, "bad..host")], None, None, &dialer).is_err(),
             "bad host"
         );
 
         let mut zero_remote = entry(5000, "db.internal");
         zero_remote.remote_port = 0;
         assert!(
-            forwards_from_config(&[zero_remote], &dialer).is_err(),
+            forwards_from_config(&[zero_remote], None, None, &dialer).is_err(),
             "zero remote port"
         );
 
         let mut long_label = entry(5000, "db.internal");
         long_label.label = "x".repeat(65);
         assert!(
-            forwards_from_config(&[long_label], &dialer).is_err(),
+            forwards_from_config(&[long_label], None, None, &dialer).is_err(),
             "oversized label"
         );
     }
@@ -676,7 +715,9 @@ mod tests {
     async fn host_and_label_are_normalized() {
         let mut e = entry(5001, " [2001:db8::1] ");
         e.label = "  db  ".into();
-        let f = forwards_from_config(&[e], &dialer()).unwrap().remove(0);
+        let f = forwards_from_config(&[e], None, None, &dialer())
+            .unwrap()
+            .remove(0);
         assert_eq!(f.label, "db");
         assert_eq!(f.remote_host, "2001:db8::1");
     }
@@ -698,7 +739,7 @@ mod tests {
             ("10.1.2.3", "m2"),
             ("2001:db8::7", "m1"),
         ] {
-            let forward = forwards_from_config(&[entry(5000, host)], &dialer)
+            let forward = forwards_from_config(&[entry(5000, host)], None, None, &dialer)
                 .unwrap_or_else(|e| panic!("{host}: {e}"))
                 .remove(0);
             assert_eq!(
@@ -715,7 +756,8 @@ mod tests {
             "flextunnel.internal",
             "nope.localhost.flextunnel.internal",
         ] {
-            let err = forwards_from_config(&[entry(5000, unrouted)], &dialer).unwrap_err();
+            let err =
+                forwards_from_config(&[entry(5000, unrouted)], None, None, &dialer).unwrap_err();
             assert!(
                 err.contains("forward #1") && err.contains("no destination routes"),
                 "{err}"
