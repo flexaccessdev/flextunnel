@@ -1275,7 +1275,7 @@ fn proxy_form_view<'a>(app: &'a App, form: &'a ProxyForm) -> Element<'a, Message
         );
     }
 
-    let validated = form.validate(&app.client);
+    let validated = form.validate(&app.client, app.routed_cache.table.as_ref());
     let mut col = column![
         form_row("SOCKS5 proxy", socks),
         form_row("HTTP proxy", http)
@@ -1305,8 +1305,8 @@ fn proxy_form_view<'a>(app: &'a App, form: &'a ProxyForm) -> Element<'a, Message
 }
 
 fn forward_form_view<'a>(app: &'a App, form: &'a ForwardForm) -> Element<'a, Message> {
-    let validated = form.validate(&app.client);
-    let collision = form.port_collision(&app.client);
+    let validated = form.validate(&app.client, app.routed_cache.table.as_ref());
+    let collision = form.port_collision(&app.client, app.routed_cache.table.as_ref());
 
     let mut col = column![
         text(if form.is_edit() {
