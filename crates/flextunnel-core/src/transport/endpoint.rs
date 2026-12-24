@@ -10,7 +10,7 @@
 use crate::transport::{ALPN, build_quic_transport_config};
 use anyhow::{Context, Result};
 use flexaccess_iroh::endpoint::{
-    CreatedEndpoint, EndpointOptions, create_endpoint, endpoint_builder,
+    CreatedEndpoint, Discovery, EndpointOptions, create_endpoint, endpoint_builder,
 };
 pub use flexaccess_iroh::endpoint::{PendingCloses, tear_down_runtime};
 use flexaccess_iroh::relay::online_timeout;
@@ -149,27 +149,44 @@ impl std::fmt::Display for DirectPaths {
     }
 }
 
-/// The shared base builder with flextunnel's QUIC transport tuning and the
+/// What flextunnel decides about its endpoints. Wherever a kind of discovery
+/// is on, a server publishes itself and a client, which only dials out, just
+/// looks servers up.
+///
+/// Internet discovery is on with the default relays only: with custom ones
+/// nothing goes to n0, and clients attach relay hints instead. mDNS
+/// local-network discovery is always on (compiled out on iOS by the shared
+/// crate).
+fn endpoint_options(relay_config: &RelayConfig, side: Side) -> Result<EndpointOptions> {
+    let discovery = match side {
+        Side::Server => Discovery::LookupAndPublish,
+        Side::Client => Discovery::Lookup,
+    };
+    Ok(EndpointOptions {
+        transport_config: build_quic_transport_config(side)?,
+        direct_paths: true,
+        internet_discovery: if relay_config.is_custom() {
+            Discovery::Off
+        } else {
+            discovery
+        },
+        mdns: discovery,
+    })
+}
+
+/// The shared base builder with flextunnel's [`endpoint_options`] and the
 /// direct paths it keeps off. Its TLS
 /// is the shared crate's crypto provider, which requires ML-KEM-1024 of every
-/// connection an endpoint accepts ([`flexaccess_iroh::crypto`]). mDNS
-/// local-network discovery is on (the shared crate's `mdns` feature; compiled
-/// out on iOS by the crate itself): both sides look peers up over it, and only
-/// a server, which publishes its address, announces itself on it.
+/// connection an endpoint accepts ([`flexaccess_iroh::crypto`]).
 fn base_builder(
     relay_config: &RelayConfig,
     direct_paths: &DirectPaths,
     side: Side,
 ) -> Result<EndpointBuilder> {
-    Ok(endpoint_builder(
-        relay_config,
-        EndpointOptions {
-            transport_config: build_quic_transport_config(side)?,
-            publish_address: side == Side::Server,
-            relay_only: false,
-        },
+    Ok(
+        endpoint_builder(relay_config, endpoint_options(relay_config, side)?)
+            .exclude_direct_paths(direct_paths.exclusion()),
     )
-    .exclude_direct_paths(direct_paths.exclusion()))
 }
 
 /// What makes an endpoint a flextunnel server's, whatever base it is built
@@ -576,6 +593,33 @@ mod tests {
             assert!(error.contains(&format!("{entry:?}")), "{error}");
         }
     }
+
+    /// Custom relays turn internet discovery off and nothing else, and only a
+    /// server publishes itself.
+    #[test]
+    fn internet_discovery_is_on_with_the_default_relays_only() {
+        use Discovery::{Lookup, LookupAndPublish, Off};
+
+        let custom = RelayConfig::from_urls(&["https://relay.example".to_string()]).unwrap();
+        for (relays, side, internet_discovery, mdns) in [
+            (
+                &RelayConfig::Default,
+                Side::Server,
+                LookupAndPublish,
+                LookupAndPublish,
+            ),
+            (&RelayConfig::Default, Side::Client, Lookup, Lookup),
+            (&custom, Side::Server, Off, LookupAndPublish),
+            (&custom, Side::Client, Off, Lookup),
+        ] {
+            let options = endpoint_options(relays, side).unwrap();
+            let case = format!("{relays:?} {side:?}");
+            assert_eq!(options.internet_discovery, internet_discovery, "{case}");
+            assert_eq!(options.mdns, mdns, "{case}");
+            assert!(options.direct_paths, "{case}");
+        }
+    }
+
     use iroh::{RelayMode, endpoint::presets};
 
     // Hermetic: loopback-only endpoints, no relays, no discovery.
