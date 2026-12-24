@@ -21,7 +21,10 @@
 //! * A connection with no stream open for the client's idle timeout is closed,
 //!   and its endpoint with it: an idle endpoint still holds a relay link and
 //!   answers pings, which is exactly the background chatter a client with many
-//!   destinations should not pay for.
+//!   destinations should not pay for. While the embedding app is in the
+//!   background it is closed after [`BACKGROUND_IDLE_TIMEOUT`] already. The
+//!   next request dials the paths that connection had, without waiting for the
+//!   new endpoint to come online.
 //! * A failed attempt or a dropped connection is retried with the usual
 //!   backoff only **while requests are waiting**. With nobody waiting the
 //!   destination goes idle and the next request redials — after the remainder
@@ -48,13 +51,15 @@ use crate::proxy::client::{
 use crate::proxy::routed_set::{Coverage, RoutedSet, Rule};
 use crate::proxy::server_routes::{self, ServerRoutes};
 use crate::proxy::signaling::{self, Hello, HelloResponse};
+use crate::transport::BACKGROUND_IDLE_TIMEOUT;
 use crate::transport::endpoint::{
-    ClientEndpoint, DirectPaths, PendingCloses, RelayConfig, create_client_endpoint,
+    ClientEndpoint, DirectPaths, PendingCloses, RelayConfig, bind_client_endpoint,
+    create_client_endpoint,
 };
 use crate::transport::paths::ConnectionSnapshot;
 use futures::future::BoxFuture;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -120,10 +125,21 @@ impl DestinationConfig {
     }
 }
 
+/// What a new endpoint has to be before it is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointStart {
+    /// Online: connected to a relay, with the custom relays being probed.
+    Online,
+    /// Bound only: for a server that can be dialed on known paths.
+    Bound,
+}
+
 /// Builds a destination's endpoint. The default creates a real client endpoint
 /// from the destination's relay config; tests substitute loopback endpoints.
 pub type EndpointProvider = Arc<
-    dyn Fn(&DestinationConfig) -> BoxFuture<'static, anyhow::Result<ClientEndpoint>> + Send + Sync,
+    dyn Fn(&DestinationConfig, EndpointStart) -> BoxFuture<'static, anyhow::Result<ClientEndpoint>>
+        + Send
+        + Sync,
 >;
 
 /// The production [`EndpointProvider`]: an ephemeral-identity client
@@ -131,19 +147,29 @@ pub type EndpointProvider = Arc<
 /// for, is kept in `closes`, which the client drains when it closes (see
 /// [`ProxyClient::close`](crate::proxy::ProxyClient::close)).
 pub(crate) fn default_endpoint_provider(closes: PendingCloses) -> EndpointProvider {
-    Arc::new(move |cfg: &DestinationConfig| {
+    Arc::new(move |cfg: &DestinationConfig, start: EndpointStart| {
         let relay = cfg.relay.clone();
         let direct_paths = cfg.direct_paths.clone();
         let closes = closes.clone();
-        Box::pin(async move { create_client_endpoint(&relay, &direct_paths, &closes).await })
+        Box::pin(async move {
+            match start {
+                EndpointStart::Online => {
+                    create_client_endpoint(&relay, &direct_paths, &closes).await
+                }
+                EndpointStart::Bound => bind_client_endpoint(&relay, &direct_paths).await,
+            }
+        })
     })
 }
 
-/// Dial the server `server_id` from `endpoint`.
+/// Dial the server `server_id` from `endpoint`, on `known_paths` too if there
+/// are any. The address lookup goes on beside them, so ones that no longer
+/// lead anywhere do not keep the server from being found.
 pub(crate) async fn dial_server(
     endpoint: &Endpoint,
     server_id: EndpointId,
     relay: &RelayConfig,
+    known_paths: Vec<TransportAddr>,
 ) -> ProxyResult<Connection> {
     // Custom relays are also where the server is found: with them
     // configured, internet discovery is off and these hints are the route.
@@ -151,6 +177,7 @@ pub(crate) async fn dial_server(
     for relay_url in relay.custom_urls() {
         addr = addr.with_relay_url(relay_url.clone());
     }
+    addr.addrs.extend(known_paths);
     connect_with_timeout(endpoint, addr, crate::transport::ALPN).await
 }
 
@@ -304,11 +331,12 @@ pub(crate) struct Shared {
     /// processes sharing a node id (different nonces → a duplicate-client bug).
     pub(crate) instance_nonce: u128,
     /// Close a connection with no open stream after this long; `None` never
-    /// closes one for idleness.
+    /// closes one for idleness. See [`Self::idle_limit`].
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) provider: EndpointProvider,
     /// Whether the embedding app is backgrounded: slows the heartbeat (see
-    /// [`client_heartbeat_loop`]) and, on the flip back, cuts a backoff short.
+    /// [`client_heartbeat_loop`]), closes an unused connection sooner (see
+    /// [`Self::idle_limit`]) and, on the flip back, cuts a backoff short.
     pub(crate) background: watch::Sender<bool>,
     /// Whether the device reports a usable network path. While it does not,
     /// nothing is dialed — retrying into a dead path is pure battery burn.
@@ -316,6 +344,20 @@ pub(crate) struct Shared {
     /// Latched by `ProxyClient::close`: an endpoint whose build finishes after
     /// it is closed by its own build task instead of being installed.
     pub(crate) closed: AtomicBool,
+}
+
+impl Shared {
+    /// How long an unused connection is kept, with the app in the background
+    /// or not. `None`, never closing one, holds in the background too.
+    fn idle_limit(&self, background: bool) -> Option<Duration> {
+        self.idle_timeout.map(|timeout| {
+            if background {
+                timeout.min(BACKGROUND_IDLE_TIMEOUT)
+            } else {
+                timeout
+            }
+        })
+    }
 }
 
 /// The link to the server, as requests see it.
@@ -551,8 +593,8 @@ impl Drop for WaiterGuard<'_> {
 
 /// How a connection ended.
 enum ConnEnd {
-    /// Unused for the idle timeout; the link is already `Idle`.
-    Idle,
+    /// Unused for this long, the idle timeout; the link is already `Idle`.
+    Idle(Duration),
     Lost(ProxyError),
 }
 
@@ -564,6 +606,10 @@ pub(crate) struct Destination {
     /// The endpoint, present from the first dial until the destination goes
     /// idle. Std lock: never held across an await.
     endpoint: Mutex<Option<ClientEndpoint>>,
+    /// How the server was reached by the connection last closed as idle, for
+    /// the next dial. Taken by that dial, so paths that failed are not tried
+    /// again; a connection that was lost leaves none.
+    known_paths: Mutex<Vec<TransportAddr>>,
     /// The closes of the endpoints let go as the destination went idle, each
     /// a task of its own, for [`Self::close`] to wait for: one still running
     /// when the session's runtime goes would be dropped with it.
@@ -596,6 +642,7 @@ impl Destination {
                 unused_since: Instant::now(),
             }),
             endpoint: Mutex::new(None),
+            known_paths: Mutex::new(Vec::new()),
             idle_closes: TaskTracker::new(),
             building: tokio::sync::Mutex::new(()),
             nonce_tracker: Mutex::new(ServerNonceTracker::default()),
@@ -866,12 +913,19 @@ impl Destination {
                     self.check_server_routes(&connection);
                     let end = self.serve(&connection, ctrl_send, ctrl_recv).await;
                     match end {
-                        ConnEnd::Idle => {
+                        ConnEnd::Idle(unused) => {
                             log::info!(
                                 "{}: no open stream for {}s; closing the idle connection",
                                 self.name(),
-                                self.shared.idle_timeout.unwrap_or_default().as_secs()
+                                unused.as_secs()
                             );
+                            // Asked for while it is up: a closed connection
+                            // has no paths.
+                            *self.known_paths.lock().expect("known paths lock") = connection
+                                .paths()
+                                .iter()
+                                .map(|path| path.remote_addr().clone())
+                                .collect();
                             connection.close(0u32.into(), b"idle");
                         }
                         ConnEnd::Lost(e) => self.record_failure(e, &mut outage),
@@ -1100,6 +1154,7 @@ impl Destination {
         self: &Arc<Self>,
         outage: &mut Outage,
     ) -> ProxyResult<(Connection, SendStream, RecvStream)> {
+        let known_paths = std::mem::take(&mut *self.known_paths.lock().expect("known paths lock"));
         let existing = self.endpoint.lock().expect("endpoint slot lock").clone();
         let endpoint = match existing {
             Some(endpoint) => {
@@ -1132,13 +1187,20 @@ impl Destination {
                 }
                 endpoint
             }
-            None => self.build_endpoint().await?,
+            None => {
+                let start = if known_paths.is_empty() {
+                    EndpointStart::Online
+                } else {
+                    EndpointStart::Bound
+                };
+                self.build_endpoint(start).await?
+            }
         };
         outage.nudge = false;
         // The endpoint handle is taken fresh per attempt — a rebuild swapped it.
         let endpoint = endpoint.endpoint();
         self.status_fields().client_node_id = Some(endpoint.id().to_string());
-        self.establish(&endpoint).await
+        self.establish(&endpoint, known_paths).await
     }
 
     /// Build this destination's endpoint and install it.
@@ -1148,7 +1210,7 @@ impl Destination {
     /// while it is in flight, the task still finishes, finds
     /// [`Shared::closed`] latched, and closes the endpoint it built —
     /// [`Self::close`] waits for exactly that.
-    async fn build_endpoint(self: &Arc<Self>) -> ProxyResult<ClientEndpoint> {
+    async fn build_endpoint(self: &Arc<Self>, start: EndpointStart) -> ProxyResult<ClientEndpoint> {
         let this = self.clone();
         let build = tokio::spawn(async move {
             let _building = this.building.lock().await;
@@ -1157,7 +1219,7 @@ impl Destination {
             if this.is_closed() {
                 anyhow::bail!("the destination is closed");
             }
-            let endpoint = (this.shared.provider)(&this.cfg).await?;
+            let endpoint = (this.shared.provider)(&this.cfg, start).await?;
             let installed = {
                 let mut slot = this.endpoint.lock().expect("endpoint slot lock");
                 // Checked under the slot lock: `close` latches the flag before
@@ -1225,13 +1287,15 @@ impl Destination {
     async fn establish(
         &self,
         endpoint: &Endpoint,
+        known_paths: Vec<TransportAddr>,
     ) -> ProxyResult<(Connection, SendStream, RecvStream)> {
         log::info!(
             "{}: connecting to server {}",
             self.name(),
             self.cfg.server_id
         );
-        let connection = dial_server(endpoint, self.cfg.server_id, &self.cfg.relay).await?;
+        let connection =
+            dial_server(endpoint, self.cfg.server_id, &self.cfg.relay, known_paths).await?;
         log::info!("{}: connected, authenticating...", self.name());
         let (send, recv) = self.handshake(&connection).await?;
         log::info!("{}: authenticated", self.name());
@@ -1334,7 +1398,7 @@ impl Destination {
             reason = connection.closed() => {
                 ConnEnd::Lost(ProxyError::ConnectionLost(reason.to_string()))
             }
-            _ = self.idle_elapsed() => ConnEnd::Idle,
+            unused = self.idle_elapsed() => ConnEnd::Idle(unused),
         }
     }
 
@@ -1349,13 +1413,17 @@ impl Destination {
     /// Resolve once the connection has been unused — no stream open, nobody
     /// waiting — for the whole idle timeout, having moved the link to `Idle`
     /// in the same step that confirmed it (so no request can lease the
-    /// connection after the decision). Never resolves with no idle timeout.
-    async fn idle_elapsed(&self) {
-        let Some(idle_timeout) = self.shared.idle_timeout else {
-            return std::future::pending().await;
-        };
+    /// connection after the decision). Returns that timeout, which is shorter
+    /// in the background ([`Shared::idle_limit`]) and counts from the last use
+    /// there too. Never resolves with no idle timeout.
+    async fn idle_elapsed(&self) -> Duration {
         let mut state = self.state.subscribe();
+        let mut background = self.shared.background.subscribe();
         loop {
+            let backgrounded = *background.borrow_and_update();
+            let Some(idle_timeout) = self.shared.idle_limit(backgrounded) else {
+                return std::future::pending().await;
+            };
             // The deadline counts from the last release as recorded in the
             // state, not from when this task saw the connection unused: a
             // stream opened and closed between two looks leaves the count as
@@ -1375,11 +1443,14 @@ impl Destination {
                         true
                     });
                     if went_idle {
-                        return;
+                        return idle_timeout;
                     }
                 }
                 // Used again: start the timer over when it next falls unused.
                 _ = state.wait_for(|s| self.in_use(s)) => {}
+                // Another timeout applies. The sender is in `self.shared`, so
+                // it is never gone.
+                _ = background.changed() => {}
             }
         }
     }
@@ -1505,7 +1576,9 @@ mod tests {
             instance_nonce: 1,
             idle_timeout,
             // Never called: these tests drive the request path only.
-            provider: Arc::new(|_| Box::pin(async { anyhow::bail!("no endpoint in this test") })),
+            provider: Arc::new(|_, _| {
+                Box::pin(async { anyhow::bail!("no endpoint in this test") })
+            }),
             background: watch::Sender::new(false),
             network_available: watch::Sender::new(true),
             closed: AtomicBool::new(false),
@@ -1676,6 +1749,22 @@ mod tests {
         d.set_link(Link::Idle);
         d.set_link(Link::Backoff);
         assert!(matches!(d.state.borrow().link, Link::Closed));
+    }
+
+    /// In the background an unused connection is kept only briefly: never
+    /// longer than configured, and still for good where that was asked for.
+    #[test]
+    fn the_idle_timeout_is_shorter_in_the_background() {
+        let configured = Duration::from_secs(300);
+        let shared_default = shared(Some(configured));
+        assert_eq!(shared_default.idle_limit(false), Some(configured));
+        assert_eq!(
+            shared_default.idle_limit(true),
+            Some(BACKGROUND_IDLE_TIMEOUT)
+        );
+        let short = Duration::from_secs(1);
+        assert_eq!(shared(Some(short)).idle_limit(true), Some(short));
+        assert_eq!(shared(None).idle_limit(true), None);
     }
 
     /// Every release is stamped, so the idle timeout counts from the last use

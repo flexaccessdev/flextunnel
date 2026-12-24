@@ -24,15 +24,12 @@ use std::time::Duration;
 /// QUIC idle timeout. A connection with no activity for this long is considered
 /// dead and closed, resolving `Connection::closed()`.
 ///
-/// There is deliberately **no QUIC-level keep-alive**: the app-level heartbeat
-/// below is the sole periodic sender, so an idle connection costs exactly one
-/// radio wake per heartbeat instead of two overlapping ping schedules. On
-/// cellular every transmission buys ~10s of high-power radio tail, so the
-/// heartbeat cadence — not payload size — is the battery cost. The timeout must
-/// comfortably exceed the widest heartbeat cadence
-/// ([`HEARTBEAT_INTERVAL_IDLE`], 60s) so a healthy-but-quiet connection never
-/// idles out; a genuinely dead one is detected sooner by the heartbeat's own
-/// liveness window while active, with this as the backstop while idle.
+/// A healthy connection never gets there, since it is never quiet: iroh pings
+/// the connection and each of its paths every 5s, from both ends. The timeout
+/// must also comfortably exceed the widest heartbeat cadence
+/// ([`HEARTBEAT_INTERVAL_IDLE`], 60s). A dead connection is detected sooner by
+/// the heartbeat's own liveness window while active, with this as the backstop
+/// in the background.
 pub const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Initial QUIC path MTU (UDP payload bytes) before MTU discovery completes.
@@ -159,23 +156,35 @@ pub const REORDERING_TIME_THRESHOLD: f32 = 2.0;
 /// App-level heartbeat interval while the client is **active** (foregrounded,
 /// or a non-mobile embedder). After the auth handshake the control stream is
 /// kept open and the client sends a `Heartbeat` this often; the server replies
-/// with a `HeartbeatAck`. The heartbeat is both the liveness probe (a missing
-/// ack within [`liveness_window`] means a dead link) and, with no QUIC
-/// keep-alive configured, the traffic that keeps NAT mappings and the idle
-/// timeout refreshed.
+/// with a `HeartbeatAck`. The heartbeat is the liveness probe: a missing ack
+/// within [`liveness_window`] means a dead link. It is not what keeps NAT
+/// mappings and the idle timeout refreshed; iroh's own pings do that.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// App-level heartbeat interval while the client is **idle in the background**
 /// (a mobile embedder reported the app backgrounded — see
-/// `ProxyClient::set_background`). One send per minute keeps the cellular radio
-/// in its low-power state almost the whole time (anything periodic under
-/// ~15–20s keeps it high continuously), matching where battery-conscious peers
-/// converged: Tailscale stops idle-session heartbeats entirely, DERP relays
-/// keepalive at 60s, and Apple's historical background-heartbeat floor was 10
-/// minutes. Liveness detection widens to [`liveness_window`] of this — a dead
-/// link found within ~3 minutes is fine for a backgrounded session, and the
-/// foreground flip snaps the cadence (and detection) back immediately.
+/// `ProxyClient::set_background`), which it is only while a stream is open:
+/// an unused connection is closed there after [`BACKGROUND_IDLE_TIMEOUT`].
+/// This saves the heartbeat's own traffic and wakeups, not the radio, which
+/// iroh's pings keep up for as long as the connection is. Liveness detection
+/// widens to [`liveness_window`] of this — a dead link found within ~3 minutes
+/// is fine for a backgrounded session, and the foreground flip snaps the
+/// cadence (and detection) back immediately.
 pub const HEARTBEAT_INTERVAL_IDLE: Duration = Duration::from_secs(60);
+
+/// How long a connection with no stream open is kept while the embedding app
+/// is in the background, where the configured idle timeout is longer.
+///
+/// An open connection is never quiet, whatever the heartbeat does: iroh pings
+/// every path every 5s from both ends, the relay connection is pinged about
+/// every 15s by both of its ends, and the NAT mapping is probed again every
+/// 20-26s. On cellular each send keeps the radio in its high-power state for
+/// some 10s more, so an unused connection holds it up for as long as it lasts.
+/// Longer intervals would not end that, since the relay's pings are the
+/// relay's. So the connection is closed, endpoint and all, and the next request
+/// opens it again on the paths it had, which costs that request a few round
+/// trips.
+pub const BACKGROUND_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Grace added to the heartbeat liveness window so a heartbeat delayed by
 /// scheduler/network jitter isn't misread as a dead connection right at the
@@ -208,11 +217,12 @@ pub const LIVENESS_WINDOW: Duration = liveness_window(HEARTBEAT_INTERVAL_IDLE);
 pub const ALPN: &[u8] = b"flextunnel/1";
 
 /// Build a QUIC transport config with the idle timeout, a larger initial MTU,
-/// the flow-control windows and the reordering thresholds — and **no transport
-/// keep-alive** (see [`QUIC_IDLE_TIMEOUT`]; the app-level heartbeat is the sole
-/// periodic sender). Shared by client and server endpoint creation so both
-/// sides apply the same settings: each side's windows bound what the other
-/// sends, and each side's thresholds judge its own packets.
+/// the flow-control windows and the reordering thresholds. The keep-alives stay
+/// as iroh's builder sets them, a ping every 5s on the connection and on each
+/// path, which its hole-punching and multipath rely on. Shared by client and
+/// server endpoint creation so both sides apply the same settings: each side's
+/// windows bound what the other sends, and each side's thresholds judge its own
+/// packets.
 ///
 /// What differs by `side` is the streams a peer is granted, which are the
 /// ones tunnels use and no others: a client opens bidirectional streams to

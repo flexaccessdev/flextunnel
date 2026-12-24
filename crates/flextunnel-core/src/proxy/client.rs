@@ -210,7 +210,8 @@ pub struct ClientConfig {
     pub destinations: Vec<DestinationConfig>,
     /// Close a destination's connection after this long with no stream open
     /// on it. `None` never closes one for idleness: once a destination has
-    /// connected it stays up until the link drops.
+    /// connected it stays up until the link drops. In the background an unused
+    /// connection is closed sooner (see [`ProxyClient::set_background`]).
     pub idle_timeout: Option<Duration>,
 }
 
@@ -638,9 +639,13 @@ impl ProxyClient {
         Ok(())
     }
 
-    /// Report the embedding app's scene state. Backgrounded, the heartbeat
-    /// slows to [`HEARTBEAT_INTERVAL_IDLE`] (one radio wake a minute instead of
-    /// six); foregrounded, it snaps back to [`HEARTBEAT_INTERVAL`] — a beat
+    /// Report the embedding app's scene state. Backgrounded, a connection with
+    /// no stream open is closed after
+    /// [`BACKGROUND_IDLE_TIMEOUT`](crate::transport::BACKGROUND_IDLE_TIMEOUT)
+    /// (unless the client was told never to close one for idleness), counted
+    /// from its last use, and the heartbeat of one in use slows to
+    /// [`HEARTBEAT_INTERVAL_IDLE`]; foregrounded, the configured idle timeout
+    /// applies again, the heartbeat snaps back to [`HEARTBEAT_INTERVAL`] — a beat
     /// already overdue at the faster cadence is sent immediately — and a
     /// retry backoff in progress ends early: the next attempt runs at once,
     /// with a fresh backoff series (the user is looking, and a long backoff

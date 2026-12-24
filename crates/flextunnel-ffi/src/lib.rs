@@ -22,9 +22,9 @@
 //!    (relay/direct) for an on-demand "connection path" status readout.
 //! 6. [`flextunnel_close_listeners`] — one-way suspend-side close of every
 //!    local listener, so backlogged clients get refused instead of hanging.
-//! 7. [`flextunnel_set_background`] — scene-lifecycle hint: backgrounded, the
-//!    core's heartbeat slows from 10s to 60s so a connected session wakes the
-//!    cellular radio once a minute instead of six times.
+//! 7. [`flextunnel_set_background`] — scene-lifecycle hint: backgrounded, a
+//!    connection nothing uses is closed after 5s, so that it does not keep the
+//!    cellular radio up, and the heartbeat of one in use slows from 10s to 60s.
 //! 8. [`flextunnel_set_network_available`] — path hint (`NWPathMonitor`): while
 //!    no path is usable nothing is dialed, instead of burning retries into a
 //!    dead network, and waiting destinations dial immediately when a path
@@ -69,7 +69,8 @@
 //!
 //! `idle_timeout_secs` is how long a destination's connection is kept with no
 //! stream open on it: absent means the default (300), `0` means never close
-//! one for idleness.
+//! one for idleness. In the background it is 5 at most (see
+//! [`flextunnel_set_background`]).
 //!
 //! `relay_quic_addr_discovery` says whether the custom relays serve QUIC
 //! address discovery, all of them or none: absent or `null` means they do
@@ -845,11 +846,14 @@ pub unsafe extern "C" fn flextunnel_close_listeners(handle: *const FlextunnelHan
 }
 
 /// Report the app's scene state so the core can pace itself: `1` when the app
-/// is backgrounded, `0` when foregrounded. Backgrounded, the app-level
-/// heartbeat — the connection's only periodic traffic — slows from 10s to 60s,
-/// keeping the cellular radio in its low-power state almost the whole time; the
-/// foreground flip snaps it back and sends any overdue beat immediately, and a
-/// destination sitting out a retry backoff (up to 60s once a long outage has
+/// is backgrounded, `0` when foregrounded. Backgrounded, a destination's
+/// connection is closed 5s after its last stream (or after `idle_timeout_secs`,
+/// if that is shorter; never if that is `0`), since an open one is never quiet
+/// and keeps the cellular radio up; the next request opens it again, which costs
+/// it a few round trips. One with a stream open stays, and its app-level
+/// heartbeat slows from 10s to 60s. The foreground flip restores
+/// `idle_timeout_secs` and the heartbeat, sending any overdue beat immediately,
+/// and a destination sitting out a retry backoff (up to 60s once a long outage has
 /// pushed it to the cap) ends that wait and attempts at once with a fresh
 /// backoff series. Idempotent; safe to call with the same value
 /// repeatedly.

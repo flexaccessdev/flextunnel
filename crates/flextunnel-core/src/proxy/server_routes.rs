@@ -189,7 +189,7 @@ pub(crate) async fn fetch_over(
     relay: &RelayConfig,
 ) -> ProxyResult<ServerRoutes> {
     log::info!("Asking server {server_id} what it routes");
-    let connection = dial_server(endpoint, server_id, relay).await?;
+    let connection = dial_server(endpoint, server_id, relay, Vec::new()).await?;
     let routes = ask(&connection, server_fingerprint, key).await;
     connection.close(0u32.into(), b"done");
     routes

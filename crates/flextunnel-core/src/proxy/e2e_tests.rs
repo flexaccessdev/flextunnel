@@ -27,11 +27,11 @@ use crate::flexaccess_keys;
 use crate::proxy::signaling::{self, Hello, HelloResponse, StreamRequest, Target};
 use crate::proxy::{
     ClientConfig, DestinationConfig, DestinationState, DestinationStatus, EndpointProvider,
-    ForwardManager, ForwardSpec, HeldDestination, LocalListeners, ProxyClient, ProxyServer,
-    ProxyServerParams, RoutedSet, ServerRoutes, reserved, server_routes,
+    EndpointStart, ForwardManager, ForwardSpec, HeldDestination, LocalListeners, ProxyClient,
+    ProxyServer, ProxyServerParams, RoutedSet, ServerRoutes, reserved, server_routes,
 };
 use crate::transport::endpoint::{ClientEndpoint, DirectPaths, RelayConfig, server_setup};
-use crate::transport::{ALPN, build_quic_transport_config};
+use crate::transport::{ALPN, BACKGROUND_IDLE_TIMEOUT, build_quic_transport_config};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
     Builder as EndpointBuilder, Connection, QuicTransportConfig, RecvStream, SendStream, Side,
@@ -392,15 +392,20 @@ async fn assert_echo_roundtrip(conn: &Connection, port: u16) {
 /// Every endpoint a client under test has built, in build order.
 type Built = Arc<std::sync::Mutex<Vec<Endpoint>>>;
 
+/// How each endpoint but the rebuilt ones was asked to start, in build order.
+type Starts = Arc<std::sync::Mutex<Vec<EndpointStart>>>;
+
 /// A hermetic [`EndpointProvider`]: each destination endpoint — and each
 /// rebuild of one — is a fresh loopback endpoint resolving servers through
 /// `lookup`, recorded in the returned [`Built`] list so a test can count the
 /// builds and inspect the endpoints.
-fn loopback_provider(lookup: MemoryLookup) -> (EndpointProvider, Built) {
+fn loopback_provider(lookup: MemoryLookup) -> (EndpointProvider, Built, Starts) {
     let built: Built = Default::default();
+    let starts: Starts = Default::default();
     let provider: EndpointProvider = {
-        let built = built.clone();
-        Arc::new(move |_cfg: &DestinationConfig| {
+        let (built, starts) = (built.clone(), starts.clone());
+        Arc::new(move |_cfg: &DestinationConfig, start: EndpointStart| {
+            starts.lock().unwrap().push(start);
             let (lookup, built) = (lookup.clone(), built.clone());
             let build = move || {
                 let (lookup, built) = (lookup.clone(), built.clone());
@@ -423,7 +428,7 @@ fn loopback_provider(lookup: MemoryLookup) -> (EndpointProvider, Built) {
             })
         })
     };
-    (provider, built)
+    (provider, built, starts)
 }
 
 /// A destination called `name` for the server `server_id`, pinning
@@ -453,6 +458,7 @@ struct TestClient {
     socks: SocketAddr,
     http: SocketAddr,
     built: Built,
+    starts: Starts,
     session: tokio::task::JoinHandle<()>,
 }
 
@@ -493,7 +499,7 @@ async fn start_client(
     idle_timeout: Option<Duration>,
     lookup: MemoryLookup,
 ) -> TestClient {
-    let (provider, built) = loopback_provider(lookup);
+    let (provider, built, starts) = loopback_provider(lookup);
     let client = Arc::new(
         ProxyClient::with_endpoint_provider(
             ClientConfig {
@@ -524,6 +530,7 @@ async fn start_client(
         socks,
         http,
         built,
+        starts,
         session,
     }
 }
@@ -1191,6 +1198,125 @@ async fn idle_connection_is_closed_and_redialed_on_demand() {
     let _app = socks_echo(client.socks, "m1.localhost.flextunnel.internal", echo_port).await;
     assert_eq!(client.built(), 2);
     assert_eq!(client.state("m1"), DestinationState::Connected);
+
+    let _ = std::fs::remove_file(bl_path);
+}
+
+/// The first dial finds the server through the address lookup; one after an
+/// idle close dials the paths that connection had, without waiting for its
+/// endpoint to come online. Here the lookup knows nothing by then, so nothing
+/// else could have reached the server.
+#[tokio::test]
+async fn a_redial_after_idling_uses_the_known_paths() {
+    let echo_port = spawn_echo().await;
+    let (server_ep, server_addr) = server_endpoint(SecretKey::generate()).await;
+    let server_id = server_ep.id();
+    let bl_path = temp_blocklist("known-paths");
+    let _server = spawn_server_handle(server_ep, base_params(server_id, bl_path.clone()));
+
+    let lookup = MemoryLookup::from_endpoint_info(vec![server_addr]);
+    let client = start_client(
+        vec![destination("m1", server_id)],
+        Some(Duration::from_millis(200)),
+        lookup.clone(),
+    )
+    .await;
+    drop(socks_echo(client.socks, "m1.localhost.flextunnel.internal", echo_port).await);
+    wait_until("the idle connection to close", || {
+        client.status("m1").client_node_id.is_none()
+    })
+    .await;
+
+    lookup.remove_endpoint_info(server_id);
+    let _app = socks_echo(client.socks, "m1.localhost.flextunnel.internal", echo_port).await;
+    assert_eq!(client.status("m1").failed_attempts, 0);
+    assert_eq!(
+        *client.starts.lock().unwrap(),
+        [EndpointStart::Online, EndpointStart::Bound]
+    );
+
+    let _ = std::fs::remove_file(bl_path);
+}
+
+/// Known paths that lead nowhere any more do not keep a server from being
+/// found: it moved while the destination was idle, and the first attempt
+/// reaches it where the lookup says it is now.
+#[tokio::test]
+async fn a_redial_finds_a_server_that_moved_while_idle() {
+    let echo_port = spawn_echo().await;
+    let server_secret = SecretKey::generate();
+    let (server_ep, server_addr) = server_endpoint(server_secret.clone()).await;
+    let server_id = server_ep.id();
+    let bl_path = temp_blocklist("stale-known-paths");
+    spawn_server_params(server_ep.clone(), base_params(server_id, bl_path.clone()));
+
+    let lookup = MemoryLookup::from_endpoint_info(vec![server_addr.clone()]);
+    let client = start_client(
+        vec![destination("m1", server_id)],
+        Some(Duration::from_millis(200)),
+        lookup.clone(),
+    )
+    .await;
+    drop(socks_echo(client.socks, "m1.localhost.flextunnel.internal", echo_port).await);
+    wait_until("the idle connection to close", || {
+        client.status("m1").client_node_id.is_none()
+    })
+    .await;
+
+    // The new one is bound before the old one closes, so it cannot be given
+    // the same port.
+    let (server_ep2, server_addr2) = server_endpoint(server_secret).await;
+    assert_ne!(server_addr, server_addr2);
+    server_ep.close().await;
+    lookup.set_endpoint_info(server_addr2);
+    spawn_server_params(server_ep2, base_params(server_id, bl_path.clone()));
+
+    let _app = socks_echo(client.socks, "m1.localhost.flextunnel.internal", echo_port).await;
+    assert_eq!(
+        *client.starts.lock().unwrap(),
+        [EndpointStart::Online, EndpointStart::Bound],
+        "reached by the attempt that dialed the old paths"
+    );
+
+    let _ = std::fs::remove_file(bl_path);
+}
+
+/// With the app in the background an unused connection is closed long before
+/// the configured idle timeout, and one with a stream open is not.
+#[tokio::test]
+async fn the_background_closes_only_an_unused_connection() {
+    let echo_port = spawn_echo().await;
+    let (server_ep, server_addr) = server_endpoint(SecretKey::generate()).await;
+    let server_id = server_ep.id();
+    let bl_path = temp_blocklist("background-idle");
+    let _server = spawn_server_handle(server_ep, base_params(server_id, bl_path.clone()));
+    let client = start_client(
+        vec![destination("m1", server_id)],
+        Some(Duration::from_secs(300)),
+        MemoryLookup::from_endpoint_info(vec![server_addr]),
+    )
+    .await;
+
+    let app = socks_echo(client.socks, "m1.localhost.flextunnel.internal", echo_port).await;
+    client.client.set_background(true);
+    tokio::time::sleep(BACKGROUND_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    assert_eq!(client.state("m1"), DestinationState::Connected, "in use");
+
+    // Unused, but the app is in front again: the configured timeout applies.
+    client.client.set_background(false);
+    drop(app);
+    tokio::time::sleep(BACKGROUND_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    assert_eq!(client.state("m1"), DestinationState::Connected);
+
+    // Unused for longer than the background allows already: closed as the app
+    // goes there.
+    client.client.set_background(true);
+    let backgrounded = Instant::now();
+    wait_until("the unused connection to close", || {
+        client.state("m1") == DestinationState::Idle
+    })
+    .await;
+    assert!(backgrounded.elapsed() < BACKGROUND_IDLE_TIMEOUT);
 
     let _ = std::fs::remove_file(bl_path);
 }
