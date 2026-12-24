@@ -113,26 +113,45 @@ All payload is end-to-end encrypted by QUIC/TLS 1.3.
 
 ## Install
 
-The CLI (`flextunnel`, both server and client) — per user to `~/.local/bin` on
-Linux and macOS, no root; system-wide on Windows, from an elevated PowerShell:
+flextunnel comes as a desktop app, mobile apps, a CLI and a container image.
+Any client works with any server that speaks the same
+[protocol version](#security-model).
+
+| Platform | Get | Runs as | Install steps |
+| --- | --- | --- | --- |
+| macOS (Apple silicon) | [Desktop app `.dmg`](https://github.com/flexaccessdev/flextunnel/releases/latest/download/flextunnel-desktop-macos-arm64.dmg) | client and server | [Desktop guide](https://flexaccess.dev/flextunnel/desktop#install-macos) |
+| Windows (64-bit) | [Desktop app `.msi`](https://github.com/flexaccessdev/flextunnel/releases/latest/download/flextunnel-desktop-windows-amd64.msi) | client and server | [Desktop guide](https://flexaccess.dev/flextunnel/desktop#install-windows) |
+| iPhone and iPad | [Unsigned `.ipa`](https://github.com/flexaccessdev/flextunnel-ios/releases) (alpha) | client | [iOS guide](https://flexaccess.dev/flextunnel/ios#install) |
+| Android | [Unsigned `.apk`](https://github.com/flexaccessdev/flextunnel-android/releases) (alpha) | client | [Android guide](https://flexaccess.dev/flextunnel/android#install) |
+| Linux, macOS, Windows | [CLI](#cli) | client and server | [CLI guide](https://flexaccess.dev/flextunnel/cli#install) |
+| Containers | `ghcr.io/flexaccessdev/flextunnel` | client and server | [Server](https://flexaccess.dev/flextunnel/server#container), [client](https://flexaccess.dev/flextunnel/from-containers) |
+
+The desktop installers are unsigned, so macOS and Windows warn about a copy
+downloaded with a browser; the desktop guide shows how to avoid that. The
+mobile apps have to be signed with your own key or Apple developer team before
+they install.
+
+The CLI binaries, and the core libraries the mobile apps link, are on the
+[Releases](https://github.com/flexaccessdev/flextunnel/releases) page with the
+desktop installers.
+
+### CLI
+
+On Linux and macOS, for your user only (`~/.local/bin`, no root):
 
 ```sh
 curl -sSL https://flexaccessdev.github.io/flextunnel/install.sh | bash
 ```
 
+On Windows, system-wide, from an elevated PowerShell:
+
 ```powershell
 irm https://flexaccessdev.github.io/flextunnel/install.ps1 | iex
 ```
 
-The scripts verify the binary's SHA-256 checksum; their options (prereleases,
-a pinned tag, download only) and the supported targets are in the
-[install guide](https://flexaccess.dev/flextunnel/cli#install). A container
-image is published to `ghcr.io/flexaccessdev/flextunnel`. Every asset —
-including the desktop app's `.dmg` / `.msi`, the iOS xcframework and the
-Android `libflextunnel-android.zip` — is on the
-[Releases](https://github.com/flexaccessdev/flextunnel/releases) page; the
-desktop app's install steps are in its
-[guide](https://flexaccess.dev/flextunnel/desktop#install).
+The scripts verify the binary's SHA-256 checksum. Their options (prereleases, a
+pinned tag, download only) and the supported targets are in the
+[CLI guide](https://flexaccess.dev/flextunnel/cli#install).
 
 ## Documentation
 
