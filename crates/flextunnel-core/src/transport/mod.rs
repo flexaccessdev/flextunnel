@@ -183,8 +183,14 @@ pub const HEARTBEAT_INTERVAL_IDLE: Duration = Duration::from_secs(60);
 /// Longer intervals would not end that, since the relay's pings are the
 /// relay's. So the connection is closed, endpoint and all, and the next request
 /// opens it again on the paths it had, which costs that request a few round
-/// trips.
-pub const BACKGROUND_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// trips. A minute is long enough that a brief switch to another app, or an app
+/// that sends something through a forward every so often, does not pay that
+/// each time.
+#[cfg(not(test))]
+pub const BACKGROUND_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Shorter for this crate's tests, which wait it out.
+#[cfg(test)]
+pub const BACKGROUND_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Grace added to the heartbeat liveness window so a heartbeat delayed by
 /// scheduler/network jitter isn't misread as a dead connection right at the

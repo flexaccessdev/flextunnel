@@ -23,7 +23,7 @@
 //! 6. [`flextunnel_close_listeners`] — one-way suspend-side close of every
 //!    local listener, so backlogged clients get refused instead of hanging.
 //! 7. [`flextunnel_set_background`] — scene-lifecycle hint: backgrounded, a
-//!    connection nothing uses is closed after 5s, so that it does not keep the
+//!    connection nothing uses is closed after 60s, so that it does not keep the
 //!    cellular radio up, and the heartbeat of one in use slows from 10s to 60s.
 //! 8. [`flextunnel_set_network_available`] — path hint (`NWPathMonitor`): while
 //!    no path is usable nothing is dialed, instead of burning retries into a
@@ -69,7 +69,7 @@
 //!
 //! `idle_timeout_secs` is how long a destination's connection is kept with no
 //! stream open on it: absent means the default (300), `0` means never close
-//! one for idleness. In the background it is 5 at most (see
+//! one for idleness. In the background it is 60 at most (see
 //! [`flextunnel_set_background`]).
 //!
 //! `relay_quic_addr_discovery` says whether the custom relays serve QUIC
@@ -847,7 +847,7 @@ pub unsafe extern "C" fn flextunnel_close_listeners(handle: *const FlextunnelHan
 
 /// Report the app's scene state so the core can pace itself: `1` when the app
 /// is backgrounded, `0` when foregrounded. Backgrounded, a destination's
-/// connection is closed 5s after its last stream (or after `idle_timeout_secs`,
+/// connection is closed 60s after its last stream (or after `idle_timeout_secs`,
 /// if that is shorter; never if that is `0`), since an open one is never quiet
 /// and keeps the cellular radio up; the next request opens it again, which costs
 /// it a few round trips. One with a stream open stays, and its app-level

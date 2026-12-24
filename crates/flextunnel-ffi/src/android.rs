@@ -367,7 +367,7 @@ pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_isServing
 }
 
 /// `setBackground(handle: Long, background: Boolean)` — while the app's UI is
-/// not visible, a connection nothing uses is closed after 5s and the heartbeat
+/// not visible, a connection nothing uses is closed after 60s and the heartbeat
 /// of one in use slows from 10s to 60s.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_flexaccess_flextunnel_FlextunnelNative_setBackground<'caller>(

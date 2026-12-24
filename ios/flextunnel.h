@@ -147,7 +147,7 @@ int flextunnel_client_public_key_id(const char *secret_key, char *out_buf, size_
  *   connection kept off its only direct path uses the relay.
  *   idle_timeout_secs is optional: how long a destination's connection is kept
  *   with no stream open on it. Omitted means 300; 0 means never close one for
- *   idleness. In the background it is 5 at most (flextunnel_set_background).
+ *   idleness. In the background it is 60 at most (flextunnel_set_background).
  *   destinations is required, with at least one entry. name names the server:
  *   one DNS label (letters, digits and inner hyphens, up to 63,
  *   case-insensitive); "<name>.localhost.flextunnel.internal:<port>" through
@@ -267,7 +267,7 @@ int flextunnel_close_listeners(const FlextunnelHandle *handle);
 
 /*
  * Report the app's scene state: 1 when backgrounded, 0 when foregrounded.
- * Backgrounded, a destination's connection is closed 5s after its last stream
+ * Backgrounded, a destination's connection is closed 60s after its last stream
  * (or after idle_timeout_secs, if that is shorter; never if that is 0), since an
  * open one is never quiet and keeps the cellular radio up; the next request
  * opens it again, which costs it a few round trips. One with a stream open
