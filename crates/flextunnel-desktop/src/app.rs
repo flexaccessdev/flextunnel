@@ -605,30 +605,85 @@ fn split_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Human description of what already occupies a local port of the client: one
-/// of its proxy front-ends or a forward — they share one namespace.
-/// `exclude_proxies` skips the proxy ports (their own form edits them);
-/// `exclude_forward` skips the forward being edited.
-fn port_owner(
-    client: &ClientSettings,
+/// What already holds a local port of the client. Its proxy front-ends and its
+/// forwards share one namespace of local ports, whichever destination a
+/// forward goes through and whether or not it is switched on: a local port
+/// always means the same thing.
+#[derive(Debug, PartialEq, Eq)]
+enum PortOwner<'a> {
+    Socks,
+    Http,
+    Forward(&'a PortForward),
+}
+
+impl PortOwner<'_> {
+    /// The owner in words. A forward is named with the destination that
+    /// carries it by `table`, when one does: several destinations often have a
+    /// forward for the same service, with much the same name.
+    fn describe(&self, table: Option<&RouteTable>) -> String {
+        let forward = match self {
+            Self::Socks => return "the SOCKS5 proxy".into(),
+            Self::Http => return "the HTTP proxy".into(),
+            Self::Forward(forward) => forward,
+        };
+        let name = forward.display_name();
+        match view::forward_route(table, forward).flatten() {
+            Some(destination) => format!("forward \"{name}\" via {destination}"),
+            None => format!("forward \"{name}\""),
+        }
+    }
+}
+
+/// What already holds `port`, if anything does. `exclude_proxies` skips the
+/// proxy ports (their own form edits them); `exclude_forward` skips the
+/// forward being edited.
+fn port_owner<'a>(
+    client: &'a ClientSettings,
     port: u16,
     exclude_proxies: bool,
     exclude_forward: Option<&str>,
-) -> Option<String> {
+) -> Option<PortOwner<'a>> {
     if !exclude_proxies {
         if client.socks_port == Some(port) {
-            return Some("the SOCKS5 proxy".into());
+            return Some(PortOwner::Socks);
         }
         if client.http_port == Some(port) {
-            return Some("the HTTP proxy".into());
+            return Some(PortOwner::Http);
         }
     }
     client
         .forwards
         .iter()
         .find(|f| f.local_port == port && Some(f.id.as_str()) != exclude_forward)
-        .map(|f| format!("forward \"{}\"", f.display_name()))
+        .map(PortOwner::Forward)
 }
+
+/// A forward form's local port that is taken: what to say about it, and the
+/// next port nothing of the client's holds, to offer instead. Whether another
+/// program holds that one is only known once the forward binds it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PortCollision {
+    pub message: String,
+    pub free_port: Option<u16>,
+}
+
+/// The server a forward goes through, by the client's destinations and the
+/// `table` made of them.
+fn forward_server<'a>(
+    client: &'a ClientSettings,
+    table: Option<&RouteTable>,
+    forward: &PortForward,
+) -> Option<&'a str> {
+    let name = view::forward_route(table, forward)??;
+    client
+        .destinations
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(name))
+        .map(|d| d.server_node_id.as_str())
+}
+
+/// How many skipped forwards an import's notice names before it only counts.
+const MAX_SKIPPED_NAMED: usize = 3;
 
 /// What an import changed, for its notice.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -638,9 +693,9 @@ pub struct ImportSummary {
     pub forwards_added: usize,
     /// The ids of the forwards the import replaced (matched by local port).
     pub forwards_replaced: Vec<String>,
-    /// Imported forwards left out: their local port is one of this computer's
-    /// proxy ports.
-    pub forwards_skipped: usize,
+    /// Imported forwards left out, each with what holds its local port here:
+    /// a proxy, or a forward to somewhere else.
+    pub forwards_skipped: Vec<String>,
     /// The names of replaced destinations whose relay auth token was dropped:
     /// the import changed their relays, and a token is for the relays it was
     /// entered with.
@@ -657,9 +712,21 @@ impl std::fmt::Display for ImportSummary {
             self.forwards_added,
             self.forwards_replaced.len()
         )?;
-        match self.forwards_skipped {
-            0 => f.write_str(".")?,
-            n => write!(f, "; {n} skipped (local port used by a proxy here).")?,
+        match self.forwards_skipped.as_slice() {
+            [] => f.write_str(".")?,
+            skipped => {
+                let named = &skipped[..skipped.len().min(MAX_SKIPPED_NAMED)];
+                write!(
+                    f,
+                    ", {} skipped because the local port is already used here: {}",
+                    skipped.len(),
+                    named.join("; ")
+                )?;
+                match skipped.len() - named.len() {
+                    0 => f.write_str(".")?,
+                    more => write!(f, "; and {more} more.")?,
+                }
+            }
         }
         if !self.relay_tokens_needed.is_empty() {
             write!(
@@ -687,10 +754,17 @@ impl std::fmt::Display for ImportSummary {
 /// the relays it was entered with and is not sent to others. Any other
 /// destination is added with a fresh id, no key picked and no relay token —
 /// imports never carry them. A forward on a local port already forwarded
-/// replaces that forward (stopped, like any imported one); any other is
-/// added. The merged destinations must still make one valid routing table — a
-/// name or a route claimed twice rejects the whole import, leaving the client
-/// as it was.
+/// replaces that forward (stopped, like any imported one) when it is the same
+/// one brought up to date: to the same remote endpoint, or through the same
+/// server. One that goes elsewhere is left out, and so is one on a proxy's
+/// port. Any other is added. The merged destinations must still make one valid
+/// routing table — a name or a route claimed twice rejects the whole import,
+/// leaving the client as it was.
+///
+/// The imported routes apply to everything the client carries, the forwards
+/// kept here included, as when a destination is edited by hand: a narrower
+/// route in the file can move one to another destination. Its row, and the
+/// notice when it is why a forward was left out, name the new one.
 fn merge_imported(
     client: &ClientSettings,
     imported: Portable,
@@ -772,32 +846,54 @@ fn merge_imported(
             }
         }
     }
+    let current_table = client.route_table().ok();
+    let merged_table = merged.route_table()?;
     for mut incoming in imported.forwards {
         incoming.enabled = false;
-        if port_owner(&merged, incoming.local_port, false, None)
-            .is_some_and(|owner| owner.ends_with("proxy"))
-        {
-            summary.forwards_skipped += 1;
-            continue;
-        }
-        match merged
-            .forwards
-            .iter()
-            .position(|f| f.local_port == incoming.local_port)
-        {
-            Some(pos) => {
-                incoming.id = merged.forwards[pos].id.clone();
-                summary.forwards_replaced.push(incoming.id.clone());
-                merged.forwards[pos] = incoming;
-            }
+        let owner = port_owner(&merged, incoming.local_port, false, None);
+        let replaced = match &owner {
             None => {
                 incoming.id = PortForward::new_id();
                 merged.forwards.push(incoming);
                 summary.forwards_added += 1;
+                continue;
             }
+            // Each by its own side's destinations: an import may rename one,
+            // and the forward here still has the old name in its host.
+            // The same remote endpoint needs no look at the servers: from here
+            // on one table routes both, and routes them alike.
+            Some(PortOwner::Forward(current)) => {
+                let same_remote = current.remote_port == incoming.remote_port
+                    && current
+                        .remote_host
+                        .eq_ignore_ascii_case(&incoming.remote_host);
+                let same_server = || {
+                    forward_server(client, current_table.as_ref(), current).is_some_and(|server| {
+                        forward_server(&merged, Some(&merged_table), &incoming) == Some(server)
+                    })
+                };
+                (same_remote || same_server()).then(|| current.id.clone())
+            }
+            Some(PortOwner::Socks | PortOwner::Http) => None,
+        };
+        match (replaced, owner) {
+            (Some(id), _) => {
+                incoming.id = id.clone();
+                if let Some(slot) = merged.forwards.iter_mut().find(|f| f.id == id) {
+                    *slot = incoming;
+                }
+                summary.forwards_replaced.push(id);
+            }
+            (None, owner) => summary.forwards_skipped.push(format!(
+                "\"{}\" (port {} is {})",
+                incoming.display_name(),
+                incoming.local_port,
+                owner
+                    .map(|o| o.describe(Some(&merged_table)))
+                    .unwrap_or_default()
+            )),
         }
     }
-    merged.route_table()?;
     Ok((merged, summary))
 }
 
@@ -1260,12 +1356,20 @@ impl ProxyForm {
     }
 
     /// The `(SOCKS5, HTTP)` ports this form gives the client; `None` leaves a
-    /// front-end off. Neither may be a forward's local port.
-    pub fn validate(&self, client: &ClientSettings) -> Result<(Option<u16>, Option<u16>), String> {
+    /// front-end off. Neither may be a forward's local port. `table` is the
+    /// client's routing, to name such a forward's destination.
+    pub fn validate(
+        &self,
+        client: &ClientSettings,
+        table: Option<&RouteTable>,
+    ) -> Result<(Option<u16>, Option<u16>), String> {
         let socks_port = if self.socks_enabled {
             let port = parse_port(&self.socks_port, "SOCKS5 port")?;
             if let Some(owner) = port_owner(client, port, true, None) {
-                return Err(format!("SOCKS5 port {port} is already used by {owner}"));
+                return Err(format!(
+                    "SOCKS5 port {port} is already used by {}",
+                    owner.describe(table)
+                ));
             }
             Some(port)
         } else {
@@ -1277,7 +1381,10 @@ impl ProxyForm {
                 return Err("HTTP port must differ from the SOCKS5 port".into());
             }
             if let Some(owner) = port_owner(client, port, true, None) {
-                return Err(format!("HTTP port {port} is already used by {owner}"));
+                return Err(format!(
+                    "HTTP port {port} is already used by {}",
+                    owner.describe(table)
+                ));
             }
             Some(port)
         } else {
@@ -1815,17 +1922,41 @@ impl ForwardForm {
         }
     }
 
+    /// What else of the client's holds the local port typed so far, whatever
+    /// the other fields say: shown at the field as soon as it is a port.
+    /// `table` is the client's routing, to name a forward's destination.
+    pub fn port_collision(
+        &self,
+        client: &ClientSettings,
+        table: Option<&RouteTable>,
+    ) -> Option<PortCollision> {
+        let port = parse_port(&self.local_port, "Local port").ok()?;
+        let owner = |port| port_owner(client, port, false, self.editing_id());
+        let message = format!(
+            "Port {port} is already used by {}",
+            owner(port)?.describe(table)
+        );
+        // The next one up, else the nearest below; never a privileged port.
+        let free_port = (port.max(1023)..=u16::MAX)
+            .skip(1)
+            .chain((1024..port).rev())
+            .find(|port| owner(*port).is_none());
+        Some(PortCollision { message, free_port })
+    }
+
     /// Validate against the client: its proxy ports and forwards share one
     /// namespace of local ports.
-    pub fn validate(&self, client: &ClientSettings) -> Result<PortForward, String> {
+    pub fn validate(
+        &self,
+        client: &ClientSettings,
+        table: Option<&RouteTable>,
+    ) -> Result<PortForward, String> {
         let label = validate_label(&self.label)?;
         let local_port = parse_port(&self.local_port, "Local port")?;
         let remote_host = validate_remote_host(&self.remote_host)?;
         let remote_port = parse_port(&self.remote_port, "Remote port")?;
-        if let Some(owner) = port_owner(client, local_port, false, self.editing_id.as_deref()) {
-            return Err(format!(
-                "Local port {local_port} is already used by {owner}"
-            ));
+        if let Some(collision) = self.port_collision(client, table) {
+            return Err(collision.message);
         }
         Ok(PortForward {
             id: self.editing_id.clone().unwrap_or_else(PortForward::new_id),
@@ -3710,7 +3841,9 @@ impl App {
         let Some(form) = &self.proxy_form else {
             return;
         };
-        let Ok((socks_port, http_port)) = form.validate(&self.client) else {
+        let Ok((socks_port, http_port)) =
+            form.validate(&self.client, self.routed_cache.table.as_ref())
+        else {
             return;
         };
         let previous = (self.client.socks_port, self.client.http_port);
@@ -3848,7 +3981,7 @@ impl App {
         let Some(form) = &self.forward_form else {
             return;
         };
-        let Ok(saved) = form.validate(&self.client) else {
+        let Ok(saved) = form.validate(&self.client, self.routed_cache.table.as_ref()) else {
             return;
         };
         if saved.enabled {
@@ -3931,7 +4064,7 @@ impl App {
         }
         self.controller.set_forwards(self.client.forwards.clone());
         // What still has to be done by hand stays up until it is read.
-        if summary.forwards_skipped > 0 || !summary.relay_tokens_needed.is_empty() {
+        if !summary.forwards_skipped.is_empty() || !summary.relay_tokens_needed.is_empty() {
             self.note(summary.to_string());
         } else {
             self.done(summary.to_string());
@@ -4259,7 +4392,7 @@ mod tests {
     #[test]
     fn forward_form_trims_and_builds() {
         let forward = valid_forward_form()
-            .validate(&client(1080, vec![]))
+            .validate(&client(1080, vec![]), None)
             .expect("valid");
         assert_eq!(forward.label, "db");
         assert_eq!(forward.local_port, 5432);
@@ -4275,44 +4408,128 @@ mod tests {
 
         let mut form = valid_forward_form();
         form.local_port = "0".into();
-        assert!(form.validate(&base).is_err());
+        assert!(form.validate(&base, None).is_err());
 
         let mut form = valid_forward_form();
         form.remote_host = "  ".into();
-        assert!(form.validate(&base).is_err());
+        assert!(form.validate(&base, None).is_err());
 
         let mut form = valid_forward_form();
         form.remote_host = "networking..internal".into();
-        assert!(form.validate(&base).is_err());
+        assert!(form.validate(&base, None).is_err());
 
         let mut form = valid_forward_form();
         form.label = "x".repeat(65);
-        assert!(form.validate(&base).is_err());
+        assert!(form.validate(&base, None).is_err());
 
         let mut form = valid_forward_form();
         form.remote_port = "70000".into();
-        assert!(form.validate(&base).is_err());
+        assert!(form.validate(&base, None).is_err());
 
         // Collisions with the client's proxy ports.
         let form = valid_forward_form();
         assert!(
-            form.validate(&client(5432, vec![]))
+            form.validate(&client(5432, vec![]), None)
                 .unwrap_err()
                 .contains("SOCKS5 proxy")
         );
         let mut http = client(1080, vec![]);
         http.http_port = Some(5432);
-        assert!(form.validate(&http).unwrap_err().contains("HTTP proxy"));
+        assert!(
+            form.validate(&http, None)
+                .unwrap_err()
+                .contains("HTTP proxy")
+        );
 
         // Duplicate local port among the forwards…
         let taken = client(1080, vec![existing_forward("aaaa", 5432)]);
-        assert!(form.validate(&taken).is_err());
+        assert!(form.validate(&taken, None).is_err());
 
         // …unless it is the forward being edited (id reused).
         let mut form = valid_forward_form();
         form.editing_id = Some("aaaa".into());
-        let edited = form.validate(&taken).expect("editing the same forward");
+        let edited = form
+            .validate(&taken, None)
+            .expect("editing the same forward");
         assert_eq!(edited.id, "aaaa");
+    }
+
+    /// A taken local port is said as soon as it is typed, before the rest of
+    /// the form is valid, with the destination that has it and a port that is
+    /// free.
+    #[test]
+    fn a_taken_local_port_names_its_destination_and_a_free_one() {
+        let mut nas = existing_forward("f1", 5432);
+        nas.label = "postgres".into();
+        nas.remote_host = "p1.localhost.flextunnel.internal".into();
+        nas.enabled = false;
+        let current = client(5433, vec![nas, existing_forward("f2", 5434)]);
+        let table = current.route_table().ok();
+        let form = |port: &str| ForwardForm {
+            local_port: port.into(),
+            ..ForwardForm::add()
+        };
+
+        // Switched off, it still has its port. 5433 and 5434 are taken too.
+        assert_eq!(
+            form("5432").port_collision(&current, table.as_ref()),
+            Some(PortCollision {
+                message: "Port 5432 is already used by forward \"postgres\" via p1".into(),
+                free_port: Some(5435),
+            })
+        );
+        // Nothing routes this one, so there is no destination to name.
+        assert_eq!(
+            form("5434")
+                .port_collision(&current, table.as_ref())
+                .unwrap()
+                .message,
+            "Port 5434 is already used by forward \"other.internal:80\""
+        );
+        assert_eq!(
+            form("5433")
+                .port_collision(&current, table.as_ref())
+                .unwrap()
+                .message,
+            "Port 5433 is already used by the SOCKS5 proxy"
+        );
+        for fine in ["", "x", "0", "5435"] {
+            assert_eq!(
+                form(fine).port_collision(&current, table.as_ref()),
+                None,
+                "{fine:?}"
+            );
+        }
+
+        // The port of the forward being edited is its own, to keep or go back
+        // to.
+        let edit = ForwardForm::edit(&current.forwards[0]);
+        assert_eq!(edit.port_collision(&current, table.as_ref()), None);
+        let mut moved = ForwardForm::edit(&current.forwards[1]);
+        moved.local_port = "5432".into();
+        assert_eq!(
+            moved
+                .port_collision(&current, table.as_ref())
+                .unwrap()
+                .free_port,
+            Some(5434)
+        );
+        assert!(
+            moved
+                .validate(&current, table.as_ref())
+                .unwrap_err()
+                .contains("via p1")
+        );
+
+        // At the top of the range the nearest free one below; from a
+        // privileged port, the first that is not.
+        let edges = client(
+            1080,
+            [80, 65534, 65535].map(|p| existing_forward("f", p)).into(),
+        );
+        let free = |port: &str| form(port).port_collision(&edges, None).unwrap().free_port;
+        assert_eq!(free("65535"), Some(65533));
+        assert_eq!(free("80"), Some(1024));
     }
 
     #[test]
@@ -4332,34 +4549,40 @@ mod tests {
             ("1080", "18080")
         );
         // The client's own current port is not a clash with itself.
-        assert_eq!(open.validate(&current), Ok((Some(1080), None)));
+        assert_eq!(open.validate(&current, None), Ok((Some(1080), None)));
 
         assert_eq!(
-            form(Some("1081"), Some("8081")).validate(&current),
+            form(Some("1081"), Some("8081")).validate(&current, None),
             Ok((Some(1081), Some(8081)))
         );
         assert_eq!(
-            form(None, None).validate(&current),
+            form(None, None).validate(&current, None),
             Ok((None, None)),
             "forwards only"
         );
-        assert!(form(Some("0"), None).validate(&current).is_err());
+        assert!(form(Some("0"), None).validate(&current, None).is_err());
         assert!(
-            form(Some("1081"), Some("1081")).validate(&current).is_err(),
+            form(Some("1081"), Some("1081"))
+                .validate(&current, None)
+                .is_err(),
             "same port twice"
         );
         // A forward's local port, as SOCKS or HTTP.
         assert!(
             form(Some("5000"), None)
-                .validate(&current)
+                .validate(&current, None)
                 .unwrap_err()
                 .contains("forward")
         );
-        assert!(form(Some("1081"), Some("5000")).validate(&current).is_err());
+        assert!(
+            form(Some("1081"), Some("5000"))
+                .validate(&current, None)
+                .is_err()
+        );
         // A switched-off front-end's port buffer is not looked at.
         let mut off = form(None, None);
         off.socks_port = "garbage".into();
-        assert!(off.validate(&current).is_ok());
+        assert!(off.validate(&current, None).is_ok());
     }
 
     #[test]
@@ -4367,6 +4590,7 @@ mod tests {
         // "p1" (with a key and a relay token) and "p2", one
         // forward on 5000, SOCKS on 1080.
         let mut current = client(1080, vec![existing_forward("f1", 5000)]);
+        current.forwards[0].remote_host = "p1.localhost.flextunnel.internal".into();
         current.destinations.push(existing_destination("p2"));
         current.destinations[0].auth_key_id = "key-ref".into();
         current.destinations[0].relay_auth_token = Some("relay-psk".into());
@@ -4383,6 +4607,7 @@ mod tests {
         let mut new_server = existing_destination("y");
         new_server.relay_auth_token = Some("imported-psk".into());
 
+        // Through the same server under its new name: the same forward.
         let mut replacing = existing_forward("f2", 5000);
         replacing.remote_host = "renamed.localhost.flextunnel.internal".into();
         replacing.enabled = true;
@@ -4403,14 +4628,17 @@ mod tests {
                 destinations_replaced: 1,
                 forwards_added: 1,
                 forwards_replaced: vec!["f1".to_string()],
-                forwards_skipped: 1,
+                forwards_skipped: vec![
+                    "\"other.internal:80\" (port 1080 is the SOCKS5 proxy)".to_string()
+                ],
                 relay_tokens_needed: Vec::new(),
             }
         );
         assert_eq!(
             summary.to_string(),
-            "Imported: 1 destination(s) added, 1 replaced; 1 forward(s) added, 1 replaced; \
-             1 skipped (local port used by a proxy here)."
+            "Imported: 1 destination(s) added, 1 replaced; 1 forward(s) added, 1 replaced, \
+             1 skipped because the local port is already used here: \
+             \"other.internal:80\" (port 1080 is the SOCKS5 proxy)."
         );
 
         let p1 = &merged.destinations[0];
@@ -4447,6 +4675,93 @@ mod tests {
         assert_ne!(
             merged.forwards[1].id, "f3",
             "imported forward ids are fresh"
+        );
+    }
+
+    /// An import does not take a local port over for another destination: the
+    /// forward here stays as it is, and the notice names both.
+    #[test]
+    fn an_import_keeps_a_local_port_with_its_destination() {
+        let loopback = |id: &str, label: &str, destination: &str| PortForward {
+            label: label.into(),
+            remote_host: format!("{destination}.localhost.flextunnel.internal"),
+            ..existing_forward(id, 5432)
+        };
+        let current = client(1080, vec![loopback("f1", "db", "p1")]);
+        let import = |forward: PortForward| {
+            let imported = Portable {
+                destinations: vec![existing_destination("p2")],
+                forwards: vec![forward],
+            };
+            merge_imported(&current, imported).expect("fits")
+        };
+
+        let (merged, summary) = import(loopback("x", "postgres", "p2"));
+        assert_eq!(merged.forwards, current.forwards, "kept, still switched on");
+        assert_eq!(summary.destinations_added, 1);
+        assert_eq!(
+            summary.forwards_skipped,
+            ["\"postgres\" (port 5432 is forward \"db\" via p1)"]
+        );
+
+        // Through the same server it is an update, whatever else changed.
+        let mut update = loopback("x", "postgres", "P1");
+        update.remote_port = 5433;
+        let (merged, summary) = import(update);
+        assert_eq!(summary.forwards_replaced, ["f1"]);
+        assert_eq!(merged.forwards[0].remote_port, 5433);
+
+        // Nothing routes either: only the same remote endpoint is the same
+        // forward.
+        let mut unrouted = current.clone();
+        unrouted.forwards = vec![existing_forward("f1", 5432)];
+        let import = |forward: PortForward| {
+            let imported = Portable {
+                destinations: Vec::new(),
+                forwards: vec![forward],
+            };
+            merge_imported(&unrouted, imported).expect("fits").1
+        };
+        assert_eq!(
+            import(existing_forward("x", 5432)).forwards_replaced,
+            ["f1"]
+        );
+        let mut elsewhere = existing_forward("x", 5432);
+        elsewhere.remote_port = 81;
+        assert_eq!(import(elsewhere).forwards_skipped.len(), 1);
+    }
+
+    /// An imported route can move a forward kept here to another destination,
+    /// as editing one by hand does; the notice names where it goes now.
+    #[test]
+    fn an_import_notice_names_the_destination_after_the_import() {
+        let mut current = client(1080, vec![existing_forward("f1", 5432)]);
+        current.destinations[0].routed_domains = vec!["*.internal".into()];
+        let mut narrower = existing_destination("p2");
+        narrower.routed_domains = vec!["other.internal".into()];
+        let mut elsewhere = existing_forward("x", 5432);
+        elsewhere.remote_host = "p2.localhost.flextunnel.internal".into();
+        let imported = Portable {
+            destinations: vec![narrower],
+            forwards: vec![elsewhere],
+        };
+        let (merged, summary) = merge_imported(&current, imported).expect("fits");
+        assert_eq!(merged.forwards, current.forwards);
+        let notice = &summary.forwards_skipped[0];
+        assert!(notice.contains("\"other.internal:80\" via p2"), "{notice}");
+    }
+
+    #[test]
+    fn an_import_notice_names_a_few_skipped_forwards() {
+        let summary = ImportSummary {
+            forwards_skipped: ["a", "b", "c", "d", "e"].map(String::from).to_vec(),
+            ..ImportSummary::default()
+        };
+        assert!(
+            summary.to_string().ends_with(
+                "5 skipped because the local port is already used here: a; b; c; and 2 more."
+            ),
+            "{summary}"
         );
     }
 
