@@ -452,7 +452,7 @@ others, and relay settings are endpoint-wide.
 
 **Idle.** A connection with no waiter and no lease for the client's idle
 timeout is closed, and the endpoint with it. While an embedding app reports
-background mode the timeout is 5s (`BACKGROUND_IDLE_TIMEOUT`) if it is longer
+background mode the timeout is 60s (`BACKGROUND_IDLE_TIMEOUT`) if it is longer
 otherwise, counted from the last use: an open connection is never quiet (iroh's
 pings every 5s, the relay's own about every 15s, a NAT probe every 20-26s), and
 on cellular each send keeps the radio up for some 10s more. A connection with a
@@ -620,7 +620,7 @@ catches accidental identity reuse.
 | `REBUILD_CLOSE_TIMEOUT` (client endpoint rebuild, old endpoint close) | 5s | `transport/endpoint.rs` |
 | `IDLE_CLOSE_TIMEOUT` (idle destination, endpoint close) | 5s | `proxy/destination.rs` |
 | `DEFAULT_IDLE_TIMEOUT` (unused connection kept) | 300s | `config.rs` |
-| `BACKGROUND_IDLE_TIMEOUT` (the same, app in the background) | 5s at most | `transport/mod.rs` |
+| `BACKGROUND_IDLE_TIMEOUT` (the same, app in the background) | 60s at most | `transport/mod.rs` |
 | `CONNECT_TIMEOUT` (client server connect) | 30s | `proxy/client.rs` |
 | `HANDSHAKE_TIMEOUT` | 10s | `proxy/client.rs`, `proxy/server.rs` |
 | `REQUEST_READ_TIMEOUT` / `REQUEST_HEAD_LIMIT` (status requests) | 5s / 64 KiB | `proxy/status_page.rs` |
