@@ -1434,6 +1434,11 @@ impl Destination {
             };
             tokio::select! {
                 _ = tokio::time::sleep_until(unused_since + idle_timeout) => {
+                    // The app may have come to the foreground, where a longer
+                    // timeout applies, just as this one ran out.
+                    if background.has_changed().unwrap_or(false) {
+                        continue;
+                    }
                     let went_idle = self.state.send_if_modified(|s| {
                         if !self.idle_due(s, idle_timeout, Instant::now()) {
                             return false;

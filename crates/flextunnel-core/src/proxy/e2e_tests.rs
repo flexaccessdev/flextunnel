@@ -589,6 +589,18 @@ async fn socks_echo(socks: SocketAddr, host: &str, port: u16) -> TcpStream {
     app
 }
 
+/// [`socks_echo`] to destination `m1`, whose first dial must succeed. A failed
+/// one is looked for while the request is held: a retry that connects clears
+/// it from the status, but not before a backoff many polls long.
+async fn socks_echo_on_first_dial(client: &TestClient, port: u16) -> TcpStream {
+    tokio::select! {
+        app = socks_echo(client.socks, "m1.localhost.flextunnel.internal", port) => app,
+        _ = wait_until("the request", || client.status("m1").failed_attempts > 0) => {
+            panic!("the first dial failed: {:?}", client.status("m1").last_error)
+        }
+    }
+}
+
 /// `GET path` on `http://flextunnel.internal` through the SOCKS5 proxy,
 /// returning the whole HTTP response.
 async fn status_get(socks: SocketAddr, path: &str) -> String {
@@ -1228,8 +1240,7 @@ async fn a_redial_after_idling_uses_the_known_paths() {
     .await;
 
     lookup.remove_endpoint_info(server_id);
-    let _app = socks_echo(client.socks, "m1.localhost.flextunnel.internal", echo_port).await;
-    assert_eq!(client.status("m1").failed_attempts, 0);
+    let _app = socks_echo_on_first_dial(&client, echo_port).await;
     assert_eq!(
         *client.starts.lock().unwrap(),
         [EndpointStart::Online, EndpointStart::Bound]
@@ -1271,11 +1282,10 @@ async fn a_redial_finds_a_server_that_moved_while_idle() {
     lookup.set_endpoint_info(server_addr2);
     spawn_server_params(server_ep2, base_params(server_id, bl_path.clone()));
 
-    let _app = socks_echo(client.socks, "m1.localhost.flextunnel.internal", echo_port).await;
+    let _app = socks_echo_on_first_dial(&client, echo_port).await;
     assert_eq!(
         *client.starts.lock().unwrap(),
-        [EndpointStart::Online, EndpointStart::Bound],
-        "reached by the attempt that dialed the old paths"
+        [EndpointStart::Online, EndpointStart::Bound]
     );
 
     let _ = std::fs::remove_file(bl_path);
