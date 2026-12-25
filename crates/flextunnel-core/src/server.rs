@@ -40,8 +40,8 @@ pub struct ServerOptions {
     /// it proves to every client. Clients pin its fingerprint.
     pub auth_key: crate::auth::ServerKey,
     /// The clients admitted: an authorized-clients list (an empty one admits
-    /// no one), or in quick mode the one client whose public key ID was
-    /// entered.
+    /// no one), an expiring-clients store, or in quick mode the one client
+    /// whose public key ID was entered.
     pub authorized_clients: crate::auth::AuthorizedClients,
     /// Fired on the first client connection (quick mode's idle-exit timer).
     pub first_client: Option<Arc<Notify>>,
@@ -67,22 +67,27 @@ pub struct ServerOptions {
     pub blocklist_file: PathBuf,
 }
 
-/// How much of the server's own EndpointId keys its lock file. 16 hex chars
-/// (64 bits) cannot collide by accident between distinct identities.
-const LOCK_KEY_LEN: usize = 16;
+/// How much of the server's own EndpointId names what belongs to one server
+/// identity. 16 hex chars (64 bits) cannot collide by accident between
+/// distinct identities.
+const INSTANCE_KEY_LEN: usize = 16;
 
-/// The per-identity server lock path
-/// (`~/.config/flextunnel/server-<id prefix>.lock`).
-///
-/// There is deliberately no temp-dir fallback: if the home dir is unavailable
-/// the server fails fast rather than silently narrowing the guarantee to a
-/// fallback lock that a second process could sidestep.
-fn server_lock_path(own_id: &EndpointId) -> Option<PathBuf> {
-    let key = &own_id.to_string()[..LOCK_KEY_LEN];
+/// What names the things one server identity has for itself on this machine:
+/// its lock file, and whatever a front-end serves beside it under the same
+/// lock (the CLI server's control socket).
+pub fn instance_key(own_id: &EndpointId) -> String {
+    own_id.to_string()[..INSTANCE_KEY_LEN].to_string()
+}
+
+/// A file of the server identity `own_id`,
+/// `~/.config/flextunnel/server-<instance key>.<extension>`; `None` when the
+/// home dir is unknown.
+pub fn instance_file(own_id: &EndpointId, extension: &str) -> Option<PathBuf> {
+    let key = instance_key(own_id);
     dirs::home_dir().map(|home| {
         home.join(".config")
             .join("flextunnel")
-            .join(format!("server-{key}.lock"))
+            .join(format!("server-{key}.{extension}"))
     })
 }
 
@@ -92,7 +97,10 @@ fn server_lock_path(own_id: &EndpointId) -> Option<PathBuf> {
 /// identity, and run side by side when they don't). Hold it for as long as the
 /// server runs.
 pub fn acquire_server_lock(own_id: &EndpointId) -> Result<InstanceLock> {
-    let path = server_lock_path(own_id).context(
+    // There is deliberately no temp-dir fallback: if the home dir is
+    // unavailable the server fails fast rather than silently narrowing the
+    // guarantee to a fallback lock that a second process could sidestep.
+    let path = instance_file(own_id, "lock").context(
         "Could not determine the home directory, so the single-instance lock \
          (~/.config/flextunnel/server-<id>.lock) cannot be enforced",
     )?;
@@ -165,6 +173,10 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         crate::auth::AuthorizedClients::One(client) => {
             log::info!("Quick mode: the one client admitted is {client}")
         }
+        crate::auth::AuthorizedClients::Expiring { .. } => log::info!(
+            "Client authorizations expire: each client is admitted until its own date, read \
+             from the expiring-clients store at every check"
+        ),
     }
     let fingerprint = auth_key.fingerprint();
 
@@ -544,13 +556,10 @@ mod tests {
     fn server_lock_is_keyed_by_identity() {
         let a = SecretKey::generate().public();
         let b = SecretKey::generate().public();
-        let path_a = server_lock_path(&a).unwrap();
-        assert_eq!(path_a, server_lock_path(&a).unwrap());
-        assert_ne!(path_a, server_lock_path(&b).unwrap());
+        let path_a = instance_file(&a, "lock").unwrap();
+        assert_eq!(path_a, instance_file(&a, "lock").unwrap());
+        assert_ne!(path_a, instance_file(&b, "lock").unwrap());
         let name = path_a.file_name().unwrap().to_str().unwrap();
-        assert_eq!(
-            name,
-            format!("server-{}.lock", &a.to_string()[..LOCK_KEY_LEN])
-        );
+        assert_eq!(name, format!("server-{}.lock", instance_key(&a)));
     }
 }

@@ -46,7 +46,7 @@ Core paths below are relative to `crates/flextunnel-core/src/`.
 | --- | --- |
 | `app.rs`, `config.rs` | Runtime options, TOML parsing, CLI/file/default merging and validation |
 | `server.rs` | Shared CLI/desktop server preparation, per-identity lock, endpoint binding and serving |
-| `auth.rs`, `secret.rs` | Flextunnel auth context, the two session proofs and identity-key commands; key parsing and the proof primitives come from `flexaccess-iroh` (which re-exports `flexaccess-keys`) |
+| `auth.rs`, `secret.rs` | Flextunnel auth context, the two session proofs, which clients a server admits (for good, or each until a date through the `ExpiringClients` hook) and identity-key commands; key parsing and the proof primitives come from `flexaccess-iroh` (which re-exports `flexaccess-keys`) |
 | `blocklist.rs`, `error.rs` | Persisted duplicate-id records and recoverable/permanent errors |
 | `transport/mod.rs` | Flextunnel ALPN, QUIC tuning and heartbeat timing |
 | `transport/endpoint.rs` | Server endpoint setup and rebuildable `ClientEndpoint`, using the shared endpoint builder; the direct paths kept off (`DirectPaths`) |
@@ -64,8 +64,10 @@ Core paths below are relative to `crates/flextunnel-core/src/`.
 | `proxy/reserved.rs`, `proxy/status_page.rs` | The reserved `flextunnel.internal` namespace; the server status page and shared HTTP plumbing |
 | `forwards.rs`, `proxy/forward.rs` | Forward definitions and loopback forward listeners |
 
-`crates/flextunnel-cli/src/` holds command dispatch, client supervision, IPC and
-the read-only terminal panel. `flextunnel-desktop` embeds core directly;
+`crates/flextunnel-cli/src/` holds command dispatch, client supervision, IPC,
+the read-only terminal panel, and the expiring-clients database, the server's
+control channel over it and the `server clients` commands that use that channel
+(`clients_db.rs`, `server_control.rs`, `server_clients.rs`). `flextunnel-desktop` embeds core directly;
 `flextunnel-ffi` exposes it to the iOS app.
 
 ## Connection lifecycle
@@ -108,7 +110,9 @@ the server proves its own first:
    `Hello { version, public_key, signature, client_instance_nonce, duplicate_server_observed }`;
 5. the server checks that `signature` verifies under `public_key` and that the
    key is one it admits — its public key ID is in the authorized-clients file,
-   or in quick mode is the one that was entered — and replies
+   or has a date still ahead in the expiring-clients database (see
+   [Clients that expire](#clients-that-expire)), or in quick mode is the one
+   that was entered — and replies
    `HelloResponse { version, accepted, reject_reason, server_instance_nonce }`.
 
 All four are length-prefixed JSON via `signaling::write_message` /
@@ -126,6 +130,90 @@ heartbeats, data streams) is the same in quick mode, whose two keys are made
 for the session and never stored. The response carries no routing: each side
 configures its own (see [Routing](#routing-client)). On rejection the server
 closes the connection gracefully (with a short drain) carrying the reason.
+
+#### Clients that expire
+
+A CLI server is in one of two modes, chosen by which of two settings it has;
+`config::resolve_server` refuses both together, wherever each was set, so
+that a client is never admitted for good by a file left behind in an expiring
+setup:
+
+- `authorized_clients_file`: the clients of the file, loaded at startup and
+  admitted until the file changes and the server restarts.
+- `expiring_clients_db`: every client is admitted until its own date. The
+  dates live in a SQLite database that the server process creates and opens,
+  and nothing else does. It creates one only where there is no file, or a
+  file with nothing in it; any other file has to be this database already
+  (its `application_id` and `user_version`, and its table), and one that is
+  another application's, another version's or damaged is refused by name and
+  left as it was. Each client's date is `NOT NULL`: this mode has no
+  client that never expires. A row is a public key ID, a date and an optional
+  name, nothing else. The name is one DNS label in lowercase, the rule a
+  destination's name follows, checked by the server and again by the table
+  itself (a `CHECK` constraint), so that a name in the file stays usable
+  wherever a later version puts it.
+
+`flextunnel server clients` (`add`, `renew`, `list`, `remove`) changes the
+clients by asking the running server, over a control channel that only a
+server in this mode serves (`flextunnel-cli/src/server_control.rs`): a Unix
+domain socket, `~/.config/flextunnel/server-<instance key>.sock`, or a Windows
+named pipe, `\\.\pipe\flextunnel-server-<instance key>-<user SID>`, open to
+the server's own user and to no one else, carrying JSON Lines like the
+client's control channel (the two share their transport, `local_socket.rs`).
+The instance key is the one in the name of the server's lock file, the start
+of its EndpointId, and a command names its server by that EndpointId
+(`--server`), so a command reaches the clients of the server it names or
+reaches nothing: it reads no config and opens no database. The server makes
+the dates, from its own clock: no date is set more than `MAX_AUTHORIZATION`
+(30 days) from now, asked for as a duration (`--for`) or as a date
+(`--until`), so that a mistyped one cannot authorize a client for long; the
+limit is fixed. It logs every client added, renewed and removed. `list` is
+asked for a page at a time (`--limit`, 100 unless told and 1000 at most, past
+the first `--offset`), of all the clients or of those that have expired or
+have not on the server's clock (`--expired`, `--not-expired`), and answered
+with the page and the count of the clients of that kind: the list has no size it stops at, so neither the server nor a
+command ever holds it whole, and a page always fits one line of the channel.
+A page and its count are read off an index in the list's order
+(`clients_expiry`), without a pass over the table or a sort: the listing
+shares the database connection with the server's checks of a client's date,
+which a long listing must not hold up. Reads are the common case here, and
+the index costs only the rare add, renew and remove. A page still holds the
+connection while it is read, for a time that grows with the list: about
+50 ms at 250,000 clients and 170 ms at a million, against the second a
+connected client's check is waited on and the ten of a handshake.
+A server
+with an authorized-clients file serves no such channel and starts as it
+always did.
+
+The core knows only a hook, `auth::ExpiringClients` (a client's public key ID
+→ the date its authorization ends, or none), behind
+`AuthorizedClients::Expiring`; the database and the channel are the CLI's
+(`flextunnel-cli/src/clients_db.rs`), so the desktop and mobile builds carry
+no SQLite. The desktop app's server has only the first mode.
+
+The server asks the store, never a copy of it:
+
+- **at the handshake**, so a client added or renewed is admitted at once. A
+  client that proved a key whose date has passed is told `client
+  authorization expired` in `reject_reason`; a key the store does not hold, or
+  one not proven, gets the same answer as on any server.
+- **while a client is connected**, at its date and every `EXPIRY_RECHECK`
+  (60 s) before then (`AuthorizedClients::until_expired`). When the date has
+  passed, or the client is gone from the store, the server closes the
+  connection with code 3; a renewal made before the date keeps it. A client
+  removed, or renewed to an earlier date than it connected under, is so
+  dropped within `EXPIRY_RECHECK` of the change rather than at once.
+
+A store that cannot be read admits nobody at the handshake, and leaves a
+connected client until the last date it gave. So does one that is slow to
+answer: the look made at a client's date, which is the one that sees a late
+renewal, is waited on for `EXPIRY_ANSWER_WAIT` (1 s) and no longer. Dates
+are compared with the server's own clock.
+
+Nothing about this is on the wire or in the client: any client connects to
+such a server as to any other. Dropped at its date, it reconnects, is
+refused with the reason — a permanent failure, which its status shows — and
+tries again at its retry time, so it comes back by itself once renewed.
 Nothing in the messages is secret, so they derive `Debug` plainly.
 
 The `*_instance_nonce` fields are random per-process ids (distinct from the iroh
@@ -254,7 +342,10 @@ The QUIC idle timeout is 180s and can close a silent connection sooner.
 
 Heartbeats refresh the server's duplicate-detection registry. A missing
 heartbeat or acknowledgement ends the connection; the client then follows its
-[connection policy](#connection-policy-client). Heartbeats and iroh's pings run
+[connection policy](#connection-policy-client). The server closes a connection
+whose heartbeat it lost (code 5), its control stream closed or silent for the
+window: the tunnel streams open on it would otherwise hold it open and go on
+relaying, off the registry and past an expiring client's date. Heartbeats and iroh's pings run
 only while a connection is up, so an idle destination sends nothing at all.
 
 ## Duplicate-id detection
@@ -297,7 +388,9 @@ relocating this guard rail would let it be bypassed. It is written atomically
 ## Concurrency model
 
 The server accepts up to 1024 concurrent QUIC connections and spawns a task
-per data stream. The authorized clients are loaded at startup.
+per data stream. The authorized clients are loaded at startup; the expiring
+clients are read from their database at every check (see
+[Clients that expire](#clients-that-expire)).
 
 The client runs its local listeners independently of its destinations, so they
 stay bound whatever any connection is doing. Each destination is managed by its
@@ -628,6 +721,9 @@ catches accidental identity reuse.
 | `TUNNEL_OPEN_TIMEOUT` | 30s | `proxy/client.rs` |
 | `CONNECT_TIMEOUT` (server dial) | 10s | `proxy/dial.rs` |
 | `MAX_CONCURRENT_CONNECTIONS` | 1024 | `proxy/server.rs` |
+| `EXPIRY_RECHECK` (a connected client's expiry, read again) | 60s | `proxy/server.rs` |
+| `EXPIRY_ANSWER_WAIT` (the store's answer, past a connected client's date) | 1s | `proxy/server.rs` |
+| `MAX_AUTHORIZATION` (an expiring client's date, from now) | 30 days at most | `config.rs` |
 | retry backoff | 1s → 60s + ≤500ms jitter | `proxy/client.rs` |
 | `REBUILD_ENDPOINT_ATTEMPTS` / `REBUILD_ENDPOINT_MIN_INTERVAL` (client endpoint rebuild) | After 3 failures, then ≥30 min apart | `proxy/client.rs` |
 | `MAX_ACTIVE_LOCAL_CONNS` / `MAX_HELD_CONNS` (per proxy listener) | 256 / 64 | `proxy/client.rs` |

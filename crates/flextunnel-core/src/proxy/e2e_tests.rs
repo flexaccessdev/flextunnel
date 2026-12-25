@@ -372,6 +372,11 @@ async fn send_hello(
 /// Open a tunnel stream to `127.0.0.1:port` through `conn` and assert the echo
 /// round-trip ("HELLO" greeting + our echoed bytes) completes.
 async fn assert_echo_roundtrip(conn: &Connection, port: u16) {
+    echo_stream(conn, port).await;
+}
+
+/// [`assert_echo_roundtrip`], handing back the tunnel stream it leaves open.
+async fn echo_stream(conn: &Connection, port: u16) -> (SendStream, RecvStream) {
     let (mut send, mut recv) = with_timeout(conn.open_bi()).await.unwrap();
     let target = Target::Ip(format!("127.0.0.1:{port}").parse().unwrap());
     signaling::write_request(&mut send, &StreamRequest::Connect(target))
@@ -387,6 +392,7 @@ async fn assert_echo_roundtrip(conn: &Connection, port: u16) {
     let mut buf = [0u8; 9]; // "HELLO" + "ping"
     with_timeout(recv.read_exact(&mut buf)).await.unwrap();
     assert_eq!(&buf, b"HELLOping");
+    (send, recv)
 }
 
 /// Every endpoint a client under test has built, in build order.
@@ -3196,4 +3202,248 @@ async fn window_follows_its_reader(
         .await
         .expect("timed out");
     sender.await.unwrap();
+}
+
+/// A server whose clients expire, on a loopback endpoint: its address, and
+/// the store its clients' dates are set in while it runs.
+async fn spawn_expiring_server(
+    tag: &str,
+) -> (
+    EndpointAddr,
+    Arc<crate::auth::testing::MemoryClients>,
+    Arc<ProxyServer>,
+) {
+    let (server_ep, server_addr) = server_endpoint(SecretKey::generate()).await;
+    let store = Arc::new(crate::auth::testing::MemoryClients::default());
+    let (routed_set, routed_cidrs) = loopback_cidr_set();
+    let server = spawn_server_handle(
+        server_ep,
+        ProxyServerParams {
+            authorized_clients: AuthorizedClients::expiring(store.clone()),
+            routed_set,
+            routed_cidrs,
+            ..base_params(server_addr.id, temp_blocklist(tag))
+        },
+    );
+    (server_addr, store, server)
+}
+
+/// A handshake from a fresh client endpoint, proving `key`.
+async fn handshake_from_new_endpoint(
+    server_addr: &EndpointAddr,
+    key: &ClientKey,
+) -> (Endpoint, Connection, SendStream, RecvStream, HelloResponse) {
+    let endpoint = loopback_endpoint(SecretKey::generate(), false).await;
+    let (conn, send, recv, resp) =
+        handshake_with_key(&endpoint, server_addr.clone(), key, 1, false).await;
+    (endpoint, conn, send, recv, resp)
+}
+
+/// A server whose clients expire serves a client until its date, tells an
+/// expired client that it expired, and tells a key it never had nothing more
+/// than any server tells a stranger. A renewal lets the expired one back in
+/// with nothing restarted.
+#[tokio::test]
+async fn an_expiring_server_admits_a_client_until_its_date() {
+    use crate::auth::testing::{in_ms, ms_ago};
+    let echo_port = spawn_echo().await;
+    let (server_addr, store, _server) = spawn_expiring_server("expiring-admits").await;
+    let (current, expired, stranger) = (
+        ClientKey::generate().unwrap(),
+        ClientKey::generate().unwrap(),
+        ClientKey::generate().unwrap(),
+    );
+    store.set(&current, in_ms(3_600_000));
+    store.set(&expired, ms_ago(1_000));
+
+    let (_ep, conn, _send, _recv, resp) = handshake_from_new_endpoint(&server_addr, &current).await;
+    assert!(resp.accepted, "refused: {:?}", resp.reject_reason);
+    assert_echo_roundtrip(&conn, echo_port).await;
+
+    let (_ep, _conn, _send, _recv, resp) =
+        handshake_from_new_endpoint(&server_addr, &expired).await;
+    assert!(!resp.accepted, "an expired client must be refused");
+    assert_eq!(
+        resp.reject_reason.as_deref(),
+        Some("client authorization expired")
+    );
+
+    let (_ep, _conn, _send, _recv, resp) =
+        handshake_from_new_endpoint(&server_addr, &stranger).await;
+    assert!(!resp.accepted, "an unknown key must be refused");
+    assert_eq!(
+        resp.reject_reason.as_deref(),
+        Some("public-key authentication failed")
+    );
+
+    store.set(&expired, in_ms(3_600_000));
+    let (_ep, conn, _send, _recv, resp) = handshake_from_new_endpoint(&server_addr, &expired).await;
+    assert!(resp.accepted, "refused: {:?}", resp.reject_reason);
+    assert_echo_roundtrip(&conn, echo_port).await;
+}
+
+/// That a key's authorization expired is said to its holder alone: a peer
+/// that presents an expired client's public key without proving it is told
+/// what any stranger is.
+#[tokio::test]
+async fn only_the_holder_of_an_expired_key_is_told_it_expired() {
+    let (server_addr, store, _server) = spawn_expiring_server("expiring-unproven").await;
+    let expired = ClientKey::generate().unwrap();
+    store.set(&expired, crate::auth::testing::ms_ago(1_000));
+
+    let endpoint = loopback_endpoint(SecretKey::generate(), false).await;
+    let conn = with_timeout(endpoint.connect(server_addr, ALPN))
+        .await
+        .unwrap();
+    let (send, recv) = open_auth_stream(&conn).await;
+    // The expired client's public key, under another key's proof.
+    let other = ClientKey::generate().unwrap();
+    let signature = crate::auth::sign_client_proof(&other, &conn).unwrap();
+    let hello = Hello::new(expired.public_str(), signature, 1);
+    let (_send, _recv, resp) = send_hello(send, recv, &hello).await;
+    assert!(!resp.accepted);
+    assert_eq!(
+        resp.reject_reason.as_deref(),
+        Some("public-key authentication failed")
+    );
+}
+
+/// Looking the client up is part of the handshake and under its deadline: a
+/// store that does not answer ends the handshake there, and with it the
+/// handler and the place it holds among the server's connections, rather
+/// than when the store answers at last.
+#[tokio::test]
+async fn a_client_lookup_that_does_not_answer_ends_the_handshake() {
+    let (server_addr, store, _server) = spawn_expiring_server("expiring-slow-lookup").await;
+    let key = ClientKey::generate().unwrap();
+    store.set(&key, crate::auth::testing::in_ms(3_600_000));
+    // Well past the handshake's 10 seconds, which are waited out for real:
+    // an endpoint's own tasks keep a paused clock from running ahead. (The
+    // lookup itself is on a thread the runtime waits for at the test's end.)
+    store.set_delay(Duration::from_secs(16));
+
+    let endpoint = loopback_endpoint(SecretKey::generate(), false).await;
+    let conn = with_timeout(endpoint.connect(server_addr, ALPN))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let (mut send, _recv) = open_auth_stream(&conn).await;
+    let signature = crate::auth::sign_client_proof(&key, &conn).unwrap();
+    let hello = Hello::new(key.public_str(), signature, 1);
+    signaling::write_message(&mut send, &signaling::encode_hello(&hello).unwrap())
+        .await
+        .unwrap();
+    send.flush().await.unwrap();
+
+    let closed = tokio::time::timeout(Duration::from_secs(14), conn.closed())
+        .await
+        .expect("the server must give the handshake up at its deadline");
+    let iroh::endpoint::ConnectionError::ApplicationClosed(close) = &closed else {
+        panic!("the server must close the connection itself: {closed}");
+    };
+    assert_eq!(close.error_code, 1u32.into());
+    assert_eq!(&close.reason[..], b"handshake timed out");
+    assert!(
+        started.elapsed() >= Duration::from_secs(9),
+        "closed before the deadline: {:?}",
+        started.elapsed()
+    );
+}
+
+/// A client that is connected when its authorization expires is
+/// disconnected then, with the close code for it, and refused when it comes
+/// back.
+#[tokio::test]
+async fn a_connected_client_is_disconnected_when_its_authorization_expires() {
+    let echo_port = spawn_echo().await;
+    let (server_addr, store, server) = spawn_expiring_server("expiring-live").await;
+    let key = ClientKey::generate().unwrap();
+    store.set(&key, crate::auth::testing::in_ms(1_500));
+
+    let connected = Instant::now();
+    let (_ep, conn, _send, _recv, resp) = handshake_from_new_endpoint(&server_addr, &key).await;
+    assert!(resp.accepted, "refused: {:?}", resp.reject_reason);
+    assert_echo_roundtrip(&conn, echo_port).await;
+
+    let closed = with_timeout(conn.closed()).await;
+    let iroh::endpoint::ConnectionError::ApplicationClosed(close) = &closed else {
+        panic!("the server must close the connection itself: {closed}");
+    };
+    assert_eq!(close.error_code, 3u32.into());
+    assert_eq!(&close.reason[..], b"authorization expired");
+    assert!(
+        connected.elapsed() >= Duration::from_millis(1_200),
+        "closed before the date: {:?}",
+        connected.elapsed()
+    );
+    wait_until("the server to see the connection gone", || {
+        server.connected_client_keys().is_empty()
+    })
+    .await;
+
+    let (_ep, _conn, _send, _recv, resp) = handshake_from_new_endpoint(&server_addr, &key).await;
+    assert_eq!(
+        resp.reject_reason.as_deref(),
+        Some("client authorization expired")
+    );
+}
+
+/// A renewal made while a client is connected keeps it connected past the
+/// date it was admitted until.
+#[tokio::test]
+async fn a_renewal_keeps_a_connected_client_connected() {
+    let echo_port = spawn_echo().await;
+    let (server_addr, store, server) = spawn_expiring_server("expiring-renewed").await;
+    let key = ClientKey::generate().unwrap();
+    store.set(&key, crate::auth::testing::in_ms(1_000));
+
+    let (_ep, conn, _send, _recv, resp) = handshake_from_new_endpoint(&server_addr, &key).await;
+    assert!(resp.accepted, "refused: {:?}", resp.reject_reason);
+    store.set(&key, crate::auth::testing::in_ms(3_600_000));
+
+    // Well past the first date.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(
+        conn.close_reason().is_none(),
+        "the renewed client was disconnected: {:?}",
+        conn.close_reason()
+    );
+    assert_eq!(server.connected_client_keys().len(), 1);
+    assert_echo_roundtrip(&conn, echo_port).await;
+}
+
+/// A connection is over when its heartbeat is: the server closes it, so that
+/// a tunnel stream opened earlier does not go on relaying with nothing left
+/// to end it at the client's date.
+#[tokio::test]
+async fn a_connection_that_loses_its_heartbeat_is_closed() {
+    let echo_port = spawn_echo().await;
+    let (server_addr, store, server) = spawn_expiring_server("expiring-no-heartbeat").await;
+    let key = ClientKey::generate().unwrap();
+    store.set(&key, crate::auth::testing::in_ms(1_500));
+
+    let (_ep, conn, mut control, _control_recv, resp) =
+        handshake_from_new_endpoint(&server_addr, &key).await;
+    assert!(resp.accepted, "refused: {:?}", resp.reject_reason);
+    let (mut send, mut recv) = echo_stream(&conn, echo_port).await;
+
+    // The client ends its control stream and keeps the tunnel stream.
+    control.finish().unwrap();
+
+    let closed = with_timeout(conn.closed()).await;
+    let iroh::endpoint::ConnectionError::ApplicationClosed(close) = &closed else {
+        panic!("the server must close the connection itself: {closed}");
+    };
+    assert_eq!(close.error_code, 5u32.into());
+    assert_eq!(&close.reason[..], b"heartbeat lost");
+    wait_until("the server to see the connection gone", || {
+        server.connected_client_keys().is_empty()
+    })
+    .await;
+
+    // Nothing more comes through the tunnel stream, at the date or after.
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    let _ = send.write_all(b"ping").await;
+    let mut buf = [0u8; 4];
+    assert!(with_timeout(recv.read_exact(&mut buf)).await.is_err());
 }

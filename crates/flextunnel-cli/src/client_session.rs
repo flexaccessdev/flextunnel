@@ -239,7 +239,7 @@ async fn build_session(
 enum IpcSink {
     /// A control socket others attach to; a detaching panel never stops the
     /// tunnel, and the guard removes the socket on teardown.
-    Socket(ipc::IpcServerGuard),
+    Socket(crate::local_socket::ListenerGuard),
     /// The self-contained quick panel; when it quits (its sender drops, closing
     /// the channel) the tunnel disconnects, and the task is joined on teardown
     /// so the terminal is always restored.
