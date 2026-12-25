@@ -466,10 +466,10 @@ jobs:
         working-directory: artifacts
         run: |
           for f in flextunnel-linux-amd64 flextunnel-linux-arm64 flextunnel-macos-arm64; do
-            gzip -9 "$f"
+            gzip "$f"
           done
           if [ -f flextunnel-windows-amd64.exe ]; then
-            zip -9 -m flextunnel-windows-amd64.zip flextunnel-windows-amd64.exe
+            zip -m flextunnel-windows-amd64.zip flextunnel-windows-amd64.exe
           fi
 
       - name: List artifacts
