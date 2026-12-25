@@ -35,6 +35,7 @@ use iroh::endpoint::Connection;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::sync::Semaphore;
 
 pub use flexaccess_iroh::auth::{AuthError, ClientKey, ServerKey};
 pub use flexaccess_iroh::flexaccess_keys::{AuthorizedClient, Fingerprint, PublicKeyId};
@@ -50,9 +51,19 @@ const AUTH_CONTEXT: &[u8] = b"flextunnel-auth-v1";
 /// there takes effect with no restart.
 pub trait ExpiringClients: Send + Sync + std::fmt::Debug {
     /// When the authorization of the client `id` names ends, or `None` for a
-    /// client the store does not hold. Called on a blocking thread.
+    /// client the store does not hold. Called on a blocking thread, by no
+    /// more than [`MAX_STORE_LOOKUPS`] of them at once.
     fn expires_at(&self, id: &PublicKeyId) -> Result<Option<SystemTime>>;
 }
+
+/// How many lookups an expiring-clients store is asked at once. A lookup
+/// takes the store a moment, so these are never all in use while it answers;
+/// while it does not, they are all that is left with it. A lookup that its
+/// asker gave up on (a handshake past its deadline, a connection closed) is
+/// still the store's to finish, on a thread of the pool that name resolution
+/// shares: without a limit, what a stuck store has outstanding would grow
+/// with every connection that came and went meanwhile.
+pub const MAX_STORE_LOOKUPS: usize = 16;
 
 /// The clients a server admits. flexaccess-keys has a type of the same name
 /// for the list alone, held here by path as [`Self::List`]. A server is in
@@ -66,8 +77,13 @@ pub enum AuthorizedClients {
     /// the session.
     One(AuthorizedClient),
     /// The clients of an expiring-clients store, each admitted until its own
-    /// date.
-    Expiring(Arc<dyn ExpiringClients>),
+    /// date. Made by [`Self::expiring`].
+    Expiring {
+        store: Arc<dyn ExpiringClients>,
+        /// The lookups the store may be asked at once
+        /// ([`MAX_STORE_LOOKUPS`]).
+        lookups: Arc<Semaphore>,
+    },
 }
 
 /// What a server makes of a client's key.
@@ -83,6 +99,14 @@ pub enum Admission {
 }
 
 impl AuthorizedClients {
+    /// The clients of the expiring-clients store `store`.
+    pub fn expiring(store: Arc<dyn ExpiringClients>) -> Self {
+        Self::Expiring {
+            store,
+            lookups: Arc::new(Semaphore::new(MAX_STORE_LOOKUPS)),
+        }
+    }
+
     /// Whether `public` is a key this server admits right now. That its
     /// holder is on the connection is [`verify_client_proof`]'s to say.
     ///
@@ -95,15 +119,19 @@ impl AuthorizedClients {
         match self {
             Self::List(clients) => listed(clients.contains(public)),
             Self::One(client) => listed(client.id().matches(public)),
-            Self::Expiring(store) => match expires_at(store, public.id()).await {
-                Ok(None) => Admission::Unknown,
-                Ok(Some(at)) if at <= SystemTime::now() => Admission::Expired { at },
-                Ok(Some(until)) => Admission::Admitted { until: Some(until) },
-                Err(e) => {
-                    log::error!("Could not read the expiring clients, so none is admitted: {e:#}");
-                    Admission::Unknown
+            Self::Expiring { store, lookups } => {
+                match expires_at(store, lookups, public.id()).await {
+                    Ok(None) => Admission::Unknown,
+                    Ok(Some(at)) if at <= SystemTime::now() => Admission::Expired { at },
+                    Ok(Some(until)) => Admission::Admitted { until: Some(until) },
+                    Err(e) => {
+                        log::error!(
+                            "Could not read the expiring clients, so none is admitted: {e:#}"
+                        );
+                        Admission::Unknown
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -126,7 +154,7 @@ impl AuthorizedClients {
         recheck: Duration,
         answer_wait: Duration,
     ) -> Admission {
-        let (Self::Expiring(store), Some(mut until)) = (self, until) else {
+        let (Self::Expiring { store, lookups }, Some(mut until)) = (self, until) else {
             return std::future::pending().await;
         };
         let id = public.id();
@@ -137,7 +165,8 @@ impl AuthorizedClients {
         };
         loop {
             tokio::time::sleep(left(until).min(recheck)).await;
-            let answer = tokio::time::timeout(left(until) + answer_wait, expires_at(store, id))
+            let lookup = expires_at(store, lookups, id);
+            let answer = tokio::time::timeout(left(until) + answer_wait, lookup)
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer by the client's date")));
             match answer {
@@ -156,14 +185,24 @@ impl AuthorizedClients {
 
 /// Ask `store` for a client's date, off the async threads: a store is a file
 /// or a database, and may wait on another process that is writing it.
+///
+/// One of `lookups` is held from before the store is asked until it has
+/// answered, whether or not the answer is still waited for. A caller that
+/// gives up while waiting for one leaves nothing behind.
 async fn expires_at(
     store: &Arc<dyn ExpiringClients>,
+    lookups: &Arc<Semaphore>,
     id: PublicKeyId,
 ) -> Result<Option<SystemTime>> {
+    let lookup = lookups.clone().acquire_owned().await;
+    let lookup = lookup.context("The expiring-clients lookups are closed")?;
     let store = store.clone();
-    tokio::task::spawn_blocking(move || store.expires_at(&id))
-        .await
-        .context("The expiring-clients lookup did not finish")?
+    tokio::task::spawn_blocking(move || {
+        let _lookup = lookup;
+        store.expires_at(&id)
+    })
+    .await
+    .context("The expiring-clients lookup did not finish")?
 }
 
 /// The server's proof for `conn`, sent with its public key before anything
@@ -286,13 +325,14 @@ pub(crate) mod testing {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Debug, Default)]
     pub(crate) struct MemoryClients {
         dates: Mutex<HashMap<PublicKeyId, SystemTime>>,
         unreadable: AtomicBool,
         delay: Mutex<Duration>,
+        asked: AtomicUsize,
     }
 
     impl MemoryClients {
@@ -311,6 +351,11 @@ pub(crate) mod testing {
             self.unreadable.store(unreadable, Ordering::Relaxed);
         }
 
+        /// How many lookups the store has been asked for.
+        pub(crate) fn asked(&self) -> usize {
+            self.asked.load(Ordering::Relaxed)
+        }
+
         /// Make every lookup take `delay` to answer from here on.
         pub(crate) fn set_delay(&self, delay: Duration) {
             *self.delay.lock().unwrap() = delay;
@@ -319,6 +364,7 @@ pub(crate) mod testing {
 
     impl ExpiringClients for MemoryClients {
         fn expires_at(&self, id: &PublicKeyId) -> Result<Option<SystemTime>> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
             let delay = *self.delay.lock().unwrap();
             std::thread::sleep(delay);
             anyhow::ensure!(
@@ -533,7 +579,7 @@ mod tests {
         let (until, at) = (in_ms(60_000), ms_ago(60_000));
         store.set(&current, until);
         store.set(&expired, at);
-        let clients = AuthorizedClients::Expiring(store.clone());
+        let clients = AuthorizedClients::expiring(store.clone());
 
         assert_eq!(
             clients.admission(&current.public_key()).await,
@@ -597,7 +643,7 @@ mod tests {
         let store = Arc::new(MemoryClients::default());
         let until = in_ms(300);
         store.set(&key, until);
-        let clients = AuthorizedClients::Expiring(store);
+        let clients = AuthorizedClients::expiring(store);
 
         let (ended, took) = expiry_of(&clients, &key, until, LONG).await;
         assert_eq!(ended, Admission::Expired { at: until });
@@ -610,7 +656,7 @@ mod tests {
         let store = Arc::new(MemoryClients::default());
         let (until, renewed) = (in_ms(200), in_ms(700));
         store.set(&key, until);
-        let clients = AuthorizedClients::Expiring(store.clone());
+        let clients = AuthorizedClients::expiring(store.clone());
 
         // Renewed before the first date: the wait runs on to the second.
         store.set(&key, renewed);
@@ -628,7 +674,7 @@ mod tests {
         let store = Arc::new(MemoryClients::default());
         let until = SystemTime::now() + LONG;
         store.set(&key, until);
-        let clients = AuthorizedClients::Expiring(store.clone());
+        let clients = AuthorizedClients::expiring(store.clone());
 
         store.remove(&key);
         let (ended, took) = expiry_of(&clients, &key, until, recheck).await;
@@ -652,7 +698,7 @@ mod tests {
         let until = in_ms(400);
         store.set(&key, until);
         store.set_unreadable(true);
-        let clients = AuthorizedClients::Expiring(store);
+        let clients = AuthorizedClients::expiring(store);
 
         let (ended, took) = expiry_of(&clients, &key, until, Duration::from_millis(50)).await;
         assert_eq!(ended, Admission::Expired { at: until });
@@ -669,7 +715,7 @@ mod tests {
         let until = in_ms(300);
         store.set(&key, until);
         store.set_delay(Duration::from_millis(1_500));
-        let clients = AuthorizedClients::Expiring(store.clone());
+        let clients = AuthorizedClients::expiring(store.clone());
 
         let (ended, took) = expiry_of(&clients, &key, until, Duration::from_millis(1_000)).await;
         assert_eq!(ended, Admission::Expired { at: until });
@@ -684,6 +730,47 @@ mod tests {
         let (ended, took) = expiry_of(&clients, &key, until, Duration::from_millis(1_000)).await;
         assert_eq!(ended, Admission::Expired { at: renewed });
         assert!(took >= Duration::from_millis(550), "ended early: {took:?}");
+    }
+
+    /// A lookup that is given up on — its handshake timed out, its connection
+    /// closed — is still the store's to finish. So a store is asked only so
+    /// many at once, and those that would be next are given up with nothing
+    /// left behind: what a store that does not answer has outstanding does
+    /// not grow with the connections that come and go meanwhile.
+    #[tokio::test]
+    async fn a_store_is_asked_only_so_many_lookups_at_once() {
+        const GIVEN_UP: usize = 100;
+        let key = ClientKey::generate().unwrap();
+        let store = Arc::new(MemoryClients::default());
+        store.set(&key, in_ms(3_600_000));
+        store.set_delay(Duration::from_millis(500));
+        let clients = AuthorizedClients::expiring(store.clone());
+
+        let mut lookups = tokio::task::JoinSet::new();
+        for _ in 0..GIVEN_UP {
+            let (clients, public) = (clients.clone(), key.public_key());
+            lookups.spawn(async move {
+                tokio::time::timeout(Duration::from_millis(100), clients.admission(&public)).await
+            });
+        }
+        while let Some(given_up) = lookups.join_next().await {
+            assert!(given_up.unwrap().is_err(), "no lookup answers this soon");
+        }
+        // Every one was given up, and only the first few ever reached the
+        // store.
+        assert_eq!(store.asked(), MAX_STORE_LOOKUPS);
+
+        // Once those are done, the store is asked again as ever.
+        store.set_delay(Duration::ZERO);
+        let admitted =
+            tokio::time::timeout(Duration::from_secs(5), clients.admission(&key.public_key()))
+                .await
+                .expect("the store is asked again once it answers");
+        assert!(
+            matches!(admitted, Admission::Admitted { .. }),
+            "{admitted:?}"
+        );
+        assert_eq!(store.asked(), MAX_STORE_LOOKUPS + 1);
     }
 
     /// A client whose authorization does not expire is never waited out, in

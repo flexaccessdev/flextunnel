@@ -3219,7 +3219,7 @@ async fn spawn_expiring_server(
     let server = spawn_server_handle(
         server_ep,
         ProxyServerParams {
-            authorized_clients: AuthorizedClients::Expiring(store.clone()),
+            authorized_clients: AuthorizedClients::expiring(store.clone()),
             routed_set,
             routed_cidrs,
             ..base_params(server_addr.id, temp_blocklist(tag))

@@ -173,7 +173,7 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         crate::auth::AuthorizedClients::One(client) => {
             log::info!("Quick mode: the one client admitted is {client}")
         }
-        crate::auth::AuthorizedClients::Expiring(_) => log::info!(
+        crate::auth::AuthorizedClients::Expiring { .. } => log::info!(
             "Client authorizations expire: each client is admitted until its own date, read \
              from the expiring-clients store at every check"
         ),

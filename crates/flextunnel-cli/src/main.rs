@@ -754,7 +754,7 @@ fn expiring_clients(
              renewed (flextunnel server clients add <PUBLIC_KEY_ID> --for 30d --server {own_id})."
         );
     }
-    Ok((auth::AuthorizedClients::Expiring(db), control))
+    Ok((auth::AuthorizedClients::expiring(db), control))
 }
 
 /// Load a regular server's authentication key from its key file — the only
