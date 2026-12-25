@@ -38,6 +38,12 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The table's own check of a name repeats [`client_name`]'s rule, so that
 /// the file holds no other kind of name however a row got into it.
+///
+/// `clients_expiry` is the list's order, and holds all a list shows: a page
+/// is read off it, and the clients of a kind counted in it, with no pass
+/// over the table and no sort. The connection that lists is the one that
+/// answers the server's checks of a client's date, so a list must not hold
+/// it long, however many clients there are.
 const SCHEMA: &str = "
     CREATE TABLE clients (
         public_key_id TEXT PRIMARY KEY NOT NULL,
@@ -53,7 +59,17 @@ const SCHEMA: &str = "
         expires_at    INTEGER NOT NULL
     ) STRICT;
     CREATE UNIQUE INDEX clients_name ON clients (name) WHERE name <> '';
+    CREATE INDEX clients_expiry ON clients (expires_at, name, public_key_id);
 ";
+
+/// A page of the clients whose date is from `?1` to `?2`: `?3` of them past
+/// the first `?4`, in the list's order.
+const PAGE_SQL: &str = "SELECT public_key_id, name, expires_at FROM clients \
+                        WHERE expires_at BETWEEN ?1 AND ?2 \
+                        ORDER BY expires_at, name, public_key_id LIMIT ?3 OFFSET ?4";
+
+/// How many clients have a date from `?1` to `?2`.
+const PAGE_COUNT_SQL: &str = "SELECT count(*) FROM clients WHERE expires_at BETWEEN ?1 AND ?2";
 
 /// An open expiring-clients database.
 #[derive(Debug)]
@@ -124,20 +140,12 @@ impl ClientsDb {
             Show::NotExpired => (now.saturating_add(1), i64::MAX),
         };
         let conn = self.conn.lock().expect("clients db lock");
-        let total: i64 = conn.query_row(
-            "SELECT count(*) FROM clients WHERE expires_at BETWEEN ?1 AND ?2",
-            params![from, to],
-            |r| r.get(0),
-        )?;
+        let total: i64 = conn.query_row(PAGE_COUNT_SQL, params![from, to], |r| r.get(0))?;
         // Past what SQLite counts to, an offset is past every client.
         let Ok(offset) = i64::try_from(offset) else {
             return Ok((Vec::new(), total as u64));
         };
-        let mut statement = conn.prepare(
-            "SELECT public_key_id, name, expires_at FROM clients \
-             WHERE expires_at BETWEEN ?1 AND ?2 \
-             ORDER BY expires_at, name, public_key_id LIMIT ?3 OFFSET ?4",
-        )?;
+        let mut statement = conn.prepare(PAGE_SQL)?;
         let clients = statement
             .query_map(params![from, to, limit, offset], client_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -261,7 +269,11 @@ fn check(conn: &Connection, path: &Path) -> Result<()> {
             path.display()
         );
     }
-    for (kind, name) in [("table", "clients"), ("index", "clients_name")] {
+    for (kind, name) in [
+        ("table", "clients"),
+        ("index", "clients_name"),
+        ("index", "clients_expiry"),
+    ] {
         let there: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
@@ -458,6 +470,33 @@ mod tests {
             assert_eq!(all(past, 3), (vec![], 7));
         }
         assert_eq!(all(0, u32::MAX), (clients, 7));
+    }
+
+    /// A page and its count are read off the index that is the list's order:
+    /// no pass over the table and no sort, which on a long list would hold
+    /// the connection that also answers the server's checks.
+    #[test]
+    fn a_page_is_read_off_the_lists_index() {
+        let (dir, db) = db();
+        drop(db);
+        let conn = Connection::open(dir.path().join("clients.db")).unwrap();
+        let plan = |sql: &str, bound: usize| -> String {
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let bound = vec![0i64; bound];
+            let steps = statement
+                .query_map(rusqlite::params_from_iter(bound), |r| r.get::<_, String>(3))
+                .unwrap();
+            steps.map(Result::unwrap).collect::<Vec<_>>().join("; ")
+        };
+        for (sql, bound) in [(PAGE_SQL, 4), (PAGE_COUNT_SQL, 2)] {
+            let plan = plan(sql, bound);
+            assert!(
+                plan.contains("USING COVERING INDEX clients_expiry"),
+                "{sql}: {plan}"
+            );
+            assert!(!plan.contains("SCAN"), "{sql}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+        }
     }
 
     /// The expired and those not expired are the two halves of the list, at
@@ -801,6 +840,7 @@ mod tests {
         for (name, damage) in [
             ("no-table.db", "DROP TABLE clients"),
             ("no-index.db", "DROP INDEX clients_name"),
+            ("no-order.db", "DROP INDEX clients_expiry"),
         ] {
             let path = dir.path().join(name);
             let db = ClientsDb::open(&path).unwrap();

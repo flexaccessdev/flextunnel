@@ -173,6 +173,11 @@ the first `--offset`), of all the clients or of those that have expired or
 have not on the server's clock (`--expired`, `--not-expired`), and answered
 with the page and the count of the clients of that kind: the list has no size it stops at, so neither the server nor a
 command ever holds it whole, and a page always fits one line of the channel.
+A page and its count are read off an index in the list's order
+(`clients_expiry`), without a pass over the table or a sort: the listing
+shares the database connection with the server's checks of a client's date,
+which a long listing must not hold up. Reads are the common case here, and
+the index costs only the rare add, renew and remove.
 A server
 with an authorized-clients file serves no such channel and starts as it
 always did.
