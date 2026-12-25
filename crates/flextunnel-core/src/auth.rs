@@ -324,8 +324,8 @@ pub fn parse_authorized_client(entry: &str) -> Result<AuthorizedClient> {
 pub(crate) mod testing {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
 
     #[derive(Debug, Default)]
     pub(crate) struct MemoryClients {
@@ -333,6 +333,19 @@ pub(crate) mod testing {
         unreadable: AtomicBool,
         delay: Mutex<Duration>,
         asked: AtomicUsize,
+        held: Mutex<bool>,
+        released: Condvar,
+    }
+
+    /// While this lives, the store it is of answers no lookup: see
+    /// [`MemoryClients::hold`].
+    pub(crate) struct Held(Arc<MemoryClients>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            *self.0.held.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            self.0.released.notify_all();
+        }
     }
 
     impl MemoryClients {
@@ -351,6 +364,14 @@ pub(crate) mod testing {
             self.unreadable.store(unreadable, Ordering::Relaxed);
         }
 
+        /// Keep every lookup from answering, those under way and those to
+        /// come, until what this returns is dropped: a store that does not
+        /// answer, for as long as a test says and no longer than the test.
+        pub(crate) fn hold(self: &Arc<Self>) -> Held {
+            *self.held.lock().unwrap() = true;
+            Held(self.clone())
+        }
+
         /// How many lookups the store has been asked for.
         pub(crate) fn asked(&self) -> usize {
             self.asked.load(Ordering::Relaxed)
@@ -365,6 +386,11 @@ pub(crate) mod testing {
     impl ExpiringClients for MemoryClients {
         fn expires_at(&self, id: &PublicKeyId) -> Result<Option<SystemTime>> {
             self.asked.fetch_add(1, Ordering::Relaxed);
+            let mut held = self.held.lock().unwrap();
+            while *held {
+                held = self.released.wait(held).unwrap();
+            }
+            drop(held);
             let delay = *self.delay.lock().unwrap();
             std::thread::sleep(delay);
             anyhow::ensure!(
@@ -739,33 +765,55 @@ mod tests {
     /// not grow with the connections that come and go meanwhile.
     #[tokio::test]
     async fn a_store_is_asked_only_so_many_lookups_at_once() {
-        const GIVEN_UP: usize = 100;
+        const ASKERS: usize = 100;
         let key = ClientKey::generate().unwrap();
         let store = Arc::new(MemoryClients::default());
         store.set(&key, in_ms(3_600_000));
-        store.set_delay(Duration::from_millis(500));
         let clients = AuthorizedClients::expiring(store.clone());
 
-        let mut lookups = tokio::task::JoinSet::new();
-        for _ in 0..GIVEN_UP {
+        // A store that answers nothing until it is let go: no step below
+        // goes by how long a lookup or a thread takes.
+        let held = store.hold();
+        let mut askers = tokio::task::JoinSet::new();
+        for _ in 0..ASKERS {
             let (clients, public) = (clients.clone(), key.public_key());
-            lookups.spawn(async move {
-                tokio::time::timeout(Duration::from_millis(100), clients.admission(&public)).await
-            });
+            askers.spawn(async move { clients.admission(&public).await });
         }
-        while let Some(given_up) = lookups.join_next().await {
-            assert!(given_up.unwrap().is_err(), "no lookup answers this soon");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while store.asked() < MAX_STORE_LOOKUPS {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the store was asked {} lookups",
+                store.asked()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // Every one was given up, and only the first few ever reached the
-        // store.
+        // The rest wait their turn, and the store has none of them however
+        // long they do. (This wait is only the time a server with no limit
+        // would take to ask the store for them too.)
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(store.asked(), MAX_STORE_LOOKUPS);
 
-        // Once those are done, the store is asked again as ever.
-        store.set_delay(Duration::ZERO);
-        let admitted =
-            tokio::time::timeout(Duration::from_secs(5), clients.admission(&key.public_key()))
-                .await
-                .expect("the store is asked again once it answers");
+        // Every asker gives up: those the store has are still its to
+        // finish, and the others leave nothing behind.
+        askers.shutdown().await;
+        assert_eq!(store.asked(), MAX_STORE_LOOKUPS);
+
+        // One more waits for the store to be done with what it was left.
+        let public = key.public_key();
+        let mut next = std::pin::pin!(clients.admission(&public));
+        let waited = tokio::time::timeout(Duration::from_millis(100), &mut next).await;
+        assert!(
+            waited.is_err(),
+            "the store still has all it is asked at once"
+        );
+        assert_eq!(store.asked(), MAX_STORE_LOOKUPS);
+
+        // Let go, the store finishes them and is asked again as ever.
+        drop(held);
+        let admitted = tokio::time::timeout(Duration::from_secs(30), next)
+            .await
+            .expect("the store is asked again once it answers");
         assert!(
             matches!(admitted, Admission::Admitted { .. }),
             "{admitted:?}"
