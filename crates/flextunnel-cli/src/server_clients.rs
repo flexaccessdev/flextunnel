@@ -8,8 +8,8 @@
 //! the 30-day limit and answers, and this prints the answer.
 
 use crate::server_control::{
-    self, Client, DAY, Expiry as Asked, HOUR, MINUTE, Request, Response, WEEK, client_name, span,
-    timestamp, whole_seconds,
+    self, Client, DAY, Expiry as Asked, HOUR, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, MINUTE, Request,
+    Response, WEEK, client_name, span, timestamp, whole_seconds,
 };
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
@@ -59,10 +59,24 @@ pub enum ClientsAction {
         #[command(flatten)]
         server: Server,
     },
-    /// List the clients with when each expires, the soonest first.
+    /// List the clients with when each expires, the soonest first: a page
+    /// of them, 100 unless --limit says otherwise, and the following pages
+    /// with --offset.
     #[command(arg_required_else_help = true)]
     List {
-        /// Print the list as JSON.
+        /// How many clients to list, 1000 at most.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = LIST_LIMIT_DEFAULT,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(LIST_LIMIT_MAX))
+        )]
+        limit: u32,
+        /// How many clients to pass over first: those of the pages before.
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        offset: u64,
+        /// Print the page as JSON: the clients, with the offset they start
+        /// at and how many the server has in all.
         #[arg(long)]
         json: bool,
         #[command(flatten)]
@@ -186,7 +200,12 @@ impl ClientsAction {
                 let expiry = expiry.asked()?;
                 (server.server, Request::Renew { client, expiry }, false)
             }
-            ClientsAction::List { json, server } => (server.server, Request::List, json),
+            ClientsAction::List {
+                limit,
+                offset,
+                json,
+                server,
+            } => (server.server, Request::List { offset, limit }, json),
             ClientsAction::Remove { client, server } => {
                 (server.server, Request::Remove { client }, false)
             }
@@ -202,12 +221,18 @@ pub fn run(action: ClientsAction) -> Result<()> {
         .build()?;
     let response = runtime.block_on(server_control::request(&server, &request))?;
     let now = whole_seconds(SystemTime::now());
-    print!("{}", report(response, json, now)?);
+    print!("{}", report(&request, response, json, now)?);
     Ok(())
 }
 
-/// The server's answer as the command prints it.
-fn report(response: Response, json: bool, now: SystemTime) -> Result<String> {
+/// The server's answer to `request` as the command prints it.
+fn report(request: &Request, response: Response, json: bool, now: SystemTime) -> Result<String> {
+    // Where the page asked for starts; a list is the one answer that needs
+    // its question to be read.
+    let offset = match request {
+        Request::List { offset, .. } => *offset,
+        _ => 0,
+    };
     Ok(match response {
         Response::Added { client } => format!(
             "Authorized {} until {}.\n",
@@ -220,12 +245,16 @@ fn report(response: Response, json: bool, now: SystemTime) -> Result<String> {
             dated(before.expires_at, now),
             dated(after.expires_at, now)
         ),
-        Response::Clients { clients } => match json {
-            true => format!(
-                "{}\n",
-                serde_json::to_string_pretty(&as_json(&clients, now))?
-            ),
-            false => as_table(&clients, now),
+        Response::Clients { clients, total } => match json {
+            true => {
+                let page = serde_json::json!({
+                    "total": total,
+                    "offset": offset,
+                    "clients": as_json(&clients, now),
+                });
+                format!("{}\n", serde_json::to_string_pretty(&page)?)
+            }
+            false => as_page(&clients, offset, total, now),
         },
         Response::Removed { client } => format!(
             "Removed {}, which was authorized until {}. If it is connected, the server \
@@ -251,12 +280,30 @@ fn as_json(clients: &[Client], now: SystemTime) -> serde_json::Value {
         .collect()
 }
 
-fn as_table(clients: &[Client], now: SystemTime) -> String {
-    if clients.is_empty() {
+/// A page of the list: its clients as a table, and, when they are not all
+/// of the server's `total`, which of them they are and where the next begin.
+fn as_page(clients: &[Client], offset: u64, total: u64, now: SystemTime) -> String {
+    if total == 0 {
         return "No clients. Authorize one with: flextunnel server clients add <PUBLIC_KEY_ID> \
                 --for 30d --server <ENDPOINT_ID>\n"
             .to_string();
     }
+    if clients.is_empty() {
+        return format!("No clients past the first {offset}: the server has {total}.\n");
+    }
+    let end = offset + clients.len() as u64;
+    let mut page = as_table(clients, now);
+    if offset > 0 || end < total {
+        page.push_str(&format!("Clients {} to {end} of {total}.", offset + 1));
+        if end < total {
+            page.push_str(&format!(" The next are listed with --offset {end}."));
+        }
+        page.push('\n');
+    }
+    page
+}
+
+fn as_table(clients: &[Client], now: SystemTime) -> String {
     let rows: Vec<[String; 4]> = clients
         .iter()
         .map(|client| {
@@ -408,7 +455,30 @@ mod tests {
              -       2026-12-31T00:00:00Z  expired 1d ago  mldsa87-id:aaaa\n\
              laptop  2027-01-13T00:00:00Z  in 12d          mldsa87-id:bbbb\n"
         );
-        assert!(as_table(&[], now()).starts_with("No clients."));
+
+        // All of the server's clients are a table and nothing more...
+        assert_eq!(as_page(&clients, 0, 2, now()), as_table(&clients, now()));
+        assert!(as_page(&[], 0, 0, now()).starts_with("No clients. Authorize one"));
+        // ...and a page of them says which they are, and where the next
+        // begin while there are more.
+        let lines = |offset, total| {
+            let page = as_page(&clients, offset, total, now());
+            let footer = page.strip_prefix(&as_table(&clients, now())).unwrap();
+            footer.to_string()
+        };
+        assert_eq!(
+            lines(0, 250),
+            "Clients 1 to 2 of 250. The next are listed with --offset 2.\n"
+        );
+        assert_eq!(
+            lines(100, 250),
+            "Clients 101 to 102 of 250. The next are listed with --offset 102.\n"
+        );
+        assert_eq!(lines(248, 250), "Clients 249 to 250 of 250.\n");
+        assert_eq!(
+            as_page(&[], 300, 250, now()),
+            "No clients past the first 300: the server has 250.\n"
+        );
 
         let json = as_json(&clients, now());
         assert_eq!(json[0]["expired"], true);
@@ -422,7 +492,19 @@ mod tests {
     #[test]
     fn the_servers_answer_is_what_a_command_prints() {
         let [expired, laptop] = clients();
-        let print = |response| report(response, false, now()).unwrap();
+        let list = Request::List {
+            offset: 40,
+            limit: 2,
+        };
+        let print = |response| {
+            report(
+                &Request::Remove { client: "x".into() },
+                response,
+                false,
+                now(),
+            )
+            .unwrap()
+        };
         assert_eq!(
             print(Response::Added {
                 client: laptop.clone()
@@ -443,19 +525,31 @@ mod tests {
         );
         assert!(print(Response::Removed { client: expired }).starts_with("Removed mldsa87-id:"));
 
+        // A page of the list, as the question it answers places it.
         let listed = || Response::Clients {
             clients: clients().to_vec(),
+            total: 50,
         };
-        assert!(print(listed()).starts_with("NAME"));
-        let json = report(listed(), true, now()).unwrap();
+        let table = report(&list, listed(), false, now()).unwrap();
+        assert!(table.starts_with("NAME"), "{table}");
+        assert!(
+            table.ends_with("Clients 41 to 42 of 50. The next are listed with --offset 42.\n"),
+            "{table}"
+        );
+        let json = report(&list, listed(), true, now()).unwrap();
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(json[1]["name"], "laptop");
+        assert_eq!(json["total"], 50);
+        assert_eq!(json["offset"], 40);
+        assert_eq!(json["clients"][1]["name"], "laptop");
+        assert_eq!(json["clients"].as_array().unwrap().len(), 2);
 
         // What the server refuses is the command's error, in its words.
         let refused = Response::Error {
             message: "--for 31d is too long".into(),
         };
-        let error = report(refused, false, now()).unwrap_err().to_string();
+        let error = report(&list, refused, false, now())
+            .unwrap_err()
+            .to_string();
         assert_eq!(error, "--for 31d is too long");
     }
 }

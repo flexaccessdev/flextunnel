@@ -46,6 +46,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// database allows itself on a lock, so its own error arrives first.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many clients `list` shows when it is not told.
+pub const LIST_LIMIT_DEFAULT: u32 = 100;
+/// The most clients one `list` shows. A server's list has no size it stops
+/// at, so it is never asked for whole: a page is, and a full one — a client
+/// is under 200 bytes on the wire — stays far inside what one line of the
+/// channel may be ([`local_socket::MAX_LINE`]).
+pub const LIST_LIMIT_MAX: u32 = 1000;
+
 pub const MINUTE: u64 = 60;
 pub const HOUR: u64 = 60 * MINUTE;
 pub const DAY: u64 = 24 * HOUR;
@@ -67,8 +75,9 @@ pub enum Request {
     /// Set a new date on the client `client` names, by its name or its
     /// public key ID.
     Renew { client: String, expiry: Expiry },
-    /// Every client, the one that expires soonest first.
-    List,
+    /// A page of the clients, the one that expires soonest first: up to
+    /// `limit` of them ([`LIST_LIMIT_MAX`] at most) past the first `offset`.
+    List { offset: u64, limit: u32 },
     /// Remove the client `client` names.
     Remove { client: String },
 }
@@ -87,11 +96,24 @@ pub enum Expiry {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "resp", rename_all = "snake_case")]
 pub enum Response {
-    Added { client: Client },
-    Renewed { before: Client, after: Client },
-    Clients { clients: Vec<Client> },
-    Removed { client: Client },
-    Error { message: String },
+    Added {
+        client: Client,
+    },
+    Renewed {
+        before: Client,
+        after: Client,
+    },
+    /// The page asked for, and how many clients the server has in all.
+    Clients {
+        clients: Vec<Client>,
+        total: u64,
+    },
+    Removed {
+        client: Client,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// One client of a server whose client authorizations expire.
@@ -349,9 +371,13 @@ fn handle(clients: &ClientsDb, request: Request, now: SystemTime) -> Result<Resp
             );
             Response::Renewed { before, after }
         }
-        Request::List => Response::Clients {
-            clients: clients.list()?,
-        },
+        Request::List { offset, limit } => {
+            if limit == 0 || limit > LIST_LIMIT_MAX {
+                bail!("--limit {limit} is not 1 to {LIST_LIMIT_MAX}");
+            }
+            let (clients, total) = clients.page(offset, limit)?;
+            Response::Clients { clients, total }
+        }
         Request::Remove { client } => {
             let client = clients.remove(&client)?;
             log::info!(
@@ -543,7 +569,11 @@ mod tests {
         let remove = Request::Remove {
             client: "laptop".into(),
         };
-        for request in [add, renew, Request::List, remove] {
+        let list = Request::List {
+            offset: 0,
+            limit: LIST_LIMIT_DEFAULT,
+        };
+        for request in [add, renew, list, remove] {
             let json = serde_json::to_string(&request).unwrap();
             let _: Request = serde_json::from_str(&json).unwrap();
         }
@@ -580,7 +610,7 @@ mod tests {
 
         /// The clients' names with their dates, as the database holds them.
         fn dates(&self) -> Vec<(String, SystemTime)> {
-            let clients = self.clients.list().unwrap();
+            let clients = self.clients.all().unwrap();
             clients
                 .into_iter()
                 .map(|c| (c.name, c.expires_at))
@@ -616,6 +646,14 @@ mod tests {
         }
     }
 
+    /// The first page, as `list` asks for it when it is not told.
+    fn list() -> Request {
+        Request::List {
+            offset: 0,
+            limit: LIST_LIMIT_DEFAULT,
+        }
+    }
+
     fn remove(client: &str) -> Request {
         Request::Remove {
             client: client.to_string(),
@@ -638,8 +676,11 @@ mod tests {
         };
 
         // Nothing is there to renew or remove.
-        match served.ask(Request::List).await.unwrap() {
-            Response::Clients { clients } => assert!(clients.is_empty()),
+        match served.ask(list()).await.unwrap() {
+            Response::Clients { clients, total } => {
+                assert!(clients.is_empty());
+                assert_eq!(total, 0);
+            }
             other => panic!("expected Clients, got {other:?}"),
         }
         assert!(
@@ -679,8 +720,11 @@ mod tests {
         let added = served.dates();
         assert_eq!(added.len(), 2);
         assert_eq!((added[0].0.as_str(), added[1].0.as_str()), ("", "laptop"));
-        match served.ask(Request::List).await.unwrap() {
-            Response::Clients { clients } => assert_eq!(clients, served.clients.list().unwrap()),
+        match served.ask(list()).await.unwrap() {
+            Response::Clients { clients, total } => {
+                assert_eq!(clients, served.clients.all().unwrap());
+                assert_eq!(total, 2);
+            }
             other => panic!("expected Clients, got {other:?}"),
         }
         // The same client again is `renew`'s to do; so is a taken name, and
@@ -749,6 +793,90 @@ mod tests {
         assert!(served.ask(remove("laptop")).await.is_err());
     }
 
+    /// The list is asked for a page at a time, however many clients the
+    /// server has: the whole of a long one would not fit in a line of the
+    /// channel ([`local_socket::MAX_LINE`]), and no command is given it.
+    #[tokio::test]
+    async fn a_list_comes_a_page_at_a_time() {
+        let served = Served::start("pages");
+        // More clients than a command adds in a test's time, each as long on
+        // the wire as a client gets: written by the table's own rules, in
+        // one transaction.
+        const MAX: usize = LIST_LIMIT_MAX as usize;
+        const CLIENTS: usize = 6 * MAX + 7;
+        let mut db = rusqlite::Connection::open(served.dir.path().join("clients.db")).unwrap();
+        let tx = db.transaction().unwrap();
+        let prefix = flextunnel_core::flexaccess_keys::PUBLIC_KEY_ID_PREFIX;
+        for i in 0..CLIENTS {
+            let id = format!(
+                "{prefix}{i:0>width$}",
+                width = client_id(1).len() - prefix.len()
+            );
+            tx.execute(
+                "INSERT INTO clients (public_key_id, name, expires_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, format!("{i:0>63}"), i64::MAX],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(db);
+
+        let held = served.clients.all().unwrap();
+        assert_eq!(held.len(), CLIENTS);
+        let whole = Response::Clients {
+            clients: held.clone(),
+            total: CLIENTS as u64,
+        };
+        assert!(serde_json::to_vec(&whole).unwrap().len() > local_socket::MAX_LINE);
+
+        let page = async |offset: usize, limit: u32| {
+            let request = Request::List {
+                offset: offset as u64,
+                limit,
+            };
+            match served.ask(request).await? {
+                Response::Clients { clients, total } => {
+                    assert_eq!(total, CLIENTS as u64);
+                    anyhow::Ok(clients)
+                }
+                other => panic!("expected Clients, got {other:?}"),
+            }
+        };
+        assert_eq!(page(0, LIST_LIMIT_DEFAULT).await.unwrap(), held[..100]);
+        // The largest pages, one after the other, are the whole list.
+        let mut listed = Vec::new();
+        while listed.len() < CLIENTS {
+            let next = page(listed.len(), LIST_LIMIT_MAX).await.unwrap();
+            assert_eq!(next.len(), MAX.min(CLIENTS - listed.len()));
+            listed.extend(next);
+        }
+        assert_eq!(listed, held);
+        assert!(page(CLIENTS, 10).await.unwrap().is_empty());
+        assert_eq!(page(CLIENTS - 1, 10).await.unwrap(), held[CLIENTS - 1..]);
+
+        // No page is larger than the largest, and none is of nothing.
+        for limit in [0, LIST_LIMIT_MAX + 1, u32::MAX] {
+            let error = page(0, limit).await.unwrap_err().to_string();
+            assert!(error.contains("--limit"), "{limit}: {error}");
+        }
+    }
+
+    /// The largest page, full of clients as long on the wire as a client
+    /// gets, is well within what a line may be.
+    #[test]
+    fn the_largest_page_fits_a_line() {
+        let longest = Client {
+            public_key_id: client_id(1),
+            name: "a".repeat(63),
+            expires_at: UNIX_EPOCH + Duration::from_secs(i64::MAX as u64),
+        };
+        let page = Response::Clients {
+            clients: vec![longest; LIST_LIMIT_MAX as usize],
+            total: u64::MAX,
+        };
+        assert!(serde_json::to_vec(&page).unwrap().len() < local_socket::MAX_LINE / 2);
+    }
+
     /// A date that has passed by the time the server reads it is refused,
     /// and so is the present second: stored, it would have expired already.
     #[tokio::test]
@@ -782,11 +910,11 @@ mod tests {
             Response::Error { message } => assert!(message.contains("Bad request"), "{message}"),
             other => panic!("expected Error, got {other:?}"),
         }
-        match local_socket::round_trip(&mut stream, &Request::List)
+        match local_socket::round_trip(&mut stream, &list())
             .await
             .unwrap()
         {
-            Response::Clients { clients } => assert!(clients.is_empty()),
+            Response::Clients { clients, .. } => assert!(clients.is_empty()),
             other => panic!("expected Clients, got {other:?}"),
         }
     }
@@ -807,7 +935,7 @@ mod tests {
         // The listener's task is stopped at its next await.
         tokio::task::yield_now().await;
 
-        let error = request_at(&address, &Request::List).await.unwrap_err();
+        let error = request_at(&address, &list()).await.unwrap_err();
         assert!(error.downcast_ref::<NotServing>().is_some(), "{error:#}");
         let never = test_address(dir.path(), "never");
         let error = request_at(&never, &add(&client_id(1), "", Expiry::ForSecs(DAY)))

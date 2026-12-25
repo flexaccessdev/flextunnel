@@ -116,17 +116,42 @@ impl ClientsDb {
         })
     }
 
-    /// Every client, the one that expires soonest first.
-    pub fn list(&self) -> Result<Vec<Client>> {
+    /// A page of the clients, the one that expires soonest first: up to
+    /// `limit` of them past the first `offset`, and how many there are in
+    /// all. The list is never read whole: it has no size it stops at.
+    pub fn page(&self, offset: u64, limit: u32) -> Result<(Vec<Client>, u64)> {
         let conn = self.conn.lock().expect("clients db lock");
+        let total: i64 = conn.query_row("SELECT count(*) FROM clients", [], |r| r.get(0))?;
+        // Past what SQLite counts to, an offset is past every client.
+        let Ok(offset) = i64::try_from(offset) else {
+            return Ok((Vec::new(), total as u64));
+        };
         let mut statement = conn.prepare(
             "SELECT public_key_id, name, expires_at FROM clients \
-             ORDER BY expires_at, name, public_key_id",
+             ORDER BY expires_at, name, public_key_id LIMIT ?1 OFFSET ?2",
         )?;
         let clients = statement
-            .query_map([], client_from_row)?
+            .query_map(params![limit, offset], client_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(clients)
+        Ok((clients, total as u64))
+    }
+
+    /// How many clients there are, and how many of them have a date that
+    /// has passed at `now`.
+    pub fn counts(&self, now: SystemTime) -> Result<(u64, u64)> {
+        let conn = self.conn.lock().expect("clients db lock");
+        let (total, expired): (i64, i64) = conn.query_row(
+            "SELECT count(*), count(*) FILTER (WHERE expires_at <= ?1) FROM clients",
+            params![unix_seconds(now)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((total as u64, expired as u64))
+    }
+
+    /// Every client, as [`Self::page`] orders them.
+    #[cfg(test)]
+    pub fn all(&self) -> Result<Vec<Client>> {
+        Ok(self.page(0, u32::MAX)?.0)
     }
 
     /// Authorize a new client until `expires_at`, under `name` if it is
@@ -307,7 +332,7 @@ mod tests {
     #[test]
     fn clients_are_added_renewed_listed_and_removed() {
         let (_dir, db) = db();
-        assert!(db.list().unwrap().is_empty());
+        assert!(db.all().unwrap().is_empty());
 
         let later = db.add(&id(1), "laptop", in_seconds(3600)).unwrap();
         let sooner = db.add(&id(2), "", in_seconds(60)).unwrap();
@@ -315,7 +340,7 @@ mod tests {
         assert_eq!(later.public_key_id, id(1).to_string());
         assert_eq!(later.expires_at, in_seconds(3600));
         // The one that expires soonest comes first.
-        assert_eq!(db.list().unwrap(), [sooner.clone(), later.clone()]);
+        assert_eq!(db.all().unwrap(), [sooner.clone(), later.clone()]);
 
         let (before, after) = db.renew("laptop", in_seconds(7200)).unwrap();
         assert_eq!(before, later);
@@ -323,8 +348,35 @@ mod tests {
         assert_eq!(db.expires_at(&id(1)).unwrap(), Some(in_seconds(7200)));
 
         assert_eq!(db.remove(&sooner.public_key_id).unwrap(), sooner);
-        assert_eq!(db.list().unwrap(), [after]);
+        assert_eq!(db.all().unwrap(), [after]);
         assert_eq!(db.expires_at(&id(2)).unwrap(), None);
+    }
+
+    #[test]
+    fn the_list_is_read_a_page_at_a_time() {
+        let (_dir, db) = db();
+        assert_eq!(db.page(0, 10).unwrap(), (vec![], 0));
+        assert_eq!(db.counts(in_seconds(0)).unwrap(), (0, 0));
+
+        // Seven clients, expiring a minute apart; two of the dates have
+        // passed.
+        let clients: Vec<Client> = (0..7)
+            .map(|i| {
+                db.add(&id(i), "", in_seconds(60 * (i64::from(i) - 2)))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(db.counts(in_seconds(0)).unwrap(), (7, 3));
+        assert_eq!(db.counts(in_seconds(-1)).unwrap(), (7, 2));
+
+        assert_eq!(db.page(0, 3).unwrap(), (clients[..3].to_vec(), 7));
+        assert_eq!(db.page(3, 3).unwrap(), (clients[3..6].to_vec(), 7));
+        assert_eq!(db.page(6, 3).unwrap(), (clients[6..].to_vec(), 7));
+        // Past the last, there is nothing, and still seven in all.
+        for past in [7, 8, u64::MAX] {
+            assert_eq!(db.page(past, 3).unwrap(), (vec![], 7));
+        }
+        assert_eq!(db.page(0, u32::MAX).unwrap(), (clients, 7));
     }
 
     #[test]
@@ -355,7 +407,7 @@ mod tests {
         let mut mistyped = id(1).to_string();
         mistyped.pop();
         assert!(db.remove(&mistyped).is_err());
-        assert_eq!(db.list().unwrap().len(), 2);
+        assert_eq!(db.all().unwrap().len(), 2);
     }
 
     #[test]
@@ -370,7 +422,7 @@ mod tests {
         // Any number may go unnamed.
         db.add(&id(3), "", in_seconds(60)).unwrap();
         db.add(&id(4), "", in_seconds(60)).unwrap();
-        assert_eq!(db.list().unwrap().len(), 3);
+        assert_eq!(db.all().unwrap().len(), 3);
     }
 
     /// A name is one DNS label, stored in lowercase and found in any case.
@@ -402,7 +454,7 @@ mod tests {
         // The same name in another case is the same name.
         assert!(db.add(&id(101), "LAPTOP", in_seconds(60)).is_err());
 
-        let held = db.list().unwrap().len();
+        let held = db.all().unwrap().len();
         let too_long = "a".repeat(64);
         let like_an_id = format!("{PUBLIC_KEY_ID_PREFIX}mine");
         for name in [
@@ -426,7 +478,7 @@ mod tests {
                 "{name:?}: {err}"
             );
         }
-        assert_eq!(db.list().unwrap().len(), held);
+        assert_eq!(db.all().unwrap().len(), held);
     }
 
     /// The table itself holds no other kind of name, whatever writes to it.
@@ -497,7 +549,7 @@ mod tests {
         let db = ClientsDb::open(&path).unwrap();
         db.add(&id(1), "", in_seconds(60)).unwrap();
         let db = ClientsDb::open(&path).unwrap();
-        assert_eq!(db.list().unwrap().len(), 1);
+        assert_eq!(db.all().unwrap().len(), 1);
     }
 
     /// The database is a file, at the path given. SQLite has names for a
@@ -527,7 +579,7 @@ mod tests {
             db.add(&id(1), "laptop", in_seconds(60)).unwrap();
             drop(db);
             assert!(path.is_file(), "{name} must be a file");
-            assert_eq!(ClientsDb::open(&path).unwrap().list().unwrap().len(), 1);
+            assert_eq!(ClientsDb::open(&path).unwrap().all().unwrap().len(), 1);
         }
     }
 
@@ -584,7 +636,7 @@ mod tests {
         let key = ClientKey::generate().unwrap();
         let shown = public_key_id(&key.public_key());
         db.add(&shown.parse().unwrap(), "", in_seconds(60)).unwrap();
-        assert_eq!(db.list().unwrap()[0].public_key_id, shown);
+        assert_eq!(db.all().unwrap()[0].public_key_id, shown);
         assert!(db.expires_at(&key.public_key().id()).unwrap().is_some());
     }
 }

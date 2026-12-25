@@ -740,17 +740,15 @@ fn expiring_clients(
     own_id: &EndpointId,
 ) -> Result<(auth::AuthorizedClients, local_socket::ListenerGuard)> {
     let db = Arc::new(clients_db::ClientsDb::open(path)?);
-    let clients = db.list()?;
-    let now = std::time::SystemTime::now();
-    let expired = clients.iter().filter(|c| c.expires_at <= now).count();
+    let (clients, expired) = db.counts(std::time::SystemTime::now())?;
     let control = server_control::spawn(own_id, db.clone())?;
     log::info!(
         "Expiring clients ({}): {} authorized, {expired} expired. Manage them while the server \
          runs with: flextunnel server clients list --server {own_id}",
         path.display(),
-        clients.len() - expired
+        clients - expired
     );
-    if clients.len() == expired {
+    if clients == expired {
         log::warn!(
             "No client is authorized right now: every client is refused until one is added or \
              renewed (flextunnel server clients add <PUBLIC_KEY_ID> --for 30d --server {own_id})."
@@ -1439,6 +1437,49 @@ mod cli_tests {
             ),
         ] {
             assert_eq!(clap_kind(clients(&args)), kind, "{args:?}");
+        }
+    }
+
+    /// `list` asks for a page: 100 clients from the first unless told, and
+    /// never more than 1000.
+    #[test]
+    fn list_takes_a_page() {
+        let server = server_id();
+        let page = |rest: &[&str]| {
+            let args = [
+                "flextunnel",
+                "server",
+                "clients",
+                "list",
+                "--server",
+                &server,
+            ]
+            .into_iter()
+            .chain(rest.iter().copied());
+            match Args::try_parse_from(args).map(|args| args.command) {
+                Ok(Command::Server {
+                    action:
+                        ServerAction::Clients {
+                            action: server_clients::ClientsAction::List { limit, offset, .. },
+                        },
+                }) => Ok((limit, offset)),
+                Ok(_) => panic!("not a list"),
+                Err(error) => Err(error.kind()),
+            }
+        };
+        assert_eq!(page(&[]), Ok((100, 0)));
+        assert_eq!(
+            page(&["--limit", "1000", "--offset", "5000"]),
+            Ok((1000, 5000))
+        );
+        assert_eq!(page(&["--limit", "1"]), Ok((1, 0)));
+        for bad in [
+            &["--limit", "0"][..],
+            &["--limit", "1001"],
+            &["--limit", "all"],
+            &["--offset", "many"],
+        ] {
+            assert_eq!(page(bad), Err(ErrorKind::ValueValidation), "{bad:?}");
         }
     }
 

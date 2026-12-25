@@ -163,7 +163,12 @@ reaches nothing: it reads no config and opens no database. The server makes
 the dates, from its own clock: no date is set more than `MAX_AUTHORIZATION`
 (30 days) from now, asked for as a duration (`--for`) or as a date
 (`--until`), so that a mistyped one cannot authorize a client for long; the
-limit is fixed. It logs every client added, renewed and removed. A server
+limit is fixed. It logs every client added, renewed and removed. `list` is
+asked for a page at a time (`--limit`, 100 unless told and 1000 at most, past
+the first `--offset`) and answered with the page and the count of all the
+clients: the list has no size it stops at, so neither the server nor a
+command ever holds it whole, and a page always fits one line of the channel.
+A server
 with an authorized-clients file serves no such channel and starts as it
 always did.
 
