@@ -1483,6 +1483,47 @@ mod cli_tests {
         }
     }
 
+    /// `list` is of all the clients, or of the expired or of those not
+    /// expired: of one of the two at most.
+    #[test]
+    fn list_takes_the_expired_or_those_not_expired() {
+        let server = server_id();
+        let shown = |rest: &[&str]| {
+            let args = [
+                "flextunnel",
+                "server",
+                "clients",
+                "list",
+                "--server",
+                &server,
+            ]
+            .into_iter()
+            .chain(rest.iter().copied());
+            match Args::try_parse_from(args).map(|args| args.command) {
+                Ok(Command::Server {
+                    action:
+                        ServerAction::Clients {
+                            action:
+                                server_clients::ClientsAction::List {
+                                    expired,
+                                    not_expired,
+                                    ..
+                                },
+                        },
+                }) => Ok((expired, not_expired)),
+                Ok(_) => panic!("not a list"),
+                Err(error) => Err(error.kind()),
+            }
+        };
+        assert_eq!(shown(&[]), Ok((false, false)));
+        assert_eq!(shown(&["--expired"]), Ok((true, false)));
+        assert_eq!(shown(&["--not-expired", "--limit", "5"]), Ok((false, true)));
+        assert_eq!(
+            shown(&["--expired", "--not-expired"]),
+            Err(ErrorKind::ArgumentConflict)
+        );
+    }
+
     /// A command reaches the server it names or none: with no such server
     /// running it says so, and leaves nothing behind.
     #[test]

@@ -75,11 +75,24 @@ pub enum Request {
     /// Set a new date on the client `client` names, by its name or its
     /// public key ID.
     Renew { client: String, expiry: Expiry },
-    /// A page of the clients, the one that expires soonest first: up to
-    /// `limit` of them ([`LIST_LIMIT_MAX`] at most) past the first `offset`.
-    List { offset: u64, limit: u32 },
+    /// A page of the clients `show` picks, the one that expires soonest
+    /// first: up to `limit` of them ([`LIST_LIMIT_MAX`] at most) past the
+    /// first `offset`.
+    List { show: Show, offset: u64, limit: u32 },
     /// Remove the client `client` names.
     Remove { client: String },
+}
+
+/// Which clients a list is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Show {
+    /// Every client.
+    All,
+    /// Those whose date has passed when the server reads the request.
+    Expired,
+    /// Those whose date is still ahead then.
+    NotExpired,
 }
 
 /// When an authorization is to end, as the command was given it. The server
@@ -103,7 +116,8 @@ pub enum Response {
         before: Client,
         after: Client,
     },
-    /// The page asked for, and how many clients the server has in all.
+    /// The page asked for, and how many clients of the kind asked for the
+    /// server has in all.
     Clients {
         clients: Vec<Client>,
         total: u64,
@@ -371,11 +385,15 @@ fn handle(clients: &ClientsDb, request: Request, now: SystemTime) -> Result<Resp
             );
             Response::Renewed { before, after }
         }
-        Request::List { offset, limit } => {
+        Request::List {
+            show,
+            offset,
+            limit,
+        } => {
             if limit == 0 || limit > LIST_LIMIT_MAX {
                 bail!("--limit {limit} is not 1 to {LIST_LIMIT_MAX}");
             }
-            let (clients, total) = clients.page(offset, limit)?;
+            let (clients, total) = clients.page(show, now, offset, limit)?;
             Response::Clients { clients, total }
         }
         Request::Remove { client } => {
@@ -449,6 +467,7 @@ async fn request_at(address: &Address, request: &Request) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clients_db::LATEST_DATE;
 
     const DAYS: Duration = Duration::from_secs(DAY);
 
@@ -570,9 +589,12 @@ mod tests {
             client: "laptop".into(),
         };
         let list = Request::List {
+            show: Show::NotExpired,
             offset: 0,
             limit: LIST_LIMIT_DEFAULT,
         };
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(json.contains("\"show\":\"not_expired\""), "{json}");
         for request in [add, renew, list, remove] {
             let json = serde_json::to_string(&request).unwrap();
             let _: Request = serde_json::from_str(&json).unwrap();
@@ -649,6 +671,7 @@ mod tests {
     /// The first page, as `list` asks for it when it is not told.
     fn list() -> Request {
         Request::List {
+            show: Show::All,
             offset: 0,
             limit: LIST_LIMIT_DEFAULT,
         }
@@ -814,7 +837,7 @@ mod tests {
             );
             tx.execute(
                 "INSERT INTO clients (public_key_id, name, expires_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![id, format!("{i:0>63}"), i64::MAX],
+                rusqlite::params![id, format!("{i:0>63}"), LATEST_DATE as i64],
             )
             .unwrap();
         }
@@ -831,6 +854,7 @@ mod tests {
 
         let page = async |offset: usize, limit: u32| {
             let request = Request::List {
+                show: Show::All,
                 offset: offset as u64,
                 limit,
             };
@@ -861,6 +885,57 @@ mod tests {
         }
     }
 
+    /// A list of the expired, or of those not expired, is of the clients
+    /// that are so on the server's clock when it reads the request.
+    #[tokio::test]
+    async fn a_list_is_of_all_the_expired_or_those_not_expired() {
+        let served = Served::start("show");
+        let (laptop, phone, tablet) = (client_id(1), client_id(2), client_id(3));
+        // Two with a date ahead, added as a command adds them; one whose
+        // date has passed, which no command can ask for, written as the
+        // server would have left it.
+        let ahead = add(&laptop, "laptop", Expiry::ForSecs(2 * DAY));
+        served.ask(ahead).await.unwrap();
+        served
+            .ask(add(&phone, "phone", Expiry::ForSecs(DAY)))
+            .await
+            .unwrap();
+        let passed = SystemTime::now() - Duration::from_secs(60);
+        served
+            .clients
+            .add(&tablet.parse().unwrap(), "tablet", whole_seconds(passed))
+            .unwrap();
+
+        let names = async |show: Show| match served
+            .ask(Request::List {
+                show,
+                offset: 0,
+                limit: LIST_LIMIT_DEFAULT,
+            })
+            .await
+            .unwrap()
+        {
+            Response::Clients { clients, total } => {
+                assert_eq!(total, clients.len() as u64);
+                clients.into_iter().map(|c| c.name).collect::<Vec<_>>()
+            }
+            other => panic!("expected Clients, got {other:?}"),
+        };
+        assert_eq!(names(Show::All).await, ["tablet", "phone", "laptop"]);
+        assert_eq!(names(Show::Expired).await, ["tablet"]);
+        assert_eq!(names(Show::NotExpired).await, ["phone", "laptop"]);
+
+        // Renewed, the expired one is among the others; removed, in neither.
+        served
+            .ask(renew("tablet", Expiry::ForSecs(3 * DAY)))
+            .await
+            .unwrap();
+        assert!(names(Show::Expired).await.is_empty());
+        assert_eq!(names(Show::NotExpired).await, ["phone", "laptop", "tablet"]);
+        served.ask(remove("phone")).await.unwrap();
+        assert_eq!(names(Show::NotExpired).await, ["laptop", "tablet"]);
+    }
+
     /// The largest page, full of clients as long on the wire as a client
     /// gets, is well within what a line may be.
     #[test]
@@ -868,7 +943,7 @@ mod tests {
         let longest = Client {
             public_key_id: client_id(1),
             name: "a".repeat(63),
-            expires_at: UNIX_EPOCH + Duration::from_secs(i64::MAX as u64),
+            expires_at: UNIX_EPOCH + Duration::from_secs(LATEST_DATE),
         };
         let page = Response::Clients {
             clients: vec![longest; LIST_LIMIT_MAX as usize],

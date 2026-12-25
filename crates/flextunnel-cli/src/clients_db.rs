@@ -15,7 +15,7 @@
 //! a date may be set is the server's rule
 //! ([`flextunnel_core::config::MAX_AUTHORIZATION`]), not the file's.
 
-use crate::server_control::{Client, client_name};
+use crate::server_control::{Client, Show, client_name};
 use anyhow::{Context, Result, bail};
 use flextunnel_core::auth::{ExpiringClients, PublicKeyId};
 use flextunnel_core::flexaccess_keys::PUBLIC_KEY_ID_PREFIX;
@@ -104,22 +104,42 @@ impl ClientsDb {
         })
     }
 
-    /// A page of the clients, the one that expires soonest first: up to
-    /// `limit` of them past the first `offset`, and how many there are in
-    /// all. The list is never read whole: it has no size it stops at.
-    pub fn page(&self, offset: u64, limit: u32) -> Result<(Vec<Client>, u64)> {
+    /// A page of the clients `show` picks at `now`, the one that expires
+    /// soonest first: up to `limit` of them past the first `offset`, and how
+    /// many of them there are in all. The list is never read whole: it has
+    /// no size it stops at.
+    pub fn page(
+        &self,
+        show: Show,
+        now: SystemTime,
+        offset: u64,
+        limit: u32,
+    ) -> Result<(Vec<Client>, u64)> {
+        // A client has expired at the second of its date, as the server
+        // reads it at a handshake.
+        let now = unix_seconds(now)?;
+        let (from, to) = match show {
+            Show::All => (i64::MIN, i64::MAX),
+            Show::Expired => (i64::MIN, now),
+            Show::NotExpired => (now.saturating_add(1), i64::MAX),
+        };
         let conn = self.conn.lock().expect("clients db lock");
-        let total: i64 = conn.query_row("SELECT count(*) FROM clients", [], |r| r.get(0))?;
+        let total: i64 = conn.query_row(
+            "SELECT count(*) FROM clients WHERE expires_at BETWEEN ?1 AND ?2",
+            params![from, to],
+            |r| r.get(0),
+        )?;
         // Past what SQLite counts to, an offset is past every client.
         let Ok(offset) = i64::try_from(offset) else {
             return Ok((Vec::new(), total as u64));
         };
         let mut statement = conn.prepare(
             "SELECT public_key_id, name, expires_at FROM clients \
-             ORDER BY expires_at, name, public_key_id LIMIT ?1 OFFSET ?2",
+             WHERE expires_at BETWEEN ?1 AND ?2 \
+             ORDER BY expires_at, name, public_key_id LIMIT ?3 OFFSET ?4",
         )?;
         let clients = statement
-            .query_map(params![limit, offset], client_from_row)?
+            .query_map(params![from, to, limit, offset], client_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((clients, total as u64))
     }
@@ -139,7 +159,7 @@ impl ClientsDb {
     /// Every client, as [`Self::page`] orders them.
     #[cfg(test)]
     pub fn all(&self) -> Result<Vec<Client>> {
-        Ok(self.page(0, u32::MAX)?.0)
+        Ok(self.page(Show::All, UNIX_EPOCH, 0, u32::MAX)?.0)
     }
 
     /// Authorize a new client until `expires_at`, under `name` if it is
@@ -350,10 +370,17 @@ fn unix_seconds(time: SystemTime) -> Result<i64> {
     i64::try_from(since_epoch.as_secs()).context("The date is too far ahead to store")
 }
 
-/// A stored date. One before the epoch, which no command writes, reads as
-/// the epoch: long expired either way.
+/// The latest date a stored one reads as: the last second of the year 9999,
+/// which the clock of every platform holds (Windows' ends some twenty
+/// thousand years on, well short of what the column can).
+pub const LATEST_DATE: u64 = 253_402_300_799;
+
+/// A stored date. The server writes none more than 30 days ahead, and none
+/// before now: one before the epoch reads as the epoch, long expired either
+/// way, and one past [`LATEST_DATE`] as that, as far from expiring.
 fn from_unix_seconds(seconds: i64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
+    let seconds = u64::try_from(seconds).unwrap_or(0).min(LATEST_DATE);
+    UNIX_EPOCH + Duration::from_secs(seconds)
 }
 
 #[cfg(test)]
@@ -408,11 +435,12 @@ mod tests {
     #[test]
     fn the_list_is_read_a_page_at_a_time() {
         let (_dir, db) = db();
-        assert_eq!(db.page(0, 10).unwrap(), (vec![], 0));
+        let all = |offset, limit| db.page(Show::All, in_seconds(0), offset, limit).unwrap();
+        assert_eq!(all(0, 10), (vec![], 0));
         assert_eq!(db.counts(in_seconds(0)).unwrap(), (0, 0));
 
         // Seven clients, expiring a minute apart; two of the dates have
-        // passed.
+        // passed, and a third is the present second.
         let clients: Vec<Client> = (0..7)
             .map(|i| {
                 db.add(&id(i), "", in_seconds(60 * (i64::from(i) - 2)))
@@ -422,14 +450,51 @@ mod tests {
         assert_eq!(db.counts(in_seconds(0)).unwrap(), (7, 3));
         assert_eq!(db.counts(in_seconds(-1)).unwrap(), (7, 2));
 
-        assert_eq!(db.page(0, 3).unwrap(), (clients[..3].to_vec(), 7));
-        assert_eq!(db.page(3, 3).unwrap(), (clients[3..6].to_vec(), 7));
-        assert_eq!(db.page(6, 3).unwrap(), (clients[6..].to_vec(), 7));
+        assert_eq!(all(0, 3), (clients[..3].to_vec(), 7));
+        assert_eq!(all(3, 3), (clients[3..6].to_vec(), 7));
+        assert_eq!(all(6, 3), (clients[6..].to_vec(), 7));
         // Past the last, there is nothing, and still seven in all.
         for past in [7, 8, u64::MAX] {
-            assert_eq!(db.page(past, 3).unwrap(), (vec![], 7));
+            assert_eq!(all(past, 3), (vec![], 7));
         }
-        assert_eq!(db.page(0, u32::MAX).unwrap(), (clients, 7));
+        assert_eq!(all(0, u32::MAX), (clients, 7));
+    }
+
+    /// The expired and those not expired are the two halves of the list, at
+    /// the moment asked about: each paged and counted on its own, and a
+    /// client at the very second of its date among the expired.
+    #[test]
+    fn the_list_is_all_the_expired_or_those_not_expired() {
+        let (_dir, db) = db();
+        let clients: Vec<Client> = (0..7)
+            .map(|i| {
+                db.add(&id(i), "", in_seconds(60 * (i64::from(i) - 2)))
+                    .unwrap()
+            })
+            .collect();
+        let page =
+            |show, now, offset, limit| db.page(show, in_seconds(now), offset, limit).unwrap();
+
+        assert_eq!(page(Show::Expired, 0, 0, 10), (clients[..3].to_vec(), 3));
+        assert_eq!(page(Show::NotExpired, 0, 0, 10), (clients[3..].to_vec(), 4));
+        // A second earlier, the third had a second left.
+        assert_eq!(page(Show::Expired, -1, 0, 10), (clients[..2].to_vec(), 2));
+        assert_eq!(
+            page(Show::NotExpired, -1, 0, 10),
+            (clients[2..].to_vec(), 5)
+        );
+
+        // Paged within the half, and counted as it.
+        assert_eq!(page(Show::NotExpired, 0, 0, 3), (clients[3..6].to_vec(), 4));
+        assert_eq!(page(Show::NotExpired, 0, 3, 3), (clients[6..].to_vec(), 4));
+        assert_eq!(page(Show::NotExpired, 0, 4, 3), (vec![], 4));
+        assert_eq!(page(Show::Expired, 0, 2, 3), (clients[2..3].to_vec(), 3));
+
+        // Before any date and after every one.
+        assert_eq!(page(Show::Expired, -1000, 0, 10), (vec![], 0));
+        assert_eq!(page(Show::NotExpired, 1000, 0, 10), (vec![], 0));
+        assert_eq!(page(Show::Expired, 1000, 0, 10).1, 7);
+        assert_eq!(page(Show::All, 1000, 0, 10).1, 7);
     }
 
     #[test]
@@ -767,6 +832,40 @@ mod tests {
             [],
         );
         assert!(no_date.is_err());
+    }
+
+    /// A date in the file that no clock holds — none the server wrote — is
+    /// read as the nearest one that does, on every platform.
+    #[test]
+    fn a_stored_date_out_of_range_is_read_as_the_nearest_in_it() {
+        let (dir, db) = db();
+        let conn = Connection::open(dir.path().join("clients.db")).unwrap();
+        for (key, date) in [
+            ("far", i64::MAX),
+            ("before", i64::MIN),
+            ("last", LATEST_DATE as i64),
+        ] {
+            conn.execute(
+                "INSERT INTO clients (public_key_id, name, expires_at) VALUES (?1, ?1, ?2)",
+                params![key, date],
+            )
+            .unwrap();
+        }
+        let dates: Vec<_> = db
+            .all()
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.name, c.expires_at))
+            .collect();
+        let latest = UNIX_EPOCH + Duration::from_secs(LATEST_DATE);
+        assert_eq!(
+            dates,
+            [
+                ("before".to_string(), UNIX_EPOCH),
+                ("last".to_string(), latest),
+                ("far".to_string(), latest),
+            ]
+        );
     }
 
     #[test]
