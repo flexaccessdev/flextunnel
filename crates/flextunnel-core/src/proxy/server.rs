@@ -21,12 +21,14 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, Semaphore};
 
-/// Deadline for the client's side of the auth handshake once a connection
-/// opens: its `AuthInit`, and its `Hello` after this server's proof.
-/// Heartbeats only start after the handshake, so without this a peer that never
-/// opens the handshake stream, or never answers the proof, would hold the task
-/// until the QUIC idle timeout, or indefinitely if it keeps the connection
-/// alive itself.
+/// Deadline for the auth handshake once a connection opens, up to this
+/// server's verdict on the client: the client's `AuthInit`, its `Hello` after
+/// this server's proof, and the look for its key among the clients this
+/// server admits. Heartbeats only start after the handshake, so without this
+/// a peer that never opens the handshake stream, or never answers the proof,
+/// would hold the task until the QUIC idle timeout, or indefinitely if it
+/// keeps the connection alive itself; and so would every peer, while an
+/// expiring-clients store does not answer.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cap on concurrent connection handlers. A flood of inbound connections would
 /// otherwise spawn unbounded handler tasks; once this many are live the accept
@@ -468,7 +470,8 @@ impl ProxyServer {
         // which protocol it speaks, and it sends its `Hello` — its key, its
         // proof and what it has to say about itself — only once this proof
         // matched the fingerprint it pinned.
-        let (mut send, recv, data) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        let (mut send, recv, data) = tokio::time::timeout_at(deadline, async {
             let (mut send, mut recv) = connection.accept_bi().await.map_err(|e| {
                 ProxyError::Signaling(format!("Failed to accept handshake stream: {e}"))
             })?;
@@ -495,7 +498,27 @@ impl ProxyServer {
         // server behavior — including the duplicate-server self-block below. The
         // ALPN is not a credential, so without the signature gate an
         // unauthenticated peer could trip self-block + shutdown.
-        let auth = self.verify_client_auth(&hello, &connection).await;
+        //
+        // The look for the client's key is the one wait in this, on a store
+        // that may be slow to answer, and any peer can start it. It has what
+        // is left of the handshake's time, and ends with the connection, so
+        // that the handler and its place among the server's connections are
+        // given back either way.
+        let auth = tokio::select! {
+            auth = self.verify_client_auth(&hello, &connection) => auth,
+            _ = tokio::time::sleep_until(deadline) => {
+                log::warn!("Rejecting {remote_id}: the look for its key did not finish in time");
+                connection.close(1u32.into(), b"handshake timed out");
+                return Err(ProxyError::Signaling(
+                    "timed out looking the client up".into(),
+                ));
+            }
+            closed = connection.closed() => {
+                return Err(ProxyError::ConnectionLost(format!(
+                    "closed during the handshake: {closed}"
+                )));
+            }
+        };
         let blocked = self.is_client_blocked(&remote_id);
         let (client_key, authorized_until) = match auth {
             ClientAuth::Admitted { key, until } if !blocked => (key, until),

@@ -3308,6 +3308,48 @@ async fn only_the_holder_of_an_expired_key_is_told_it_expired() {
     );
 }
 
+/// Looking the client up is part of the handshake and under its deadline: a
+/// store that does not answer ends the handshake there, and with it the
+/// handler and the place it holds among the server's connections, rather
+/// than when the store answers at last.
+#[tokio::test]
+async fn a_client_lookup_that_does_not_answer_ends_the_handshake() {
+    let (server_addr, store, _server) = spawn_expiring_server("expiring-slow-lookup").await;
+    let key = ClientKey::generate().unwrap();
+    store.set(&key, crate::auth::testing::in_ms(3_600_000));
+    // Well past the handshake's 10 seconds, which are waited out for real:
+    // an endpoint's own tasks keep a paused clock from running ahead. (The
+    // lookup itself is on a thread the runtime waits for at the test's end.)
+    store.set_delay(Duration::from_secs(16));
+
+    let endpoint = loopback_endpoint(SecretKey::generate(), false).await;
+    let conn = with_timeout(endpoint.connect(server_addr, ALPN))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let (mut send, _recv) = open_auth_stream(&conn).await;
+    let signature = crate::auth::sign_client_proof(&key, &conn).unwrap();
+    let hello = Hello::new(key.public_str(), signature, 1);
+    signaling::write_message(&mut send, &signaling::encode_hello(&hello).unwrap())
+        .await
+        .unwrap();
+    send.flush().await.unwrap();
+
+    let closed = tokio::time::timeout(Duration::from_secs(14), conn.closed())
+        .await
+        .expect("the server must give the handshake up at its deadline");
+    let iroh::endpoint::ConnectionError::ApplicationClosed(close) = &closed else {
+        panic!("the server must close the connection itself: {closed}");
+    };
+    assert_eq!(close.error_code, 1u32.into());
+    assert_eq!(&close.reason[..], b"handshake timed out");
+    assert!(
+        started.elapsed() >= Duration::from_secs(9),
+        "closed before the deadline: {:?}",
+        started.elapsed()
+    );
+}
+
 /// A client that is connected when its authorization expires is
 /// disconnected then, with the close code for it, and refused when it comes
 /// back.
