@@ -1,5 +1,5 @@
 //! `flextunnel server clients`: the clients of a running server whose client
-//! authorizations expire (`expiring_clients_db`), added, renewed, listed and
+//! authorizations expire (`expiring_clients_db`), added, given a new date, listed and
 //! removed by asking that server, over its control channel
 //! (`server_control.rs`).
 //!
@@ -39,7 +39,7 @@ pub enum ClientsAction {
         /// `flexaccess-keys show-client-key` prints it.
         public_key_id: PublicKeyId,
         /// A name for the client, to tell it by and to name it with in
-        /// `renew` and `remove`: letters, digits and hyphens, 63 at most
+        /// `set-expiry` and `remove`: letters, digits and hyphens, 63 at most
         /// (one DNS label, as a destination's name is), kept in lowercase.
         #[arg(long, value_parser = client_name_arg)]
         name: Option<String>,
@@ -48,14 +48,16 @@ pub enum ClientsAction {
         #[command(flatten)]
         server: Server,
     },
-    /// Set a new date on a client, expired or not, at most 30 days ahead. A
-    /// connected client stays connected; an expired one can connect again.
+    /// Move a client's date, expired or not: later or earlier by a duration,
+    /// or to a date and time. The new date is ahead of now, by 30 days at
+    /// most. A connected client stays connected; an expired one can connect
+    /// again.
     #[command(arg_required_else_help = true)]
-    Renew {
+    SetExpiry {
         /// The client's name or its public key ID.
         client: String,
         #[command(flatten)]
-        expiry: Expiry,
+        change: ExpiryChange,
         #[command(flatten)]
         server: Server,
     },
@@ -115,21 +117,56 @@ pub struct Expiry {
 }
 
 impl Expiry {
-    /// What to ask the server for. A time is asked for as its whole second,
-    /// which is what the server keeps: the date it checks is then the date
-    /// it stores, and a time later in the present second does not pass for
-    /// one ahead.
+    /// What to ask the server for.
     fn asked(&self) -> Result<Asked> {
         match (self.for_duration, self.until) {
             (Some(duration), None) => Ok(Asked::ForSecs(duration.as_secs())),
-            (None, Some(until)) => match u64::try_from(until.as_second()) {
-                Ok(second) => Ok(Asked::Until(second)),
-                // Before 1970.
-                Err(_) => bail!("--until {until} is not in the future"),
-            },
+            (None, Some(until)) => Ok(Asked::Until(until_second(until)?)),
             // clap's group lets through exactly one.
             _ => bail!("Give the date with --for or --until"),
         }
+    }
+}
+
+/// What `set-expiry` does to the date a client has: one of the two, always.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub struct ExpiryChange {
+    /// How much later (+) or earlier (-) than the date the client has: a
+    /// sign, a number and a unit, `m`, `h`, `d` or `w` (+7d, -12h, +2w).
+    /// Later is counted from now for a client whose date has passed.
+    #[arg(
+        long,
+        value_name = "CHANGE",
+        allow_hyphen_values = true,
+        value_parser = parse_change
+    )]
+    by: Option<i64>,
+    /// The date and time itself, RFC 3339 (2027-01-31T17:00:00Z).
+    #[arg(long, value_name = "TIME")]
+    until: Option<Timestamp>,
+}
+
+impl ExpiryChange {
+    /// What to ask the server for.
+    fn asked(&self) -> Result<server_control::ExpiryChange> {
+        match (self.by, self.until) {
+            (Some(secs), None) => Ok(server_control::ExpiryChange::BySecs(secs)),
+            (None, Some(until)) => Ok(server_control::ExpiryChange::Until(until_second(until)?)),
+            // clap's group lets through exactly one.
+            _ => bail!("Give the date with --by or --until"),
+        }
+    }
+}
+
+/// An `--until` time as the server is asked for it: its whole second, which
+/// is what the server keeps. The date it checks is then the date it stores,
+/// and a time later in the present second does not pass for one ahead.
+fn until_second(until: Timestamp) -> Result<u64> {
+    match u64::try_from(until.as_second()) {
+        Ok(second) => Ok(second),
+        // Before 1970.
+        Err(_) => bail!("--until {until} is not in the future"),
     }
 }
 
@@ -144,8 +181,32 @@ fn client_name_arg(text: &str) -> Result<String, String> {
 
 /// A `--for` value: a whole number and one unit.
 fn parse_duration(text: &str) -> Result<Duration, String> {
-    let expected = "expected a number and a unit, m, h, d or w: 90m, 12h, 30d, 2w";
-    let text = text.trim();
+    duration(
+        text.trim(),
+        "expected a number and a unit, m, h, d or w: 90m, 12h, 30d, 2w",
+    )
+}
+
+/// A `--by` value: a sign, a whole number and one unit, as the seconds it
+/// moves a date by, later (`+`) or earlier (`-`). The sign is not left out:
+/// it is what tells a date moved from a date counted from now, which `--for`
+/// gives a new client.
+fn parse_change(text: &str) -> Result<i64, String> {
+    let expected = "expected + or -, a number and a unit, m, h, d or w: +7d, -12h, +2w";
+    let (earlier, amount) = match text.trim().split_at_checked(1) {
+        Some(("+", amount)) => (false, amount),
+        Some(("-", amount)) => (true, amount),
+        _ => return Err(expected.into()),
+    };
+    let secs =
+        i64::try_from(duration(amount, expected)?.as_secs()).map_err(|_| "too long".to_string())?;
+    Ok(if earlier { -secs } else { secs })
+}
+
+/// A whole number and one unit; anything else is refused as `expected` says.
+/// The number is digits alone: with a sign of its own, which an integer may
+/// be read with, a duration would pass for a change (`--by`).
+fn duration(text: &str, expected: &str) -> Result<Duration, String> {
     let Some(unit) = text.chars().next_back() else {
         return Err(expected.into());
     };
@@ -156,9 +217,11 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
         'w' => WEEK,
         _ => return Err(expected.into()),
     };
-    let count: u64 = text[..text.len() - unit.len_utf8()]
-        .parse()
-        .map_err(|_| expected.to_string())?;
+    let count = &text[..text.len() - unit.len_utf8()];
+    if !count.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(expected.into());
+    }
+    let count: u64 = count.parse().map_err(|_| expected.to_string())?;
     count
         .checked_mul(unit_seconds)
         .map(Duration::from_secs)
@@ -199,13 +262,13 @@ impl ClientsAction {
                 };
                 (server.server, request, false)
             }
-            ClientsAction::Renew {
+            ClientsAction::SetExpiry {
                 client,
-                expiry,
+                change,
                 server,
             } => {
-                let expiry = expiry.asked()?;
-                (server.server, Request::Renew { client, expiry }, false)
+                let change = change.asked()?;
+                (server.server, Request::SetExpiry { client, change }, false)
             }
             ClientsAction::List {
                 expired,
@@ -260,8 +323,8 @@ fn report(request: &Request, response: Response, json: bool, now: SystemTime) ->
             client.label(),
             dated(client.expires_at, now)
         ),
-        Response::Renewed { before, after } => format!(
-            "Renewed {}: it was authorized until {}, and is now until {}.\n",
+        Response::ExpirySet { before, after } => format!(
+            "{} was authorized until {}, and is now until {}.\n",
             after.label(),
             dated(before.expires_at, now),
             dated(after.expires_at, now)
@@ -401,6 +464,14 @@ mod tests {
         .asked()
     }
 
+    fn change(by: Option<&str>, until: Option<&str>) -> Result<server_control::ExpiryChange> {
+        ExpiryChange {
+            by: by.map(|text| parse_change(text).unwrap()),
+            until: until.map(|text| text.parse().unwrap()),
+        }
+        .asked()
+    }
+
     fn clients() -> [Client; 2] {
         [
             Client {
@@ -425,12 +496,59 @@ mod tests {
         assert_eq!(secs("2w"), Ok(14 * 86400));
         assert_eq!(secs(" 1d "), Ok(86400));
         for bad in [
-            "", "30", "d", "30 d", "1.5d", "-1d", "30days", "1d12h", "30s", "30D", "１d",
+            "", "30", "d", "30 d", "1.5d", "-1d", "+1d", "30days", "1d12h", "30s", "30D", "１d",
         ] {
             assert!(parse_duration(bad).is_err(), "{bad:?} must be refused");
         }
         assert!(parse_duration("99999999999999999999d").is_err());
         assert!(parse_duration(&format!("{}w", u64::MAX / 2)).is_err());
+    }
+
+    /// A change to a date says which way it goes: a sign, then a duration
+    /// as `--for` takes one.
+    #[test]
+    fn a_change_is_a_sign_and_a_duration() {
+        assert_eq!(parse_change("+7d"), Ok(7 * 86400));
+        assert_eq!(parse_change("-7d"), Ok(-7 * 86400));
+        assert_eq!(parse_change("-90m"), Ok(-90 * 60));
+        assert_eq!(parse_change("+12h"), Ok(12 * 3600));
+        assert_eq!(parse_change(" +2w "), Ok(14 * 86400));
+        assert_eq!(parse_change("-0d"), Ok(0));
+        for bad in [
+            "", "+", "-", "7d", "+d", "+7", "++7d", "+-7d", "--7d", "-+7d", "+ 7d", "+7 d", "±7d",
+            "+1.5d", "+7days", "+1d12h", "+30s", "+7D", "＋7d", "+１d",
+        ] {
+            let error = parse_change(bad).expect_err(bad);
+            assert!(error.starts_with("expected + or -"), "{bad:?}: {error}");
+        }
+        assert_eq!(
+            parse_change("+99999999999999999999d"),
+            Err("expected + or -, a number and a unit, m, h, d or w: +7d, -12h, +2w".into())
+        );
+        for too_long in [
+            format!("+{}w", u64::MAX / 2),
+            format!("-{}m", u64::MAX / 60),
+        ] {
+            assert_eq!(parse_change(&too_long), Err("too long".into()));
+        }
+    }
+
+    /// `set-expiry` asks the server for the change it was given, or for a time
+    /// as the second it would be stored as.
+    #[test]
+    fn a_new_date_is_asked_for_as_a_change_or_a_whole_second() {
+        use server_control::ExpiryChange::{BySecs, Until};
+        assert_eq!(
+            change(Some("+12h"), None).unwrap(),
+            BySecs(12 * HOUR as i64)
+        );
+        assert_eq!(change(Some("-2w"), None).unwrap(), BySecs(-2 * WEEK as i64));
+        assert_eq!(
+            change(None, Some("2027-01-01T00:00:00.999Z")).unwrap(),
+            Until(NOW)
+        );
+        let error = change(None, Some("1969-12-31T23:59:59Z")).unwrap_err();
+        assert!(error.to_string().contains("not in the future"), "{error}");
     }
 
     /// The server is asked for what the command was given: a duration to
@@ -577,7 +695,7 @@ mod tests {
             }),
             "Authorized laptop (mldsa87-id:bbbb) until 2027-01-13T00:00:00Z (in 12d).\n"
         );
-        let renewed = print(Response::Renewed {
+        let set = print(Response::ExpirySet {
             before: expired.clone(),
             after: Client {
                 expires_at: now() + 2 * DAYS,
@@ -585,9 +703,9 @@ mod tests {
             },
         });
         assert_eq!(
-            renewed,
-            "Renewed mldsa87-id:aaaa: it was authorized until 2026-12-31T00:00:00Z (expired 1d \
-             ago), and is now until 2027-01-03T00:00:00Z (in 2d).\n"
+            set,
+            "mldsa87-id:aaaa was authorized until 2026-12-31T00:00:00Z (expired 1d ago), and is \
+             now until 2027-01-03T00:00:00Z (in 2d).\n"
         );
         assert!(print(Response::Removed { client: expired }).starts_with("Removed mldsa87-id:"));
 

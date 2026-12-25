@@ -126,7 +126,8 @@ enum ServerAction {
         /// file: every client is admitted until its own date, at most 30 days
         /// ahead, and is disconnected when it passes. The server keeps them
         /// in this file, which it creates; `flextunnel server clients` asks
-        /// the running server to add, renew, list and remove them.
+        /// the running server to add and list them, set their dates and
+        /// remove them.
         #[arg(long, value_name = "FILE", conflicts_with = "authorized_clients_file")]
         expiring_clients_db: Option<PathBuf>,
         /// Custom relay server URL(s) for failover (repeatable).
@@ -170,8 +171,8 @@ enum ServerAction {
         quick: bool,
     },
     /// Manage the clients of a running server whose client authorizations
-    /// expire (its `expiring_clients_db`): add, renew, list and remove them
-    /// by asking that server, named with --server by the EndpointId it logs
+    /// expire (its `expiring_clients_db`): add and list them, set their dates
+    /// and remove them, by asking that server, named with --server by the EndpointId it logs
     /// at startup. Run as the user the server runs as.
     #[command(arg_required_else_help = true)]
     Clients {
@@ -750,8 +751,9 @@ fn expiring_clients(
     );
     if clients == expired {
         log::warn!(
-            "No client is authorized right now: every client is refused until one is added or \
-             renewed (flextunnel server clients add <PUBLIC_KEY_ID> --for 30d --server {own_id})."
+            "No client is authorized right now: every client is refused until one is added \
+             (flextunnel server clients add <PUBLIC_KEY_ID> --for 30d --server {own_id}) or given \
+             a date ahead (flextunnel server clients set-expiry)."
         );
     }
     Ok((auth::AuthorizedClients::expiring(db), control))
@@ -1352,20 +1354,42 @@ mod cli_tests {
     #[test]
     fn clients_commands_need_a_date_given_one_way() {
         let (id, server) = (client_id(1), server_id());
-        for action in [&["add", &id][..], &["renew", "laptop"]] {
+        // A new client's date is counted from now (`--for`); `set-expiry` moves
+        // the date the client has (`--by`), and neither takes the other's.
+        for (action, [relative, good], other, bad) in [
+            (
+                &["add", &id][..],
+                ["--for", "1d"],
+                "--by",
+                ["soon", "30", "+1d"],
+            ),
+            (
+                &["set-expiry", "laptop"],
+                ["--by", "+1d"],
+                "--for",
+                ["soon", "+30", "1d"],
+            ),
+        ] {
             let with = |rest: &[&str]| clients(&[action, &["--server", &server], rest].concat());
             assert_eq!(clap_kind(with(&[])), ErrorKind::MissingRequiredArgument);
             assert_eq!(
-                clap_kind(with(&["--for", "1d", "--until", "2027-01-01T00:00:00Z"])),
+                clap_kind(with(&[relative, good, "--until", "2027-01-01T00:00:00Z"])),
                 ErrorKind::ArgumentConflict
             );
-            for bad in [
-                &["--for", "soon"][..],
-                &["--for", "30"],
-                &["--until", "tomorrow"],
-                &["--until", "2027-01-01"],
-            ] {
-                assert_eq!(clap_kind(with(bad)), ErrorKind::ValueValidation, "{bad:?}");
+            assert_eq!(clap_kind(with(&[other, "1d"])), ErrorKind::UnknownArgument);
+            for bad in bad {
+                assert_eq!(
+                    clap_kind(with(&[relative, bad])),
+                    ErrorKind::ValueValidation,
+                    "{relative} {bad}"
+                );
+            }
+            for bad in ["tomorrow", "2027-01-01"] {
+                assert_eq!(
+                    clap_kind(with(&["--until", bad])),
+                    ErrorKind::ValueValidation,
+                    "--until {bad}"
+                );
             }
         }
         // A mistyped public key ID is refused where it is read.
@@ -1392,7 +1416,9 @@ mod cli_tests {
         let (server, other) = (server.as_str(), other.as_str());
         for args in [
             vec!["add", &id, "--for", "1d"],
-            vec!["renew", "laptop", "--for", "1d"],
+            vec!["set-expiry", "laptop", "--by", "+1d"],
+            vec!["set-expiry", "laptop", "--by", "-1d"],
+            vec!["set-expiry", "laptop", "--by=-1d"],
             vec!["list", "--json"],
             vec!["remove", "laptop"],
         ] {

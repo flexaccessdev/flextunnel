@@ -37,7 +37,7 @@ authorized_clients_file = "./authorized_clients"
 # the user it runs as, naming it by the EndpointId it logs at startup; nothing
 # needs a restart:
 #   flextunnel server clients add <PUBLIC_KEY_ID> --name laptop --for 30d --server <ENDPOINT_ID>
-#   flextunnel server clients renew laptop --for 30d --server <ENDPOINT_ID>
+#   flextunnel server clients set-expiry laptop --by +7d --server <ENDPOINT_ID>
 #   flextunnel server clients list --server <ENDPOINT_ID>
 #   flextunnel server clients remove laptop --server <ENDPOINT_ID>
 # expiring_clients_db = "./clients.db"

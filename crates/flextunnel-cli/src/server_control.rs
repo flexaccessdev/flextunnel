@@ -2,10 +2,10 @@
 //! running `flextunnel server start` whose client authorizations expire.
 //!
 //! The server is the only process that opens its expiring-clients database
-//! (`clients_db.rs`). The commands ask it to add, renew, list and remove
-//! clients over this channel, and so act on the clients of the server they
-//! name and of no other: there is no file for a command to find, and none it
-//! could find wrongly.
+//! (`clients_db.rs`). The commands ask it to add and list clients, set their
+//! dates and remove them over this channel, and so act on the clients of the
+//! server they name and of no other: there is no file for a command to find,
+//! and none it could find wrongly.
 //!
 //! Transport: a Unix domain socket
 //! (`~/.config/flextunnel/server-<instance key>.sock`) or a Windows named pipe
@@ -74,7 +74,10 @@ pub enum Request {
     },
     /// Set a new date on the client `client` names, by its name or its
     /// public key ID.
-    Renew { client: String, expiry: Expiry },
+    SetExpiry {
+        client: String,
+        change: ExpiryChange,
+    },
     /// A page of the clients `show` picks, the one that expires soonest
     /// first: up to `limit` of them ([`LIST_LIMIT_MAX`] at most) past the
     /// first `offset`.
@@ -106,13 +109,26 @@ pub enum Expiry {
     Until(u64),
 }
 
+/// What `set-expiry` does to the date a client has, as the command was given
+/// it. The server makes the new date of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiryChange {
+    /// Moves it so many seconds later, or earlier if negative. Later is
+    /// counted from when the server reads the request if the date has
+    /// passed by then: what an expired client is given is time from now.
+    BySecs(i64),
+    /// Sets it to this second of Unix time.
+    Until(u64),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "resp", rename_all = "snake_case")]
 pub enum Response {
     Added {
         client: Client,
     },
-    Renewed {
+    ExpirySet {
         before: Client,
         after: Client,
     },
@@ -195,38 +211,89 @@ impl Expiry {
     /// further than [`MAX_AUTHORIZATION`]. `now` is a whole second, and so is
     /// the date: the precision dates are stored in.
     fn date(self, now: SystemTime) -> Result<SystemTime> {
-        let latest = now + MAX_AUTHORIZATION;
-        let limit = || {
-            format!(
-                "an authorization runs {} days at most",
-                MAX_AUTHORIZATION.as_secs() / DAY
-            )
-        };
         match self {
             Expiry::ForSecs(0) => bail!("--for needs a duration longer than nothing"),
             Expiry::ForSecs(secs) if secs > MAX_AUTHORIZATION.as_secs() => {
                 bail!("--for {} is too long: {}", span(secs), limit())
             }
             Expiry::ForSecs(secs) => Ok(now + Duration::from_secs(secs)),
-            Expiry::Until(seconds) => {
-                let date = UNIX_EPOCH
-                    .checked_add(Duration::from_secs(seconds))
-                    .context("--until is out of range")?;
-                if date <= now {
-                    bail!("--until {} is not in the future", timestamp(date));
-                }
-                if date > latest {
-                    bail!(
-                        "--until {} is too far ahead: {}, so no later than {}",
-                        timestamp(date),
-                        limit(),
-                        timestamp(latest)
-                    );
-                }
-                Ok(date)
-            }
+            Expiry::Until(seconds) => until_date(seconds, now),
         }
     }
+}
+
+impl ExpiryChange {
+    /// The date this makes of `was`, the date a client has, at `now`: in the
+    /// future, and no further than [`MAX_AUTHORIZATION`], as any date a
+    /// command sets is. Both are whole seconds, and so is the date.
+    fn date(self, was: SystemTime, now: SystemTime) -> Result<SystemTime> {
+        let secs = match self {
+            ExpiryChange::Until(seconds) => return until_date(seconds, now),
+            ExpiryChange::BySecs(0) => bail!("--by needs a duration longer than nothing"),
+            ExpiryChange::BySecs(secs) => secs,
+        };
+        let by = Duration::from_secs(secs.unsigned_abs());
+        if secs > 0 && by > MAX_AUTHORIZATION {
+            bail!("--by +{} is too long: {}", span(by.as_secs()), limit());
+        }
+        let (sign, date) = if secs > 0 {
+            // Time added to a date that has passed is added to now: `+7d`
+            // gives an expired client seven days, not seven days less the
+            // time it has been expired.
+            ('+', was.max(now).checked_add(by))
+        } else {
+            ('-', was.checked_sub(by))
+        };
+        let change = format!("--by {sign}{}", span(by.as_secs()));
+        let date = date.with_context(|| format!("{change} is out of range"))?;
+        if date <= now {
+            bail!(
+                "{change} would end the authorization at {}, which is not in the future; a \
+                 client is cut off by removing it",
+                timestamp(date)
+            );
+        }
+        let latest = now + MAX_AUTHORIZATION;
+        if date > latest {
+            bail!(
+                "{change} would end the authorization at {}, which is too far ahead: {}, so no \
+                 later than {}",
+                timestamp(date),
+                limit(),
+                timestamp(latest)
+            );
+        }
+        Ok(date)
+    }
+}
+
+/// `an authorization runs 30 days at most`.
+fn limit() -> String {
+    format!(
+        "an authorization runs {} days at most",
+        MAX_AUTHORIZATION.as_secs() / DAY
+    )
+}
+
+/// The date `--until` gave as `seconds` of Unix time, if at `now` it is in
+/// the future and no further than [`MAX_AUTHORIZATION`].
+fn until_date(seconds: u64, now: SystemTime) -> Result<SystemTime> {
+    let date = UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds))
+        .context("--until is out of range")?;
+    if date <= now {
+        bail!("--until {} is not in the future", timestamp(date));
+    }
+    let latest = now + MAX_AUTHORIZATION;
+    if date > latest {
+        bail!(
+            "--until {} is too far ahead: {}, so no later than {}",
+            timestamp(date),
+            limit(),
+            timestamp(latest)
+        );
+    }
+    Ok(date)
 }
 
 /// `29d 23h`, `3h 05m`, `4m 10s`, `12s`.
@@ -375,15 +442,15 @@ fn handle(clients: &ClientsDb, request: Request, now: SystemTime) -> Result<Resp
             );
             Response::Added { client }
         }
-        Request::Renew { client, expiry } => {
-            let (before, after) = clients.renew(&client, expiry.date(now)?)?;
+        Request::SetExpiry { client, change } => {
+            let (before, after) = clients.set_expiry(&client, |was| change.date(was, now))?;
             log::info!(
-                "Client {} renewed, authorized until {} (it was until {})",
+                "Client {} now authorized until {} (it was until {})",
                 after.label(),
                 timestamp(after.expires_at),
                 timestamp(before.expires_at)
             );
-            Response::Renewed { before, after }
+            Response::ExpirySet { before, after }
         }
         Request::List {
             show,
@@ -498,7 +565,16 @@ mod tests {
     }
 
     fn until(date: SystemTime) -> Expiry {
-        Expiry::Until(date.duration_since(UNIX_EPOCH).unwrap().as_secs())
+        Expiry::Until(unix(date))
+    }
+
+    fn unix(date: SystemTime) -> u64 {
+        date.duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    /// A date moved by so many days, later or (negative) earlier.
+    fn by_days(days: i64) -> ExpiryChange {
+        ExpiryChange::BySecs(days * DAY as i64)
     }
 
     /// The public key ID of a client key made from `seed`.
@@ -552,6 +628,85 @@ mod tests {
         assert!(Expiry::Until(u64::MAX).date(now()).is_err());
     }
 
+    /// A change by a duration moves the date the client has, either way,
+    /// and counts time added to a date that has passed from now.
+    #[test]
+    fn a_change_moves_the_date_a_client_has() {
+        let was = now() + 10 * DAYS;
+        assert_eq!(by_days(7).date(was, now()).unwrap(), was + 7 * DAYS);
+        assert_eq!(by_days(-7).date(was, now()).unwrap(), was - 7 * DAYS);
+        assert_eq!(
+            ExpiryChange::BySecs(-90).date(was, now()).unwrap(),
+            was - Duration::from_secs(90)
+        );
+        assert!(ExpiryChange::BySecs(0).date(was, now()).is_err());
+
+        // Expired, a day ago or at this very second: seven days from now.
+        for passed in [now() - DAYS, now() - 400 * DAYS, now()] {
+            assert_eq!(by_days(7).date(passed, now()).unwrap(), now() + 7 * DAYS);
+        }
+
+        // A date and time replaces the date, whatever it was.
+        let date = ExpiryChange::Until(unix(now() + DAYS));
+        for was in [was, now() - DAYS] {
+            assert_eq!(date.date(was, now()).unwrap(), now() + DAYS);
+        }
+    }
+
+    /// No new date ends an authorization in the past or at the present
+    /// second, nor more than 30 days ahead: the date is left for the
+    /// command to be given again.
+    #[test]
+    fn a_new_date_is_ahead_by_thirty_days_at_most() {
+        let was = now() + 10 * DAYS;
+        assert_eq!(by_days(20).date(was, now()).unwrap(), now() + 30 * DAYS);
+        for too_long in [
+            ExpiryChange::BySecs(20 * DAY as i64 + 1),
+            by_days(21),
+            by_days(300),
+            ExpiryChange::BySecs(i64::MAX),
+            ExpiryChange::Until(unix(now() + 31 * DAYS)),
+        ] {
+            let err = too_long.date(was, now()).unwrap_err().to_string();
+            assert!(err.contains("30 days at most"), "{too_long:?}: {err}");
+        }
+        let err = by_days(21).date(was, now()).unwrap_err().to_string();
+        assert!(
+            err.starts_with("--by +21d would end the authorization at 2027-02-01T00:00:00Z"),
+            "{err}"
+        );
+        assert!(err.contains("no later than 2027-01-31T00:00:00Z"), "{err}");
+        // Expired, the 30 days are all there to give.
+        assert!(by_days(30).date(now() - DAYS, now()).is_ok());
+        assert!(by_days(31).date(now() - DAYS, now()).is_err());
+
+        assert_eq!(
+            ExpiryChange::BySecs(-(10 * DAY as i64) + 1)
+                .date(was, now())
+                .unwrap(),
+            now() + Duration::from_secs(1)
+        );
+        for (was, too_early) in [
+            (was, by_days(-10)),
+            (was, by_days(-11)),
+            (was, ExpiryChange::BySecs(i64::MIN)),
+            (was, ExpiryChange::Until(unix(now()))),
+            // Already expired: no earlier date is ahead.
+            (now() - DAYS, ExpiryChange::BySecs(-60)),
+        ] {
+            let err = too_early.date(was, now()).unwrap_err().to_string();
+            assert!(
+                err.contains("not in the future") || err.contains("out of range"),
+                "{too_early:?}: {err}"
+            );
+        }
+        let err = by_days(-11).date(was, now()).unwrap_err().to_string();
+        assert!(
+            err.starts_with("--by -11d would end the authorization at 2026-12-31T00:00:00Z"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn an_until_date_is_in_the_future() {
         assert_eq!(
@@ -602,9 +757,16 @@ mod tests {
         };
         let json = serde_json::to_string(&add).unwrap();
         assert!(json.contains("\"expiry\":{\"for_secs\":60}"), "{json}");
-        let renew = Request::Renew {
+        let moved = Request::SetExpiry {
             client: "laptop".into(),
-            expiry: Expiry::Until(1_798_761_600),
+            change: ExpiryChange::BySecs(-3600),
+        };
+        let json = serde_json::to_string(&moved).unwrap();
+        assert!(json.contains("\"cmd\":\"set_expiry\""), "{json}");
+        assert!(json.contains("\"change\":{\"by_secs\":-3600}"), "{json}");
+        let set = Request::SetExpiry {
+            client: "laptop".into(),
+            change: ExpiryChange::Until(1_798_761_600),
         };
         let remove = Request::Remove {
             client: "laptop".into(),
@@ -616,7 +778,7 @@ mod tests {
         };
         let json = serde_json::to_string(&list).unwrap();
         assert!(json.contains("\"show\":\"not_expired\""), "{json}");
-        for request in [add, renew, list, remove] {
+        for request in [add, moved, set, list, remove] {
             let json = serde_json::to_string(&request).unwrap();
             let _: Request = serde_json::from_str(&json).unwrap();
         }
@@ -682,10 +844,10 @@ mod tests {
         }
     }
 
-    fn renew(client: &str, expiry: Expiry) -> Request {
-        Request::Renew {
+    fn set_expiry(client: &str, change: ExpiryChange) -> Request {
+        Request::SetExpiry {
             client: client.to_string(),
-            expiry,
+            change,
         }
     }
 
@@ -705,13 +867,17 @@ mod tests {
     }
 
     /// The four requests against one server, as an operator's commands send
-    /// them, with the 30-day limit holding for `add` and `renew` alike, given
-    /// as a duration or as a date.
+    /// them, with the 30-day limit holding for `add` and `set-expiry` alike,
+    /// given as a duration or as a date, and `set-expiry` moving the date the
+    /// client has.
     #[tokio::test]
     async fn clients_are_managed_through_the_servers_channel() {
         let served = Served::start("manage");
         let (laptop, phone) = (client_id(1), client_id(2));
         let from_now = |days: u64| until(SystemTime::now() + Duration::from_secs(days * DAY));
+        let to_from_now = |days: u64| {
+            ExpiryChange::Until(unix(SystemTime::now() + Duration::from_secs(days * DAY)))
+        };
         let too_long = |result: Result<Response>| {
             let error = result
                 .expect_err("more than 30 days must be refused")
@@ -719,7 +885,7 @@ mod tests {
             assert!(error.contains("30 days at most"), "{error}");
         };
 
-        // Nothing is there to renew or remove.
+        // Nothing is there to set a date on or remove.
         match served.ask(list()).await.unwrap() {
             Response::Clients { clients, total } => {
                 assert!(clients.is_empty());
@@ -727,12 +893,7 @@ mod tests {
             }
             other => panic!("expected Clients, got {other:?}"),
         }
-        assert!(
-            served
-                .ask(renew("laptop", Expiry::ForSecs(DAY)))
-                .await
-                .is_err()
-        );
+        assert!(served.ask(set_expiry("laptop", by_days(1))).await.is_err());
         assert!(served.ask(remove("laptop")).await.is_err());
 
         // Past the limit, `add` adds nothing.
@@ -771,7 +932,7 @@ mod tests {
             }
             other => panic!("expected Clients, got {other:?}"),
         }
-        // The same client again is `renew`'s to do; so is a taken name, and
+        // The same client again is `set-expiry`'s to do; so is a taken name, and
         // a public key ID that is none is no client.
         let again = served.ask(add(&laptop, "", Expiry::ForSecs(DAY))).await;
         assert!(again.unwrap_err().to_string().contains("already a client"));
@@ -799,34 +960,54 @@ mod tests {
         );
         assert_eq!(served.dates(), added);
 
-        // Past the limit, `renew` leaves the date as it was.
-        too_long(served.ask(renew("laptop", Expiry::ForSecs(5 * WEEK))).await);
-        too_long(served.ask(renew(&phone, from_now(400))).await);
+        // Past the limit, `set-expiry` leaves the date as it was: the laptop has
+        // its 30 days, and the phone's one more would be 31.
+        too_long(served.ask(set_expiry("laptop", by_days(1))).await);
+        too_long(served.ask(set_expiry(&phone, by_days(30))).await);
+        too_long(served.ask(set_expiry(&phone, to_from_now(400))).await);
+        // So it does when the date would no longer be ahead.
+        for (client, into_the_past) in [(phone.as_str(), by_days(-2)), ("laptop", by_days(-30))] {
+            let error = served
+                .ask(set_expiry(client, into_the_past))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("not in the future"), "{error}");
+        }
         assert_eq!(served.dates(), added);
 
-        // A renewal counts from now, whatever was left: here it shortens.
+        // A change moves the date the client has, earlier or later, by
+        // what it is asked: nothing of what was left is lost or counted
+        // twice.
         match served
-            .ask(renew("laptop", Expiry::ForSecs(2 * DAY)))
+            .ask(set_expiry("laptop", by_days(-28)))
             .await
             .unwrap()
         {
-            Response::Renewed { before, after } => {
+            Response::ExpirySet { before, after } => {
                 assert_eq!(before.expires_at, added[1].1);
-                assert!(after.expires_at < before.expires_at);
+                assert_eq!(after.expires_at, before.expires_at - 28 * DAYS);
             }
-            other => panic!("expected Renewed, got {other:?}"),
+            other => panic!("expected ExpirySet, got {other:?}"),
         }
-        served
-            .ask(renew(&phone, Expiry::ForSecs(3 * DAY)))
+        served.ask(set_expiry(&phone, by_days(2))).await.unwrap();
+        let moved = served.dates();
+        assert_eq!((moved[0].0.as_str(), moved[1].0.as_str()), ("laptop", ""));
+        assert_eq!(moved[0].1, added[1].1 - 28 * DAYS, "30 days left, 2 now");
+        assert_eq!(moved[1].1, added[0].1 + 2 * DAYS, "1 day left, 3 now");
+
+        // A date and time is the date, whatever the client had.
+        let date = whole_seconds(SystemTime::now() + 5 * DAYS);
+        match served
+            .ask(set_expiry("laptop", ExpiryChange::Until(unix(date))))
             .await
-            .unwrap();
-        let renewed = served.dates();
-        assert_eq!(
-            (renewed[0].0.as_str(), renewed[1].0.as_str()),
-            ("laptop", "")
-        );
-        assert!(renewed[0].1 < added[1].1, "30 days left became 2");
-        assert!(renewed[1].1 > added[0].1, "1 day left became 3");
+            .unwrap()
+        {
+            Response::ExpirySet { before, after } => {
+                assert_eq!(before.expires_at, moved[0].1);
+                assert_eq!(after.expires_at, date);
+            }
+            other => panic!("expected ExpirySet, got {other:?}"),
+        }
 
         match served.ask(remove(&phone)).await.unwrap() {
             Response::Removed { client } => assert_eq!(client.public_key_id, phone),
@@ -946,11 +1127,20 @@ mod tests {
         assert_eq!(names(Show::Expired).await, ["tablet"]);
         assert_eq!(names(Show::NotExpired).await, ["phone", "laptop"]);
 
-        // Renewed, the expired one is among the others; removed, in neither.
-        served
-            .ask(renew("tablet", Expiry::ForSecs(3 * DAY)))
-            .await
-            .unwrap();
+        // Expired, a client has no earlier date to be moved to.
+        assert!(served.ask(set_expiry("tablet", by_days(-1))).await.is_err());
+        assert_eq!(names(Show::Expired).await, ["tablet"]);
+
+        // Given time, the expired one is among the others, with the time it
+        // was given counted from now; removed, in neither.
+        let before = whole_seconds(SystemTime::now());
+        match served.ask(set_expiry("tablet", by_days(3))).await.unwrap() {
+            Response::ExpirySet { after, .. } => {
+                assert!(after.expires_at >= before + 3 * DAYS);
+                assert!(after.expires_at <= SystemTime::now() + 3 * DAYS);
+            }
+            other => panic!("expected ExpirySet, got {other:?}"),
+        }
         assert!(names(Show::Expired).await.is_empty());
         assert_eq!(names(Show::NotExpired).await, ["phone", "laptop", "tablet"]);
         served.ask(remove("phone")).await.unwrap();

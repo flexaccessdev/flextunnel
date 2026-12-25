@@ -4,7 +4,7 @@
 //! A SQLite file that the running server opens, and no other process: the
 //! server asks it at every check ([`ExpiringClients`]), and changes it when
 //! `flextunnel server clients` asks the server to, over its control channel
-//! (`server_control.rs`). A client added, renewed or removed is so admitted,
+//! (`server_control.rs`). A client added, given a new date or removed is so admitted,
 //! kept or dropped with no restart, and no command has a database to find.
 //!
 //! Every client has a date (`expires_at` is `NOT NULL`): a server in this mode
@@ -172,14 +172,14 @@ impl ClientsDb {
 
     /// Authorize a new client until `expires_at`, under `name` if it is
     /// given one ([`client_name`]). An ID or a name the database already
-    /// holds is refused: renewing is [`Self::renew`]'s.
+    /// holds is refused: a new date is [`Self::set_expiry`]'s.
     pub fn add(&self, id: &PublicKeyId, name: &str, expires_at: SystemTime) -> Result<Client> {
         let (id, name) = (id.to_string(), client_name(name)?);
         let mut conn = self.conn.lock().expect("clients db lock");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = by_id(&tx, &id)? {
             bail!(
-                "{} is already a client; set a new date with: flextunnel server clients renew",
+                "{} is already a client; set a new date with: flextunnel server clients set-expiry",
                 existing.label()
             );
         }
@@ -197,18 +197,26 @@ impl ClientsDb {
         Ok(added)
     }
 
-    /// Set a new date on the client `selector` names, expired or not. Returns
-    /// the client as it was and as it is.
-    pub fn renew(&self, selector: &str, expires_at: SystemTime) -> Result<(Client, Client)> {
+    /// Set a new date on the client `selector` names, expired or not: the one
+    /// `new_date` makes of the date it has. The date is read and replaced in
+    /// one transaction, so a date counted from is the date replaced; a
+    /// `new_date` that fails leaves it as it was. Returns the client as it
+    /// was and as it is.
+    pub fn set_expiry(
+        &self,
+        selector: &str,
+        new_date: impl FnOnce(SystemTime) -> Result<SystemTime>,
+    ) -> Result<(Client, Client)> {
         let mut conn = self.conn.lock().expect("clients db lock");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before = find(&tx, selector)?;
+        let expires_at = new_date(before.expires_at)?;
         tx.execute(
             "UPDATE clients SET expires_at = ?2 WHERE public_key_id = ?1",
             params![before.public_key_id, unix_seconds(expires_at)?],
         )?;
-        let after =
-            by_id(&tx, &before.public_key_id)?.context("The client just renewed is not there")?;
+        let after = by_id(&tx, &before.public_key_id)?
+            .context("The client just given a date is not there")?;
         tx.commit()?;
         Ok((before, after))
     }
@@ -422,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn clients_are_added_renewed_listed_and_removed() {
+    fn clients_are_added_given_a_date_listed_and_removed() {
         let (_dir, db) = db();
         assert!(db.all().unwrap().is_empty());
 
@@ -434,10 +442,22 @@ mod tests {
         // The one that expires soonest comes first.
         assert_eq!(db.all().unwrap(), [sooner.clone(), later.clone()]);
 
-        let (before, after) = db.renew("laptop", in_seconds(7200)).unwrap();
+        let (before, after) = db.set_expiry("laptop", |_| Ok(in_seconds(7200))).unwrap();
         assert_eq!(before, later);
         assert_eq!(after.expires_at, in_seconds(7200));
         assert_eq!(db.expires_at(&id(1)).unwrap(), Some(in_seconds(7200)));
+
+        // The new date is made of the date the client has; one that is
+        // refused leaves that date.
+        let hour = Duration::from_secs(3600);
+        let (before, after) = db.set_expiry("laptop", |was| Ok(was - hour)).unwrap();
+        assert_eq!(before.expires_at, in_seconds(7200));
+        assert_eq!(after.expires_at, in_seconds(3600));
+        let refused = db
+            .set_expiry("laptop", |_| bail!("not that date"))
+            .unwrap_err();
+        assert_eq!(refused.to_string(), "not that date");
+        assert_eq!(db.expires_at(&id(1)).unwrap(), Some(in_seconds(3600)));
 
         assert_eq!(db.remove(&sooner.public_key_id).unwrap(), sooner);
         assert_eq!(db.all().unwrap(), [after]);
@@ -537,10 +557,10 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_client_is_renewed_like_any_other() {
+    fn an_expired_client_is_given_a_date_like_any_other() {
         let (_dir, db) = db();
         db.add(&id(1), "laptop", in_seconds(-60)).unwrap();
-        let (before, after) = db.renew("laptop", in_seconds(60)).unwrap();
+        let (before, after) = db.set_expiry("laptop", |_| Ok(in_seconds(60))).unwrap();
         assert!(before.expires_at < SystemTime::now());
         assert!(after.expires_at > SystemTime::now());
     }
@@ -551,13 +571,22 @@ mod tests {
         db.add(&id(1), "laptop", in_seconds(60)).unwrap();
         db.add(&id(2), "", in_seconds(60)).unwrap();
 
-        assert!(db.renew("laptop", in_seconds(90)).is_ok());
-        assert!(db.renew(&id(1).to_string(), in_seconds(90)).is_ok());
-        assert!(db.renew(&id(2).to_string(), in_seconds(90)).is_ok());
+        assert!(db.set_expiry("laptop", |_| Ok(in_seconds(90))).is_ok());
+        assert!(
+            db.set_expiry(&id(1).to_string(), |_| Ok(in_seconds(90)))
+                .is_ok()
+        );
+        assert!(
+            db.set_expiry(&id(2).to_string(), |_| Ok(in_seconds(90)))
+                .is_ok()
+        );
 
-        let unknown = db.renew("phone", in_seconds(90)).unwrap_err();
+        let unknown = db.set_expiry("phone", |_| Ok(in_seconds(90))).unwrap_err();
         assert!(unknown.to_string().contains("No client 'phone'"));
-        assert!(db.renew(&id(3).to_string(), in_seconds(90)).is_err());
+        assert!(
+            db.set_expiry(&id(3).to_string(), |_| Ok(in_seconds(90)))
+                .is_err()
+        );
         // An unnamed client is not "the client named nothing".
         assert!(db.remove("").is_err());
         // A mistyped ID is refused as one, not looked up as a name.
@@ -603,11 +632,16 @@ mod tests {
         }
         let added = db.add(&id(100), "  Alice-Laptop ", in_seconds(60)).unwrap();
         assert_eq!(added.name, "alice-laptop");
-        assert_eq!(db.renew("ALICE-laptop", in_seconds(90)).unwrap().1, {
-            let mut renewed = added.clone();
-            renewed.expires_at = in_seconds(90);
-            renewed
-        });
+        assert_eq!(
+            db.set_expiry("ALICE-laptop", |_| Ok(in_seconds(90)))
+                .unwrap()
+                .1,
+            {
+                let mut changed = added.clone();
+                changed.expires_at = in_seconds(90);
+                changed
+            }
+        );
         // The same name in another case is the same name.
         assert!(db.add(&id(101), "LAPTOP", in_seconds(60)).is_err());
 
@@ -691,7 +725,7 @@ mod tests {
 
         db.add(&id(1), "laptop", in_seconds(60)).unwrap();
         assert_eq!(db.expires_at(&id(1)).unwrap(), Some(in_seconds(60)));
-        db.renew("laptop", in_seconds(600)).unwrap();
+        db.set_expiry("laptop", |_| Ok(in_seconds(600))).unwrap();
         assert_eq!(db.expires_at(&id(1)).unwrap(), Some(in_seconds(600)));
         db.remove("laptop").unwrap();
         assert_eq!(db.expires_at(&id(1)).unwrap(), None);

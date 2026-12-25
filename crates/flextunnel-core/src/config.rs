@@ -38,7 +38,7 @@ pub struct ServerConfig {
     /// The expiring-clients database, which puts the server in its other
     /// mode: every client is admitted until its own date, at most
     /// [`MAX_AUTHORIZATION`] ahead, and the dates are set with `flextunnel
-    /// server clients add`/`renew` while the server runs. Not with
+    /// server clients add`/`set-expiry` while the server runs. Not with
     /// `authorized_clients_file`.
     pub expiring_clients_db: Option<PathBuf>,
     /// Custom relay URL(s) for failover.
@@ -505,7 +505,7 @@ fn default_client_config_path() -> Option<PathBuf> {
 }
 
 /// The longest a client's authorization runs on a server whose clients
-/// expire: `flextunnel server clients add` and `renew` set no date further
+/// expire: `flextunnel server clients add` and `set-expiry` set no date further
 /// ahead than this. Fixed, so that a mistyped duration or year cannot
 /// authorize a client for long.
 pub const MAX_AUTHORIZATION: Duration = Duration::from_secs(30 * 24 * 60 * 60);

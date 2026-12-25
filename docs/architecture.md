@@ -153,7 +153,7 @@ setup:
   itself (a `CHECK` constraint), so that a name in the file stays usable
   wherever a later version puts it.
 
-`flextunnel server clients` (`add`, `renew`, `list`, `remove`) changes the
+`flextunnel server clients` (`add`, `set-expiry`, `list`, `remove`) changes the
 clients by asking the running server, over a control channel that only a
 server in this mode serves (`flextunnel-cli/src/server_control.rs`): a Unix
 domain socket, `~/.config/flextunnel/server-<instance key>.sock`, or a Windows
@@ -164,10 +164,16 @@ The instance key is the one in the name of the server's lock file, the start
 of its EndpointId, and a command names its server by that EndpointId
 (`--server`), so a command reaches the clients of the server it names or
 reaches nothing: it reads no config and opens no database. The server makes
-the dates, from its own clock: no date is set more than `MAX_AUTHORIZATION`
-(30 days) from now, asked for as a duration (`--for`) or as a date
-(`--until`), so that a mistyped one cannot authorize a client for long; the
-limit is fixed. It logs every client added, renewed and removed. `list` is
+the dates, from its own clock. `add` is asked for a duration counted from
+then (`--for`) or for a date (`--until`). `set-expiry` is asked for a change
+to the date the client has, later or earlier (`--by +7d`, `--by -12h`), or
+for a date (`--until`); the server reads the client's date and replaces it in
+one transaction, and counts time added to a date that has passed from its
+clock instead, so that `+7d` gives an expired client seven days. No date is
+set more than `MAX_AUTHORIZATION` (30 days) from now, so that a mistyped one
+cannot authorize a client for long, and none at or before now: a client is
+cut off by `remove`. The limit is fixed. It logs every client added, given a
+new date and removed. `list` is
 asked for a page at a time (`--limit`, 100 unless told and 1000 at most, past
 the first `--offset`), of all the clients or of those that have expired or
 have not on the server's clock (`--expired`, `--not-expired`), and answered
@@ -193,27 +199,28 @@ no SQLite. The desktop app's server has only the first mode.
 
 The server asks the store, never a copy of it:
 
-- **at the handshake**, so a client added or renewed is admitted at once. A
-  client that proved a key whose date has passed is told `client
-  authorization expired` in `reject_reason`; a key the store does not hold, or
-  one not proven, gets the same answer as on any server.
+- **at the handshake**, so a client added or given a date ahead is admitted at
+  once. A client that proved a key whose date has passed is told `client
+  authorization expired` in `reject_reason`; a key the store does not hold,
+  or one not proven, gets the same answer as on any server.
 - **while a client is connected**, at its date and every `EXPIRY_RECHECK`
   (60 s) before then (`AuthorizedClients::until_expired`). When the date has
   passed, or the client is gone from the store, the server closes the
-  connection with code 3; a renewal made before the date keeps it. A client
-  removed, or renewed to an earlier date than it connected under, is so
-  dropped within `EXPIRY_RECHECK` of the change rather than at once.
+  connection with code 3; a later date set before the date keeps it. A client
+  removed, or whose date is moved earlier than the one it connected under,
+  is so dropped within `EXPIRY_RECHECK` of the change rather than at once.
 
 A store that cannot be read admits nobody at the handshake, and leaves a
 connected client until the last date it gave. So does one that is slow to
-answer: the look made at a client's date, which is the one that sees a late
-renewal, is waited on for `EXPIRY_ANSWER_WAIT` (1 s) and no longer. Dates
+answer: the look made at a client's date, which is the one that sees a date
+moved late, is waited on for `EXPIRY_ANSWER_WAIT` (1 s) and no longer. Dates
 are compared with the server's own clock.
 
 Nothing about this is on the wire or in the client: any client connects to
 such a server as to any other. Dropped at its date, it reconnects, is
 refused with the reason — a permanent failure, which its status shows — and
-tries again at its retry time, so it comes back by itself once renewed.
+tries again at its retry time, so it comes back by itself once given a date
+ahead.
 Nothing in the messages is secret, so they derive `Debug` plainly.
 
 The `*_instance_nonce` fields are random per-process ids (distinct from the iroh
