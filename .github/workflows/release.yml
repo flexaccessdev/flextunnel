@@ -14,8 +14,6 @@ on:
 permissions:
   contents: write
   packages: write
-  # A failed job cancels the others (.github/actions/cancel-run).
-  actions: write
 
 env:
   GHCR_IMAGE: ghcr.io/flexaccessdev/flextunnel
@@ -190,10 +188,6 @@ jobs:
           name: release-${{ matrix.suffix }}
           path: target/release/flextunnel-${{ matrix.suffix }}
 
-      - name: Cancel the run if this job failed
-        if: failure()
-        uses: ./.github/actions/cancel-run
-
   build-macos:
     needs: setup
     runs-on: ${{ inputs.mac_runner }}
@@ -281,10 +275,6 @@ jobs:
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save release-aarch64-apple-darwin
 
-      - name: Cancel the run if this job failed
-        if: failure()
-        uses: ./.github/actions/cancel-run
-
   build-ios:
     needs: setup
     runs-on: ${{ inputs.mac_runner }}
@@ -324,10 +314,6 @@ jobs:
       - name: Save the cargo target dir (self-hosted runner, restic)
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save release-ios
-
-      - name: Cancel the run if this job failed
-        if: failure()
-        uses: ./.github/actions/cancel-run
 
   # libflextunnel.so, each ABI on a runner with its own CPU (build-android.sh
   # builds no other). package-android merges the halves into one zip.
@@ -371,19 +357,12 @@ jobs:
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save release-android-${{ matrix.abi }}
 
-      - name: Cancel the run if this job failed
-        if: failure()
-        uses: ./.github/actions/cancel-run
-
   # One jniLibs tree for every ABI: the release asset the Android app
   # (../flextunnel-android) pins and downloads.
   package-android:
     needs: build-android
     runs-on: ubuntu-latest
     steps:
-      # For the cancel-run action.
-      - uses: actions/checkout@v7
-
       - uses: actions/download-artifact@v8
         with:
           pattern: android-jnilibs-*
@@ -401,10 +380,6 @@ jobs:
         with:
           name: release-android
           path: libflextunnel-android.zip
-
-      - name: Cancel the run if this job failed
-        if: failure()
-        uses: ./.github/actions/cancel-run
 
   build-windows:
     needs: setup
@@ -445,10 +420,6 @@ jobs:
         with:
           name: release-desktop-windows-amd64
           path: target/release/flextunnel-desktop-windows-amd64.msi
-
-      - name: Cancel the run if this job failed
-        if: failure()
-        uses: ./.github/actions/cancel-run
 
   publish-release:
     needs: [setup, build-linux, build-macos, build-ios, package-android, build-windows]
