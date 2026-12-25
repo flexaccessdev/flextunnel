@@ -65,8 +65,9 @@ Core paths below are relative to `crates/flextunnel-core/src/`.
 | `forwards.rs`, `proxy/forward.rs` | Forward definitions and loopback forward listeners |
 
 `crates/flextunnel-cli/src/` holds command dispatch, client supervision, IPC,
-the read-only terminal panel, and the expiring-clients database with its
-`server clients` commands (`clients_db.rs`, `server_clients.rs`). `flextunnel-desktop` embeds core directly;
+the read-only terminal panel, and the expiring-clients database, the server's
+control channel over it and the `server clients` commands that use that channel
+(`clients_db.rs`, `server_control.rs`, `server_clients.rs`). `flextunnel-desktop` embeds core directly;
 `flextunnel-ffi` exposes it to the iOS app.
 
 ## Connection lifecycle
@@ -140,21 +141,35 @@ setup:
 - `authorized_clients_file`: the clients of the file, loaded at startup and
   admitted until the file changes and the server restarts.
 - `expiring_clients_db`: every client is admitted until its own date. The
-  dates live in a SQLite database that `flextunnel server clients` (`add`,
-  `renew`, `list`, `remove`) writes while the server runs and the server only
-  reads, with SQLite's own file locking between the two processes. Each
-  client's date is `NOT NULL`: this mode has no client that never expires.
-  A row is a public key ID, a date and an optional name, nothing else. The
-  name is one DNS label in lowercase, the rule a destination's name follows,
-  checked by `add` and again by the table itself (a `CHECK` constraint), so
-  that a name in the file stays usable wherever a later version puts it.
-  `add` and `renew` set no date more than `MAX_AUTHORIZATION` (30 days) from
-  now, given as a duration (`--for`) or as a date (`--until`), so that a
-  mistyped one cannot authorize a client for long; the limit is fixed.
+  dates live in a SQLite database that the server process creates and opens,
+  and nothing else does. Each client's date is `NOT NULL`: this mode has no
+  client that never expires. A row is a public key ID, a date and an optional
+  name, nothing else. The name is one DNS label in lowercase, the rule a
+  destination's name follows, checked by the server and again by the table
+  itself (a `CHECK` constraint), so that a name in the file stays usable
+  wherever a later version puts it.
+
+`flextunnel server clients` (`add`, `renew`, `list`, `remove`) changes the
+clients by asking the running server, over a control channel that only a
+server in this mode serves (`flextunnel-cli/src/server_control.rs`): a Unix
+domain socket, `~/.config/flextunnel/server-<instance key>.sock`, or a Windows
+named pipe, `\\.\pipe\flextunnel-server-<instance key>-<user SID>`, open to
+the server's own user and to no one else, carrying JSON Lines like the
+client's control channel (the two share their transport, `local_socket.rs`).
+The instance key is the one in the name of the server's lock file, the start
+of its EndpointId, and a command names its server by that EndpointId
+(`--server`), so a command reaches the clients of the server it names or
+reaches nothing: it reads no config and opens no database. The server makes
+the dates, from its own clock: no date is set more than `MAX_AUTHORIZATION`
+(30 days) from now, asked for as a duration (`--for`) or as a date
+(`--until`), so that a mistyped one cannot authorize a client for long; the
+limit is fixed. It logs every client added, renewed and removed. A server
+with an authorized-clients file serves no such channel and starts as it
+always did.
 
 The core knows only a hook, `auth::ExpiringClients` (a client's public key ID
 → the date its authorization ends, or none), behind
-`AuthorizedClients::Expiring`; the database is the CLI's
+`AuthorizedClients::Expiring`; the database and the channel are the CLI's
 (`flextunnel-cli/src/clients_db.rs`), so the desktop and mobile builds carry
 no SQLite. The desktop app's server has only the first mode.
 
@@ -167,7 +182,9 @@ The server asks the store, never a copy of it:
 - **while a client is connected**, at its date and every `EXPIRY_RECHECK`
   (60 s) before then (`AuthorizedClients::until_expired`). When the date has
   passed, or the client is gone from the store, the server closes the
-  connection with code 3; a renewal made before the date keeps it.
+  connection with code 3; a renewal made before the date keeps it. A client
+  removed, or renewed to an earlier date than it connected under, is so
+  dropped within `EXPIRY_RECHECK` of the change rather than at once.
 
 A store that cannot be read admits nobody at the handshake, and leaves a
 connected client until the last date it gave. So does one that is slow to

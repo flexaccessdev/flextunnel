@@ -1,56 +1,38 @@
-//! `flextunnel server clients`: the clients of a server whose client
+//! `flextunnel server clients`: the clients of a running server whose client
 //! authorizations expire (`expiring_clients_db`), added, renewed, listed and
-//! removed in its database while the server runs.
+//! removed by asking that server, over its control channel
+//! (`server_control.rs`).
 //!
-//! Every date is set from here and none is further ahead than
-//! [`MAX_AUTHORIZATION`], whichever way it is given: the limit is what keeps
-//! a mistyped duration or year from authorizing a client for long.
+//! A command opens no file of the server's. It names the server by its
+//! EndpointId and sends what it was given; the server sets the dates, keeps
+//! the 30-day limit and answers, and this prints the answer.
 
-use crate::clients_db::{Client, ClientsDb, client_name};
-use anyhow::{Context, Result, bail};
+use crate::server_control::{
+    self, Client, DAY, Expiry as Asked, HOUR, MINUTE, Request, Response, WEEK, client_name, span,
+    timestamp, whole_seconds,
+};
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use flextunnel_core::auth::PublicKeyId;
-use flextunnel_core::config::{self, MAX_AUTHORIZATION};
+use flextunnel_core::iroh::EndpointId;
 use jiff::Timestamp;
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
-/// Where the database is: the server's config says, in its
-/// `expiring_clients_db`. A command is given the config the server is, and
-/// so cannot be pointed at another database than the one that server reads.
-///
-/// Each command takes it after its own name, once: an argument accepted on
-/// either side of the name could be given twice, and clap would take the
-/// second without a word.
+/// Which server: every command says, and after its own name, once — an
+/// argument accepted on either side of the name could be given twice, and
+/// clap would take the second without a word.
 #[derive(Args)]
-#[group(required = true, multiple = false)]
-pub struct Location {
-    /// The server's config file (TOML), whose `expiring_clients_db` holds
-    /// the clients.
-    #[arg(short = 'c', long, value_name = "FILE")]
-    config: Option<PathBuf>,
-    /// Use the config ~/.config/flextunnel/server.toml.
-    #[arg(long)]
-    default_config: bool,
-}
-
-impl Location {
-    fn resolve(&self) -> Result<PathBuf> {
-        let file = config::load_server_config(self.config.as_deref(), self.default_config)?
-            .context("Name the server's config: -c <FILE> or --default-config")?;
-        let server = config::resolve_server(config::ServerConfig::default(), Some(file))?;
-        server.expiring_clients_db.context(
-            "That config sets no expiring_clients_db: its server's client authorizations do not \
-             expire, and its clients are the lines of its authorized_clients_file",
-        )
-    }
+pub struct Server {
+    /// The running server's EndpointId, as it logs it at startup
+    /// (`server_node_id`).
+    #[arg(long, value_name = "ENDPOINT_ID")]
+    server: EndpointId,
 }
 
 #[derive(Subcommand)]
 pub enum ClientsAction {
     /// Authorize a new client until a date, at most 30 days ahead. The
-    /// running server admits it at once. Creates the database if it is not
-    /// there.
+    /// server admits it at once.
     #[command(arg_required_else_help = true)]
     Add {
         /// The client's public key ID (`mldsa87-id:...`), as
@@ -64,7 +46,7 @@ pub enum ClientsAction {
         #[command(flatten)]
         expiry: Expiry,
         #[command(flatten)]
-        location: Location,
+        server: Server,
     },
     /// Set a new date on a client, expired or not, at most 30 days ahead. A
     /// connected client stays connected; an expired one can connect again.
@@ -75,15 +57,16 @@ pub enum ClientsAction {
         #[command(flatten)]
         expiry: Expiry,
         #[command(flatten)]
-        location: Location,
+        server: Server,
     },
     /// List the clients with when each expires, the soonest first.
+    #[command(arg_required_else_help = true)]
     List {
         /// Print the list as JSON.
         #[arg(long)]
         json: bool,
         #[command(flatten)]
-        location: Location,
+        server: Server,
     },
     /// Remove a client. If it is connected, the server disconnects it within
     /// a minute.
@@ -92,7 +75,7 @@ pub enum ClientsAction {
         /// The client's name or its public key ID.
         client: String,
         #[command(flatten)]
-        location: Location,
+        server: Server,
     },
 }
 
@@ -111,50 +94,18 @@ pub struct Expiry {
 }
 
 impl Expiry {
-    /// The date this asks for, counted from `now`: in the future, and no
-    /// further than [`MAX_AUTHORIZATION`]. It is a whole second, as `now` is
-    /// taken to be, so that the date checked here is the date stored.
-    fn date(&self, now: SystemTime) -> Result<SystemTime> {
-        let latest = now + MAX_AUTHORIZATION;
-        let limit = || {
-            format!(
-                "an authorization runs {} days at most",
-                MAX_AUTHORIZATION.as_secs() / DAY
-            )
-        };
+    /// What to ask the server for. A time is asked for as its whole second,
+    /// which is what the server keeps: the date it checks is then the date
+    /// it stores, and a time later in the present second does not pass for
+    /// one ahead.
+    fn asked(&self) -> Result<Asked> {
         match (self.for_duration, self.until) {
-            (Some(duration), None) => {
-                if duration.is_zero() {
-                    bail!("--for needs a duration longer than nothing");
-                }
-                if duration > MAX_AUTHORIZATION {
-                    bail!(
-                        "--for {} is too long: {}",
-                        span(duration.as_secs()),
-                        limit()
-                    );
-                }
-                Ok(now + duration)
-            }
-            (None, Some(until)) => {
-                let date = SystemTime::try_from(until)
-                    .map_err(|_| anyhow::anyhow!("--until {until} is out of range"))?;
-                // Without its fraction, which is not stored: checked with it,
-                // a time later in the present second would pass as a date
-                // ahead and be stored as one already here.
-                let date = whole_seconds(date);
-                if date <= now {
-                    bail!("--until {until} is not in the future");
-                }
-                if date > latest {
-                    bail!(
-                        "--until {until} is too far ahead: {}, so no later than {}",
-                        limit(),
-                        timestamp(latest)
-                    );
-                }
-                Ok(date)
-            }
+            (Some(duration), None) => Ok(Asked::ForSecs(duration.as_secs())),
+            (None, Some(until)) => match u64::try_from(until.as_second()) {
+                Ok(second) => Ok(Asked::Until(second)),
+                // Before 1970.
+                Err(_) => bail!("--until {until} is not in the future"),
+            },
             // clap's group lets through exactly one.
             _ => bail!("Give the date with --for or --until"),
         }
@@ -169,11 +120,6 @@ fn client_name_arg(text: &str) -> Result<String, String> {
         Err(e) => Err(e.to_string()),
     }
 }
-
-const MINUTE: u64 = 60;
-const HOUR: u64 = 60 * MINUTE;
-const DAY: u64 = 24 * HOUR;
-const WEEK: u64 = 7 * DAY;
 
 /// A `--for` value: a whole number and one unit.
 fn parse_duration(text: &str) -> Result<Duration, String> {
@@ -198,35 +144,6 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
         .ok_or_else(|| "too long".to_string())
 }
 
-/// `29d 23h`, `3h 05m`, `4m 10s`, `12s`.
-fn span(secs: u64) -> String {
-    let (d, h, m, s) = (
-        secs / DAY,
-        (secs % DAY) / HOUR,
-        (secs % HOUR) / MINUTE,
-        secs % MINUTE,
-    );
-    if d > 0 && h > 0 {
-        format!("{d}d {h}h")
-    } else if d > 0 {
-        format!("{d}d")
-    } else if h > 0 {
-        format!("{h}h {m:02}m")
-    } else if m > 0 {
-        format!("{m}m {s:02}s")
-    } else {
-        format!("{s}s")
-    }
-}
-
-/// `date` as it is shown and as `--until` takes it: RFC 3339, in UTC.
-fn timestamp(date: SystemTime) -> String {
-    match Timestamp::try_from(whole_seconds(date)) {
-        Ok(timestamp) => timestamp.to_string(),
-        Err(_) => "a date out of range".to_string(),
-    }
-}
-
 /// How `date` stands at `now`: `in 12d 3h`, or `expired 2d ago`.
 fn standing(date: SystemTime, now: SystemTime) -> String {
     match date.duration_since(now) {
@@ -243,69 +160,81 @@ fn dated(date: SystemTime, now: SystemTime) -> String {
     format!("{} ({})", timestamp(date), standing(date, now))
 }
 
-/// `time` without its fraction of a second: the precision dates are stored
-/// and shown in, so that "30 days from now" reads back as 30 days.
-fn whole_seconds(time: SystemTime) -> SystemTime {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(since_epoch) => UNIX_EPOCH + Duration::from_secs(since_epoch.as_secs()),
-        Err(_) => time,
+impl ClientsAction {
+    /// The server this is for, what to ask it, and whether the answer is
+    /// wanted as JSON.
+    fn into_request(self) -> Result<(EndpointId, Request, bool)> {
+        Ok(match self {
+            ClientsAction::Add {
+                public_key_id,
+                name,
+                expiry,
+                server,
+            } => {
+                let request = Request::Add {
+                    public_key_id: public_key_id.to_string(),
+                    name: name.unwrap_or_default(),
+                    expiry: expiry.asked()?,
+                };
+                (server.server, request, false)
+            }
+            ClientsAction::Renew {
+                client,
+                expiry,
+                server,
+            } => {
+                let expiry = expiry.asked()?;
+                (server.server, Request::Renew { client, expiry }, false)
+            }
+            ClientsAction::List { json, server } => (server.server, Request::List, json),
+            ClientsAction::Remove { client, server } => {
+                (server.server, Request::Remove { client }, false)
+            }
+        })
     }
 }
 
+/// Runs its own small runtime, like `client status`.
 pub fn run(action: ClientsAction) -> Result<()> {
+    let (server, request, json) = action.into_request()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let response = runtime.block_on(server_control::request(&server, &request))?;
     let now = whole_seconds(SystemTime::now());
-    match action {
-        ClientsAction::Add {
-            public_key_id,
-            name,
-            expiry,
-            location,
-        } => {
-            let path = location.resolve()?;
-            let date = expiry.date(now)?;
-            let name = name.as_deref().unwrap_or("");
-            let added = ClientsDb::open_or_create(&path)?.add(&public_key_id, name, date)?;
-            println!(
-                "Authorized {} until {}.",
-                added.label(),
-                dated(added.expires_at, now)
-            );
-        }
-        ClientsAction::Renew {
-            client,
-            expiry,
-            location,
-        } => {
-            let path = location.resolve()?;
-            let date = expiry.date(now)?;
-            let (before, after) = ClientsDb::open_existing(&path)?.renew(&client, date)?;
-            println!(
-                "Renewed {}: it was authorized until {}, and is now until {}.",
-                after.label(),
-                dated(before.expires_at, now),
-                dated(after.expires_at, now)
-            );
-        }
-        ClientsAction::List { json, location } => {
-            let path = location.resolve()?;
-            let clients = ClientsDb::open_read_only(&path)?.list()?;
-            match json {
-                true => println!("{}", serde_json::to_string_pretty(&as_json(&clients, now))?),
-                false => print!("{}", as_table(&clients, now)),
-            }
-        }
-        ClientsAction::Remove { client, location } => {
-            let path = location.resolve()?;
-            let removed = ClientsDb::open_existing(&path)?.remove(&client)?;
-            println!(
-                "Removed {}, which was authorized until {}. If it is connected, the server \
-                 disconnects it within a minute.",
-                removed.label(),
-                dated(removed.expires_at, now)
-            );
-        }
-    }
+    print!("{}", report(response, json, now)?);
     Ok(())
+}
+
+/// The server's answer as the command prints it.
+fn report(response: Response, json: bool, now: SystemTime) -> Result<String> {
+    Ok(match response {
+        Response::Added { client } => format!(
+            "Authorized {} until {}.\n",
+            client.label(),
+            dated(client.expires_at, now)
+        ),
+        Response::Renewed { before, after } => format!(
+            "Renewed {}: it was authorized until {}, and is now until {}.\n",
+            after.label(),
+            dated(before.expires_at, now),
+            dated(after.expires_at, now)
+        ),
+        Response::Clients { clients } => match json {
+            true => format!(
+                "{}\n",
+                serde_json::to_string_pretty(&as_json(&clients, now))?
+            ),
+            false => as_table(&clients, now),
+        },
+        Response::Removed { client } => format!(
+            "Removed {}, which was authorized until {}. If it is connected, the server \
+             disconnects it within a minute.\n",
+            client.label(),
+            dated(client.expires_at, now)
+        ),
+        Response::Error { message } => bail!(message),
+    })
 }
 
 fn as_json(clients: &[Client], now: SystemTime) -> serde_json::Value {
@@ -325,7 +254,7 @@ fn as_json(clients: &[Client], now: SystemTime) -> serde_json::Value {
 fn as_table(clients: &[Client], now: SystemTime) -> String {
     if clients.is_empty() {
         return "No clients. Authorize one with: flextunnel server clients add <PUBLIC_KEY_ID> \
-                --for 30d\n"
+                --for 30d --server <ENDPOINT_ID>\n"
             .to_string();
     }
     let rows: Vec<[String; 4]> = clients
@@ -375,24 +304,36 @@ mod tests {
 
     const DAYS: Duration = Duration::from_secs(DAY);
 
-    fn for_duration(text: &str) -> Expiry {
-        Expiry {
-            for_duration: Some(parse_duration(text).unwrap()),
-            until: None,
-        }
-    }
-
-    fn until(date: SystemTime) -> Expiry {
-        Expiry {
-            for_duration: None,
-            until: Some(Timestamp::try_from(date).unwrap()),
-        }
-    }
-
     /// A fixed "now", on a whole second so that a date printed and parsed
     /// again is the same date.
     fn now() -> SystemTime {
         SystemTime::try_from("2027-01-01T00:00:00Z".parse::<Timestamp>().unwrap()).unwrap()
+    }
+
+    /// `now()` in Unix seconds.
+    const NOW: u64 = 1_798_761_600;
+
+    fn until(text: &str) -> Result<Asked> {
+        Expiry {
+            for_duration: None,
+            until: Some(text.parse().unwrap()),
+        }
+        .asked()
+    }
+
+    fn clients() -> [Client; 2] {
+        [
+            Client {
+                public_key_id: "mldsa87-id:aaaa".into(),
+                name: String::new(),
+                expires_at: now() - DAYS,
+            },
+            Client {
+                public_key_id: "mldsa87-id:bbbb".into(),
+                name: "laptop".into(),
+                expires_at: now() + 12 * DAYS,
+            },
+        ]
     }
 
     #[test]
@@ -412,119 +353,55 @@ mod tests {
         assert!(parse_duration(&format!("{}w", u64::MAX / 2)).is_err());
     }
 
+    /// The server is asked for what the command was given: a duration to
+    /// count from its own clock, or a time as the second it would be stored
+    /// as.
     #[test]
-    fn a_duration_counts_from_now() {
+    fn the_server_is_asked_for_a_duration_or_a_whole_second() {
+        let asked = Expiry {
+            for_duration: Some(parse_duration("12h").unwrap()),
+            until: None,
+        };
+        assert_eq!(asked.asked().unwrap(), Asked::ForSecs(12 * HOUR));
+
+        assert_eq!(until("2027-01-01T00:00:00Z").unwrap(), Asked::Until(NOW));
         assert_eq!(
-            for_duration("12h").date(now()).unwrap(),
-            now() + Duration::from_secs(12 * 3600)
+            until("2027-01-01T01:00:00+01:00").unwrap(),
+            Asked::Until(NOW)
         );
-        assert!(for_duration("0m").date(now()).is_err());
-    }
-
-    /// The 30-day limit, whichever way the date is given: exactly 30 days
-    /// passes, anything past it does not.
-    #[test]
-    fn no_date_is_set_more_than_thirty_days_ahead() {
-        assert_eq!(MAX_AUTHORIZATION, 30 * DAYS);
-
-        assert_eq!(for_duration("30d").date(now()).unwrap(), now() + 30 * DAYS);
-        assert_eq!(for_duration("720h").date(now()).unwrap(), now() + 30 * DAYS);
-        for too_long in ["31d", "721h", "5w", "300d", "43201m"] {
-            let err = for_duration(too_long).date(now()).unwrap_err().to_string();
-            assert!(err.contains("30 days at most"), "{too_long}: {err}");
+        // A fraction is dropped, as storing the date drops it: a time later
+        // in a second is that second, not one ahead of it.
+        for later_in_the_second in ["2027-01-01T00:00:00.001Z", "2027-01-01T00:00:00.999Z"] {
+            assert_eq!(until(later_in_the_second).unwrap(), Asked::Until(NOW));
         }
-        assert!(for_duration("4w").date(now()).is_ok());
-
         assert_eq!(
-            until(now() + 30 * DAYS).date(now()).unwrap(),
-            now() + 30 * DAYS
+            until("2027-01-01T00:00:01.9Z").unwrap(),
+            Asked::Until(NOW + 1)
         );
-        for too_far in [
-            now() + 30 * DAYS + Duration::from_secs(1),
-            now() + 31 * DAYS,
-            // The year mistyped.
-            now() + 365 * DAYS,
-        ] {
-            let err = until(too_far).date(now()).unwrap_err().to_string();
-            assert!(err.contains("30 days at most"), "{err}");
-            assert!(err.contains("2027-01-31T00:00:00Z"), "{err}");
-        }
+        let error = until("1969-12-31T23:59:59Z").unwrap_err().to_string();
+        assert!(error.contains("not in the future"), "{error}");
     }
 
     #[test]
-    fn an_until_date_is_in_the_future() {
-        assert!(until(now() + Duration::from_secs(1)).date(now()).is_ok());
-        for past in [
-            now(),
-            now() - DAYS,
-            // Later in the present second: stored, it would be `now`.
-            now() + Duration::from_millis(1),
-            now() + Duration::from_millis(999),
-        ] {
-            let err = until(past).date(now()).unwrap_err().to_string();
-            assert!(err.contains("not in the future"), "{err}");
-        }
-        // A fraction is dropped, as storing the date drops it.
-        let a_second = now() + Duration::from_secs(1);
-        assert_eq!(
-            until(a_second + Duration::from_millis(900))
-                .date(now())
-                .unwrap(),
-            a_second
-        );
-        assert_eq!(
-            until(now() + 30 * DAYS + Duration::from_millis(900))
-                .date(now())
-                .unwrap(),
-            now() + 30 * DAYS
-        );
+    fn until_takes_an_rfc_3339_time() {
+        assert!("2027-01-01".parse::<Timestamp>().is_err());
+        assert!("tomorrow".parse::<Timestamp>().is_err());
     }
 
     #[test]
-    fn dates_are_shown_in_utc_with_how_they_stand() {
+    fn dates_are_shown_with_how_they_stand() {
         let at = |seconds: u64| now() + Duration::from_secs(seconds);
-        assert_eq!(timestamp(now()), "2027-01-01T00:00:00Z");
         assert_eq!(standing(at(12), now()), "in 12s");
-        assert_eq!(standing(at(4 * 60 + 10), now()), "in 4m 10s");
-        assert_eq!(standing(at(3 * 3600 + 5 * 60), now()), "in 3h 05m");
         assert_eq!(standing(at(30 * DAY), now()), "in 30d");
-        assert_eq!(standing(at(29 * DAY + 23 * HOUR + 59), now()), "in 29d 23h");
         assert_eq!(standing(now(), at(2 * DAY)), "expired 2d ago");
         // At its very second a date has passed, as the server reads it.
         assert_eq!(standing(now(), now()), "expired 0s ago");
         assert_eq!(dated(at(60), now()), "2027-01-01T00:01:00Z (in 1m 00s)");
-        // To the second, as dates are stored.
-        let fraction = Duration::from_millis(876);
-        assert_eq!(timestamp(now() + fraction), "2027-01-01T00:00:00Z");
-        assert_eq!(whole_seconds(now() + fraction), now());
-    }
-
-    #[test]
-    fn until_takes_an_rfc_3339_time_in_any_offset() {
-        let parse = |text: &str| {
-            text.parse::<Timestamp>()
-                .map(|time| SystemTime::try_from(time).unwrap())
-        };
-        assert_eq!(parse("2027-01-01T00:00:00Z").unwrap(), now());
-        assert_eq!(parse("2027-01-01T01:00:00+01:00").unwrap(), now());
-        assert!(parse("2027-01-01").is_err());
-        assert!(parse("tomorrow").is_err());
     }
 
     #[test]
     fn the_list_is_a_table_or_json() {
-        let clients = [
-            Client {
-                public_key_id: "mldsa87-id:aaaa".into(),
-                name: String::new(),
-                expires_at: now() - DAYS,
-            },
-            Client {
-                public_key_id: "mldsa87-id:bbbb".into(),
-                name: "laptop".into(),
-                expires_at: now() + 12 * DAYS,
-            },
-        ];
+        let clients = clients();
         assert_eq!(
             as_table(&clients, now()),
             "NAME    EXPIRES                               PUBLIC KEY ID\n\
@@ -540,5 +417,45 @@ mod tests {
         assert_eq!(json[1]["expires_at"], "2027-01-13T00:00:00Z");
         assert_eq!(json[1]["public_key_id"], "mldsa87-id:bbbb");
         assert_eq!(as_json(&[], now()), serde_json::json!([]));
+    }
+
+    #[test]
+    fn the_servers_answer_is_what_a_command_prints() {
+        let [expired, laptop] = clients();
+        let print = |response| report(response, false, now()).unwrap();
+        assert_eq!(
+            print(Response::Added {
+                client: laptop.clone()
+            }),
+            "Authorized laptop (mldsa87-id:bbbb) until 2027-01-13T00:00:00Z (in 12d).\n"
+        );
+        let renewed = print(Response::Renewed {
+            before: expired.clone(),
+            after: Client {
+                expires_at: now() + 2 * DAYS,
+                ..expired.clone()
+            },
+        });
+        assert_eq!(
+            renewed,
+            "Renewed mldsa87-id:aaaa: it was authorized until 2026-12-31T00:00:00Z (expired 1d \
+             ago), and is now until 2027-01-03T00:00:00Z (in 2d).\n"
+        );
+        assert!(print(Response::Removed { client: expired }).starts_with("Removed mldsa87-id:"));
+
+        let listed = || Response::Clients {
+            clients: clients().to_vec(),
+        };
+        assert!(print(listed()).starts_with("NAME"));
+        let json = report(listed(), true, now()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json[1]["name"], "laptop");
+
+        // What the server refuses is the command's error, in its words.
+        let refused = Response::Error {
+            message: "--for 31d is too long".into(),
+        };
+        let error = report(refused, false, now()).unwrap_err().to_string();
+        assert_eq!(error, "--for 31d is too long");
     }
 }

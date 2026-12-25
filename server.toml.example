@@ -32,13 +32,14 @@ authorized_clients_file = "./authorized_clients"
 # Expiring clients — the other mode, in place of authorized_clients_file (the
 # server refuses to start with both set). Every client is admitted until its
 # own date, at most 30 days ahead, and is disconnected when it passes. The
-# dates are kept in this database, which the commands below manage while the
-# server runs; nothing needs a restart:
-#   flextunnel server clients add <PUBLIC_KEY_ID> --name laptop --for 30d -c server.toml
-#   flextunnel server clients renew laptop --for 30d -c server.toml
-#   flextunnel server clients list -c server.toml
-#   flextunnel server clients remove laptop -c server.toml
-# `add` creates the database; the server does not start without it.
+# server keeps the dates in this database, which it creates and no other
+# program opens. The commands below ask the running server to change them, as
+# the user it runs as, naming it by the EndpointId it logs at startup; nothing
+# needs a restart:
+#   flextunnel server clients add <PUBLIC_KEY_ID> --name laptop --for 30d --server <ENDPOINT_ID>
+#   flextunnel server clients renew laptop --for 30d --server <ENDPOINT_ID>
+#   flextunnel server clients list --server <ENDPOINT_ID>
+#   flextunnel server clients remove laptop --server <ENDPOINT_ID>
 # expiring_clients_db = "./clients.db"
 
 # Optional iroh tuning.

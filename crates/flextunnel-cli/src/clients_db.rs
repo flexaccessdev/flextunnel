@@ -1,27 +1,25 @@
 //! The expiring-clients database: the clients of a server whose client
 //! authorizations all end at a date (`expiring_clients_db`).
 //!
-//! A SQLite file, written only by `flextunnel server clients` and read by the
-//! running server, which opens it read-only and asks it at every check
-//! ([`ExpiringClients`]): a client added, renewed or removed here is admitted,
-//! kept or dropped with no restart. SQLite's own file locking is what lets
-//! the two processes share the file; it stays in the default rollback-journal
-//! mode, so a reader needs no write access and no sidecar files are left
-//! beside it.
+//! A SQLite file that the running server opens, and no other process: the
+//! server asks it at every check ([`ExpiringClients`]), and changes it when
+//! `flextunnel server clients` asks the server to, over its control channel
+//! (`server_control.rs`). A client added, renewed or removed is so admitted,
+//! kept or dropped with no restart, and no command has a database to find.
 //!
 //! Every client has a date (`expires_at` is `NOT NULL`): a server in this mode
 //! has no client that never expires. A client's name, where it has one, is
 //! one DNS label ([`client_name`]), which the table checks too: a name in
 //! this file can go wherever a later version puts it — a hostname, a URL, a
-//! file name, a command line — with no client to rename first. How far ahead a date may be set is the
-//! commands' rule ([`flextunnel_core::config::MAX_AUTHORIZATION`]), not the
-//! file's.
+//! file name, a command line — with no client to rename first. How far ahead
+//! a date may be set is the server's rule
+//! ([`flextunnel_core::config::MAX_AUTHORIZATION`]), not the file's.
 
+use crate::server_control::{Client, client_name};
 use anyhow::{Context, Result, bail};
 use flextunnel_core::auth::{ExpiringClients, PublicKeyId};
 use flextunnel_core::flexaccess_keys::PUBLIC_KEY_ID_PREFIX;
-use flextunnel_core::proxy::validate_destination_name;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,8 +31,9 @@ const APPLICATION_ID: i32 = 0x464c_5843;
 /// any other version is refused: there is no migration.
 const SCHEMA_VERSION: i32 = 1;
 
-/// How long an access waits on the other process's lock. A command's write
-/// and the server's read each take well under a millisecond.
+/// How long an access waits on a lock another process holds on the file, as
+/// a second server given the same database would. An access takes well under
+/// a millisecond.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The table's own check of a name repeats [`client_name`]'s rule, so that
@@ -56,43 +55,6 @@ const SCHEMA: &str = "
     CREATE UNIQUE INDEX clients_name ON clients (name) WHERE name <> '';
 ";
 
-/// A client's name as it is stored: nothing for a client given none, or else
-/// one DNS label in lowercase — 1 to 63 letters, digits and hyphens, with no
-/// hyphen first or last nor in both the third and fourth places. The rule is
-/// the one a destination's name follows, for the same reason: such a name is
-/// usable as a hostname label, and so anywhere else.
-pub fn client_name(input: &str) -> Result<String> {
-    if input.trim().is_empty() {
-        return Ok(String::new());
-    }
-    validate_destination_name(input)
-        .map_err(|e| anyhow::anyhow!(e.replace("Destination name", "Client name")))
-}
-
-/// One client of the database.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Client {
-    /// The client's public key ID (`mldsa87-id:...`), as flexaccess-keys
-    /// prints it.
-    pub public_key_id: String,
-    /// What people call the client, one DNS label in lowercase; empty when
-    /// it was given no name.
-    pub name: String,
-    /// When its authorization ends, to the second.
-    pub expires_at: SystemTime,
-}
-
-impl Client {
-    /// The client as messages name it: its name with its public key ID, or
-    /// the ID alone.
-    pub fn label(&self) -> String {
-        match self.name.is_empty() {
-            true => self.public_key_id.clone(),
-            false => format!("{} ({})", self.name, self.public_key_id),
-        }
-    }
-}
-
 /// An open expiring-clients database.
 #[derive(Debug)]
 pub struct ClientsDb {
@@ -101,34 +63,10 @@ pub struct ClientsDb {
 }
 
 impl ClientsDb {
-    /// Open an existing database to read it: for the server, and for listing.
-    pub fn open_read_only(path: &Path) -> Result<Self> {
-        Self::open_existing_with(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-    }
-
-    /// Open an existing database to change the clients it holds. A missing
-    /// one is not created: a mistyped path must not pass for an empty
-    /// database.
-    pub fn open_existing(path: &Path) -> Result<Self> {
-        Self::open_existing_with(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-    }
-
-    fn open_existing_with(path: &Path, access: OpenFlags) -> Result<Self> {
-        if !path.exists() {
-            bail!(
-                "The expiring-clients database {} does not exist.\n\
-                 Adding the first client creates it: \
-                 flextunnel server clients add <PUBLIC_KEY_ID> --for 30d -c <CONFIG>",
-                path.display()
-            );
-        }
-        let conn = Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-            .with_context(|| format!("Failed to open {}", path.display()))?;
-        Self::opened(path, conn)
-    }
-
-    /// Open the database to add a client, creating it if it is not there.
-    pub fn open_or_create(path: &Path) -> Result<Self> {
+    /// Open the database, creating it, with no client in it, if it is not
+    /// there: the server's to do at its start, since nothing else opens the
+    /// file.
+    pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create {}", parent.display()))?;
@@ -136,11 +74,12 @@ impl ClientsDb {
         let mut conn =
             Connection::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        // Under the write lock, so that two commands creating the file at
+        // Under the write lock, so that two servers creating the file at
         // once cannot both find it empty.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let objects: i64 = tx.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
         if objects == 0 {
+            log::info!("Creating the expiring-clients database {}", path.display());
             tx.execute_batch(SCHEMA)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -348,7 +287,7 @@ mod tests {
 
     fn db() -> (tempfile::TempDir, ClientsDb) {
         let dir = tempfile::tempdir().unwrap();
-        let db = ClientsDb::open_or_create(&dir.path().join("clients.db")).unwrap();
+        let db = ClientsDb::open(&dir.path().join("clients.db")).unwrap();
         (dir, db)
     }
 
@@ -521,47 +460,30 @@ mod tests {
         }
     }
 
-    /// The server's read-only handle sees what a command writes after it was
-    /// opened: that is the whole of "no restart".
+    /// What is asked of the database next is what was last written to it:
+    /// that is the whole of "no restart".
     #[test]
-    fn a_read_only_handle_sees_later_writes() {
-        let (dir, writer) = db();
-        let reader = ClientsDb::open_read_only(&dir.path().join("clients.db")).unwrap();
-        assert_eq!(reader.expires_at(&id(1)).unwrap(), None);
+    fn a_lookup_sees_every_change() {
+        let (_dir, db) = db();
+        assert_eq!(db.expires_at(&id(1)).unwrap(), None);
 
-        writer.add(&id(1), "laptop", in_seconds(60)).unwrap();
-        assert_eq!(reader.expires_at(&id(1)).unwrap(), Some(in_seconds(60)));
-        writer.renew("laptop", in_seconds(600)).unwrap();
-        assert_eq!(reader.expires_at(&id(1)).unwrap(), Some(in_seconds(600)));
-        writer.remove("laptop").unwrap();
-        assert_eq!(reader.expires_at(&id(1)).unwrap(), None);
+        db.add(&id(1), "laptop", in_seconds(60)).unwrap();
+        assert_eq!(db.expires_at(&id(1)).unwrap(), Some(in_seconds(60)));
+        db.renew("laptop", in_seconds(600)).unwrap();
+        assert_eq!(db.expires_at(&id(1)).unwrap(), Some(in_seconds(600)));
+        db.remove("laptop").unwrap();
+        assert_eq!(db.expires_at(&id(1)).unwrap(), None);
     }
 
     #[test]
-    fn a_read_only_handle_cannot_write() {
-        let (dir, _writer) = db();
-        let reader = ClientsDb::open_read_only(&dir.path().join("clients.db")).unwrap();
-        assert!(reader.add(&id(1), "", in_seconds(60)).is_err());
-    }
-
-    #[test]
-    fn the_server_does_not_create_a_missing_database() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("clients.db");
-        let err = ClientsDb::open_read_only(&path).unwrap_err();
-        assert!(err.to_string().contains("does not exist"));
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn the_commands_create_the_database_and_its_directory() {
+    fn the_server_creates_the_database_and_its_directory() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("made/here/clients.db");
-        ClientsDb::open_or_create(&path).unwrap();
+        ClientsDb::open(&path).unwrap();
         // And open it again as it is, keeping what it holds.
-        let db = ClientsDb::open_or_create(&path).unwrap();
+        let db = ClientsDb::open(&path).unwrap();
         db.add(&id(1), "", in_seconds(60)).unwrap();
-        let db = ClientsDb::open_or_create(&path).unwrap();
+        let db = ClientsDb::open(&path).unwrap();
         assert_eq!(db.list().unwrap().len(), 1);
     }
 
@@ -575,38 +497,29 @@ mod tests {
             .unwrap()
             .execute_batch("CREATE TABLE t (x)")
             .unwrap();
-        for opened in [
-            ClientsDb::open_or_create(&other),
-            ClientsDb::open_read_only(&other),
-        ] {
-            let err = opened.unwrap_err().to_string();
-            assert!(err.contains("not a flextunnel expiring-clients database"));
-        }
+        let err = ClientsDb::open(&other).unwrap_err().to_string();
+        assert!(err.contains("not a flextunnel expiring-clients database"));
 
         // This database, at a schema this build does not read.
         let path = dir.path().join("clients.db");
-        drop(ClientsDb::open_or_create(&path).unwrap());
+        drop(ClientsDb::open(&path).unwrap());
         Connection::open(&path)
             .unwrap()
             .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
             .unwrap();
-        for opened in [
-            ClientsDb::open_or_create(&path),
-            ClientsDb::open_read_only(&path),
-        ] {
-            assert!(
-                opened
-                    .unwrap_err()
-                    .to_string()
-                    .contains("another flextunnel version")
-            );
-        }
+        let err = ClientsDb::open(&path).unwrap_err().to_string();
+        assert!(err.contains("another flextunnel version"));
 
         // Not a database at all.
         let text = dir.path().join("authorized_clients");
         std::fs::write(&text, format!("{} laptop\n", id(1))).unwrap();
-        assert!(ClientsDb::open_read_only(&text).is_err());
-        assert!(ClientsDb::open_or_create(&text).is_err());
+        assert!(ClientsDb::open(&text).is_err());
+        // And it is left as it was.
+        assert!(
+            std::fs::read_to_string(&text)
+                .unwrap()
+                .ends_with(" laptop\n")
+        );
     }
 
     #[test]

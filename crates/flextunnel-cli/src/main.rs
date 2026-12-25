@@ -23,12 +23,14 @@ use tokio::sync::Notify;
 mod client_session;
 mod clients_db;
 mod ipc;
+mod local_socket;
 mod lock;
 mod nc;
 #[cfg(windows)]
 mod pipe_security;
 mod prompt;
 mod server_clients;
+mod server_control;
 mod status;
 mod tui;
 
@@ -122,9 +124,9 @@ enum ServerAction {
         authorized_clients_file: Option<PathBuf>,
         /// The expiring-clients database, in place of the authorized-clients
         /// file: every client is admitted until its own date, at most 30 days
-        /// ahead, and is disconnected when it passes. `flextunnel server
-        /// clients` adds, renews, lists and removes them while the server
-        /// runs.
+        /// ahead, and is disconnected when it passes. The server keeps them
+        /// in this file, which it creates; `flextunnel server clients` asks
+        /// the running server to add, renew, list and remove them.
         #[arg(long, value_name = "FILE", conflicts_with = "authorized_clients_file")]
         expiring_clients_db: Option<PathBuf>,
         /// Custom relay server URL(s) for failover (repeatable).
@@ -167,10 +169,10 @@ enum ServerAction {
         )]
         quick: bool,
     },
-    /// Manage the clients of a server whose client authorizations expire
-    /// (its `expiring_clients_db`): add, renew, list and remove them while
-    /// the server runs. Each takes the server's config, with -c or
-    /// --default-config, and finds the database through it.
+    /// Manage the clients of a running server whose client authorizations
+    /// expire (its `expiring_clients_db`): add, renew, list and remove them
+    /// by asking that server, named with --server by the EndpointId it logs
+    /// at startup. Run as the user the server runs as.
     #[command(arg_required_else_help = true)]
     Clients {
         #[command(subcommand)]
@@ -325,7 +327,7 @@ fn main() -> Result<()> {
         Command::Client {
             action: ClientAction::Nc { host, port },
         } => nc::run(host, port),
-        // Reads or writes the database and exits: no runtime, no network.
+        // Runs its own small runtime, like `client control`.
         Command::Server {
             action: ServerAction::Clients { action },
         } => server_clients::run(action),
@@ -611,21 +613,18 @@ async fn run_server(r: config::ResolvedServer, quick: Option<QuickServer>) -> Re
     // public key ID was entered. A regular server's clients are those of its
     // expiring-clients database or of its authorized-clients file, never of
     // both (`config::resolve_server` refuses the two together).
-    let (auth_key, authorized_clients) = match &quick {
+    let (auth_key, (authorized_clients, _clients_control)) = match &quick {
         Some(q) => (
             q.auth_key.clone(),
-            auth::AuthorizedClients::One(q.client.clone()),
+            (auth::AuthorizedClients::One(q.client.clone()), None),
         ),
         None => (
             resolve_server_auth_key(r.auth_key_file.as_deref())?,
-            match (&r.expiring_clients_db, &r.authorized_clients_file) {
-                (Some(path), _) => expiring_clients(path)?,
-                (None, Some(path)) => auth::AuthorizedClients::List(
-                    auth::load_authorized_clients(path)
-                        .context("Failed to load the authorized-clients file")?,
-                ),
-                (None, None) => auth::AuthorizedClients::List(Default::default()),
-            },
+            clients_of(
+                r.expiring_clients_db.as_deref(),
+                r.authorized_clients_file.as_deref(),
+                &secret_key.public(),
+            )?,
         ),
     };
     // Quick mode arms an idle-exit timer; the server fires this on the first
@@ -706,27 +705,58 @@ async fn run_server(r: config::ResolvedServer, quick: Option<QuickServer>) -> Re
     res
 }
 
-/// The clients of a server whose client authorizations expire: its database,
-/// opened to be read at every check from here on, with a word on how its
-/// clients stand now.
-fn expiring_clients(path: &Path) -> Result<auth::AuthorizedClients> {
-    let db = clients_db::ClientsDb::open_read_only(path)?;
+/// The clients a regular server admits, and with them, for a server whose
+/// client authorizations expire, the control channel its clients are managed
+/// over (served for as long as the guard is held). Only that server has one:
+/// a server with an authorized-clients file, or with no client, serves
+/// nothing beside its endpoint.
+fn clients_of(
+    expiring_clients_db: Option<&Path>,
+    authorized_clients_file: Option<&Path>,
+    own_id: &EndpointId,
+) -> Result<(auth::AuthorizedClients, Option<local_socket::ListenerGuard>)> {
+    Ok(match (expiring_clients_db, authorized_clients_file) {
+        (Some(path), _) => {
+            let (clients, control) = expiring_clients(path, own_id)?;
+            (clients, Some(control))
+        }
+        (None, Some(path)) => (
+            auth::AuthorizedClients::List(
+                auth::load_authorized_clients(path)
+                    .context("Failed to load the authorized-clients file")?,
+            ),
+            None,
+        ),
+        (None, None) => (auth::AuthorizedClients::List(Default::default()), None),
+    })
+}
+
+/// The clients of the server `own_id`, whose client authorizations expire:
+/// its database, opened here and by nothing else, to be read at every check
+/// from here on, with a word on how its clients stand now; and the control
+/// channel that `flextunnel server clients` changes them over.
+fn expiring_clients(
+    path: &Path,
+    own_id: &EndpointId,
+) -> Result<(auth::AuthorizedClients, local_socket::ListenerGuard)> {
+    let db = Arc::new(clients_db::ClientsDb::open(path)?);
     let clients = db.list()?;
     let now = std::time::SystemTime::now();
     let expired = clients.iter().filter(|c| c.expires_at <= now).count();
+    let control = server_control::spawn(own_id, db.clone())?;
     log::info!(
         "Expiring clients ({}): {} authorized, {expired} expired. Manage them while the server \
-         runs with: flextunnel server clients",
+         runs with: flextunnel server clients list --server {own_id}",
         path.display(),
         clients.len() - expired
     );
     if clients.len() == expired {
         log::warn!(
             "No client is authorized right now: every client is refused until one is added or \
-             renewed (flextunnel server clients add <PUBLIC_KEY_ID> --for 30d)."
+             renewed (flextunnel server clients add <PUBLIC_KEY_ID> --for 30d --server {own_id})."
         );
     }
-    Ok(auth::AuthorizedClients::Expiring(Arc::new(db)))
+    Ok((auth::AuthorizedClients::Expiring(db), control))
 }
 
 /// Load a regular server's authentication key from its key file — the only
@@ -1302,16 +1332,6 @@ mod cli_tests {
         }
     }
 
-    /// A server's config in `dir` whose clients expire, and the database it
-    /// names, which is not made.
-    fn expiring_config(dir: &Path) -> (String, PathBuf) {
-        let db = dir.join("clients.db");
-        let config = dir.join("server.toml");
-        let toml = format!("expiring_clients_db = {:?}\n", db.to_str().unwrap());
-        std::fs::write(&config, toml).unwrap();
-        (config.to_str().unwrap().to_string(), db)
-    }
-
     /// The public key ID of a client key made from `seed`.
     fn client_id(seed: u8) -> String {
         let key = flextunnel_core::flexaccess_keys::PrivateKey::from_seed(&[seed; 32]).unwrap();
@@ -1326,13 +1346,16 @@ mod cli_tests {
             .kind()
     }
 
+    /// An EndpointId to name a server by.
+    fn server_id() -> String {
+        SecretKey::generate().public().to_string()
+    }
+
     #[test]
     fn clients_commands_need_a_date_given_one_way() {
-        let id = client_id(1);
+        let (id, server) = (client_id(1), server_id());
         for action in [&["add", &id][..], &["renew", "laptop"]] {
-            let with = |rest: &[&str]| {
-                clients(&[action, &["-c", "/nonexistent/server.toml"], rest].concat())
-            };
+            let with = |rest: &[&str]| clients(&[action, &["--server", &server], rest].concat());
             assert_eq!(clap_kind(with(&[])), ErrorKind::MissingRequiredArgument);
             assert_eq!(
                 clap_kind(with(&["--for", "1d", "--until", "2027-01-01T00:00:00Z"])),
@@ -1351,7 +1374,9 @@ mod cli_tests {
         let mut mistyped = id.clone();
         mistyped.pop();
         assert_eq!(
-            clap_kind(clients(&["add", &mistyped, "--for", "1d", "-c", "x.toml"])),
+            clap_kind(clients(&[
+                "add", &mistyped, "--for", "1d", "--server", &server
+            ])),
             ErrorKind::ValueValidation
         );
         assert_eq!(
@@ -1360,160 +1385,94 @@ mod cli_tests {
         );
     }
 
-    /// The four commands against one database, as an operator runs them,
-    /// with the 30-day limit holding for `add` and `renew` alike, given as a
-    /// duration or as a date.
+    /// Every command names its server, by its EndpointId: once, after its
+    /// own name, and by nothing else — no config and no database, which a
+    /// command never opens.
     #[test]
-    fn clients_are_managed_from_the_command_line() {
-        let dir = tempfile::tempdir().unwrap();
-        let (config, path) = expiring_config(dir.path());
-        let config = config.as_str();
-        let (laptop, phone) = (client_id(1), client_id(2));
-        let dates = || -> Vec<(String, std::time::SystemTime)> {
-            let clients = clients_db::ClientsDb::open_read_only(&path)
-                .unwrap()
-                .list()
-                .unwrap();
-            clients
-                .into_iter()
-                .map(|c| (c.name, c.expires_at))
-                .collect()
-        };
-        let from_now = |days: u64| {
-            let date = std::time::SystemTime::now() + Duration::from_secs(days * 86_400);
-            jiff::Timestamp::try_from(date).unwrap().to_string()
-        };
-        let too_long = |result: Result<()>| {
-            let error = result
-                .expect_err("more than 30 days must be refused")
-                .to_string();
-            assert!(error.contains("30 days at most"), "{error}");
-        };
-
-        // Nothing is there to list, renew or remove, and none of them makes it.
-        assert!(clients(&["list", "-c", config]).is_err());
-        assert!(clients(&["renew", "laptop", "--for", "1d", "-c", config]).is_err());
-        assert!(clients(&["remove", "laptop", "-c", config]).is_err());
-        assert!(!path.exists());
-
-        // Past the limit, `add` adds nothing — not even the database.
-        too_long(clients(&[
-            "add", &laptop, "--name", "laptop", "--for", "31d", "-c", config,
-        ]));
-        too_long(clients(&[
-            "add",
-            &laptop,
-            "--until",
-            &from_now(31),
-            "-c",
-            config,
-        ]));
-        assert!(!path.exists());
-
-        clients(&[
-            "add", &laptop, "--name", "laptop", "--for", "30d", "-c", config,
-        ])
-        .unwrap();
-        clients(&["add", &phone, "--until", &from_now(1), "-c", config]).unwrap();
-        clients(&["list", "-c", config]).unwrap();
-        clients(&["list", "--json", "-c", config]).unwrap();
-        let added = dates();
-        assert_eq!(added.len(), 2);
-        assert_eq!((added[0].0.as_str(), added[1].0.as_str()), ("", "laptop"));
-        // The same client again is `renew`'s to do.
-        assert!(clients(&["add", &laptop, "--for", "1d", "-c", config]).is_err());
-
-        // Past the limit, `renew` leaves the date as it was.
-        too_long(clients(&["renew", "laptop", "--for", "5w", "-c", config]));
-        too_long(clients(&[
-            "renew",
-            &phone,
-            "--until",
-            &from_now(400),
-            "-c",
-            config,
-        ]));
-        assert_eq!(dates(), added);
-
-        // A renewal counts from now, whatever was left: here it shortens.
-        clients(&["renew", "laptop", "--for", "2d", "-c", config]).unwrap();
-        clients(&["renew", &phone, "--for", "3d", "-c", config]).unwrap();
-        let renewed = dates();
-        assert_eq!(
-            (renewed[0].0.as_str(), renewed[1].0.as_str()),
-            ("laptop", "")
-        );
-        assert!(renewed[0].1 < added[1].1, "30 days left became 2");
-        assert!(renewed[1].1 > added[0].1, "1 day left became 3");
-
-        clients(&["remove", &phone, "-c", config]).unwrap();
-        clients(&["remove", "laptop", "-c", config]).unwrap();
-        assert!(dates().is_empty());
-        assert!(clients(&["remove", "laptop", "-c", config]).is_err());
-    }
-
-    /// The database is the one the server's config names: a command is
-    /// given that config, once and after its own name, and a config of the
-    /// other mode has no database.
-    #[test]
-    fn clients_commands_find_the_database_through_the_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let (expiring, path) = expiring_config(dir.path());
-        let expiring = expiring.as_str();
-        let listed = dir.path().join("listed.toml");
-        std::fs::write(
-            &listed,
-            "authorized_clients_file = \"./authorized_clients\"\n",
-        )
-        .unwrap();
-        let listed = listed.to_str().unwrap();
-        let held = || {
-            let db = clients_db::ClientsDb::open_read_only(&path).unwrap();
-            db.list().unwrap().len()
-        };
-
-        clients(&["add", &client_id(1), "--for", "1d", "-c", expiring]).unwrap();
-        clients(&["add", &client_id(2), "-c", expiring, "--for", "1d"]).unwrap();
-        assert_eq!(held(), 2);
-
-        let error = clients(&["list", "-c", listed]).unwrap_err().to_string();
-        assert!(error.contains("sets no expiring_clients_db"), "{error}");
-
-        // A config, always, and one: no flag names the database itself, and
-        // none is taken before the command's name, where a second could hide.
-        let (id, laptop) = (client_id(3), client_id(1));
-        assert_eq!(
-            clap_kind(clients(&["list"])),
-            ErrorKind::MissingRequiredArgument
-        );
-        assert_eq!(
-            clap_kind(clients(&["list", "--db", path.to_str().unwrap()])),
-            ErrorKind::UnknownArgument
-        );
+    fn clients_commands_name_their_server() {
+        let (id, server, other) = (client_id(1), server_id(), server_id());
+        let (server, other) = (server.as_str(), other.as_str());
+        for args in [
+            vec!["add", &id, "--for", "1d"],
+            vec!["renew", "laptop", "--for", "1d"],
+            vec!["list", "--json"],
+            vec!["remove", "laptop"],
+        ] {
+            assert_eq!(
+                clap_kind(clients(&args)),
+                ErrorKind::MissingRequiredArgument,
+                "{args:?}"
+            );
+        }
         for (args, kind) in [
+            // Not an EndpointId: a mistyped one, or a name.
             (
-                vec!["-c", expiring, "add", &id, "--for", "1d"],
-                ErrorKind::UnknownArgument,
+                vec!["list", "--server", &server[1..]],
+                ErrorKind::ValueValidation,
             ),
             (
-                vec!["-c", listed, "add", &id, "--for", "1d", "-c", expiring],
-                ErrorKind::UnknownArgument,
+                vec!["list", "--server", "laptop"],
+                ErrorKind::ValueValidation,
             ),
+            // Twice, or before the command's name, where a second could hide.
             (
-                vec!["--default-config", "remove", &laptop, "-c", expiring],
-                ErrorKind::UnknownArgument,
-            ),
-            (
-                vec!["add", &id, "--for", "1d", "-c", listed, "-c", expiring],
+                vec!["list", "--server", server, "--server", other],
                 ErrorKind::ArgumentConflict,
             ),
             (
-                vec!["remove", &laptop, "-c", expiring, "--default-config"],
-                ErrorKind::ArgumentConflict,
+                vec!["--server", server, "remove", "laptop"],
+                ErrorKind::UnknownArgument,
+            ),
+            (
+                vec!["--server", other, "remove", "laptop", "--server", server],
+                ErrorKind::UnknownArgument,
+            ),
+            // The server is not found through its files.
+            (
+                vec!["list", "-c", "server.toml"],
+                ErrorKind::UnknownArgument,
+            ),
+            (vec!["list", "--default-config"], ErrorKind::UnknownArgument),
+            (
+                vec!["list", "--db", "clients.db"],
+                ErrorKind::UnknownArgument,
             ),
         ] {
             assert_eq!(clap_kind(clients(&args)), kind, "{args:?}");
         }
-        assert_eq!(held(), 2);
+    }
+
+    /// A command reaches the server it names or none: with no such server
+    /// running it says so, and leaves nothing behind.
+    #[test]
+    fn a_clients_command_needs_its_server_running() {
+        let (id, server) = (client_id(1), server_id());
+        for args in [
+            vec!["add", &id, "--for", "1d", "--server", &server],
+            vec!["list", "--server", &server],
+        ] {
+            let error = clients(&args).unwrap_err().to_string();
+            assert!(error.contains(&server), "{error}");
+            assert!(error.contains("not running"), "{error}");
+        }
+    }
+
+    /// Only a server whose client authorizations expire has a control
+    /// channel: one with an authorized-clients file, or with no client at
+    /// all, starts as it did before there was one, and serves none.
+    #[test]
+    fn a_server_without_expiring_clients_serves_no_control_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = dir.path().join("authorized_clients");
+        std::fs::write(&listed, format!("{} laptop\n", client_id(1))).unwrap();
+        let own_id = SecretKey::generate().public();
+
+        for file in [Some(listed.as_path()), None] {
+            let (clients, control) = clients_of(None, file, &own_id).unwrap();
+            assert!(matches!(clients, auth::AuthorizedClients::List(_)));
+            assert!(control.is_none());
+        }
+        #[cfg(unix)]
+        assert!(!server::instance_file(&own_id, "sock").unwrap().exists());
     }
 }
