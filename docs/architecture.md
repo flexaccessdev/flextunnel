@@ -177,7 +177,10 @@ A page and its count are read off an index in the list's order
 (`clients_expiry`), without a pass over the table or a sort: the listing
 shares the database connection with the server's checks of a client's date,
 which a long listing must not hold up. Reads are the common case here, and
-the index costs only the rare add, renew and remove.
+the index costs only the rare add, renew and remove. A page still holds the
+connection while it is read, for a time that grows with the list: about
+50 ms at 250,000 clients and 170 ms at a million, against the second a
+connected client's check is waited on and the ten of a handshake.
 A server
 with an authorized-clients file serves no such channel and starts as it
 always did.
