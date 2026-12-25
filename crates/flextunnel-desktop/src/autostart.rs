@@ -72,8 +72,8 @@ mod macos {
     use super::*;
     use std::path::Path;
 
-    /// The LaunchAgent label — the app's bundle identifier, so Login Items
-    /// attributes the agent to the app.
+    /// The LaunchAgent label — the app's bundle identifier, which the agent
+    /// also names as its app (see [`plist_xml`]).
     pub const LABEL: &str = "com.flextunnel.desktop";
 
     #[cfg(target_os = "macos")]
@@ -95,6 +95,9 @@ mod macos {
     /// The agent: run the executable with [`LOGIN_ITEM_ARG`] once at login
     /// (`RunAtLoad`, no `KeepAlive`), only in GUI sessions
     /// (`LimitLoadToSessionType`), with interactive scheduling (`ProcessType`).
+    /// `AssociatedBundleIdentifiers` is what makes Login Items show the app's
+    /// name and icon: without it a signed executable is listed under its
+    /// certificate's owner, with no icon.
     pub fn plist_xml(exe: &Path) -> String {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -102,6 +105,8 @@ mod macos {
 <plist version="1.0">
 <dict>
 	<key>Label</key>
+	<string>{LABEL}</string>
+	<key>AssociatedBundleIdentifiers</key>
 	<string>{LABEL}</string>
 	<key>ProgramArguments</key>
 	<array>
@@ -291,7 +296,11 @@ mod tests {
     #[test]
     fn plist_runs_the_exe_hidden_and_escapes_the_path() {
         let xml = macos::plist_xml(std::path::Path::new("/Apps/A&B/flextunnel-desktop"));
-        assert!(xml.contains("<string>com.flextunnel.desktop</string>"));
+        for key in ["Label", "AssociatedBundleIdentifiers"] {
+            assert!(xml.contains(&format!(
+                "<key>{key}</key>\n\t<string>com.flextunnel.desktop</string>"
+            )));
+        }
         assert!(xml.contains("<string>/Apps/A&amp;B/flextunnel-desktop</string>"));
         assert!(xml.contains(&format!("<string>{LOGIN_ITEM_ARG}</string>")));
         assert!(xml.contains("<key>RunAtLoad</key>\n\t<true/>"));
