@@ -169,12 +169,10 @@ enum ServerAction {
     },
     /// Manage the clients of a server whose client authorizations expire
     /// (its `expiring_clients_db`): add, renew, list and remove them while
-    /// the server runs. Name the database with --db, or the server's config
-    /// with -c or --default-config.
+    /// the server runs. Each takes the server's config, with -c or
+    /// --default-config, and finds the database through it.
     #[command(arg_required_else_help = true)]
     Clients {
-        #[command(flatten)]
-        location: server_clients::Location,
         #[command(subcommand)]
         action: server_clients::ClientsAction,
     },
@@ -329,8 +327,8 @@ fn main() -> Result<()> {
         } => nc::run(host, port),
         // Reads or writes the database and exits: no runtime, no network.
         Command::Server {
-            action: ServerAction::Clients { location, action },
-        } => server_clients::run(location, action),
+            action: ServerAction::Clients { action },
+        } => server_clients::run(action),
         Command::GenerateIrohKey {
             output,
             force,
@@ -718,10 +716,9 @@ fn expiring_clients(path: &Path) -> Result<auth::AuthorizedClients> {
     let expired = clients.iter().filter(|c| c.expires_at <= now).count();
     log::info!(
         "Expiring clients ({}): {} authorized, {expired} expired. Manage them while the server \
-         runs with: flextunnel server clients --db {}",
+         runs with: flextunnel server clients",
         path.display(),
-        clients.len() - expired,
-        path.display()
+        clients.len() - expired
     );
     if clients.len() == expired {
         log::warn!(
@@ -1299,10 +1296,20 @@ mod cli_tests {
             .chain(args.iter().copied());
         match Args::try_parse_from(args)?.command {
             Command::Server {
-                action: ServerAction::Clients { location, action },
-            } => server_clients::run(location, action),
+                action: ServerAction::Clients { action },
+            } => server_clients::run(action),
             _ => panic!("not a clients command"),
         }
+    }
+
+    /// A server's config in `dir` whose clients expire, and the database it
+    /// names, which is not made.
+    fn expiring_config(dir: &Path) -> (String, PathBuf) {
+        let db = dir.join("clients.db");
+        let config = dir.join("server.toml");
+        let toml = format!("expiring_clients_db = {:?}\n", db.to_str().unwrap());
+        std::fs::write(&config, toml).unwrap();
+        (config.to_str().unwrap().to_string(), db)
     }
 
     /// The public key ID of a client key made from `seed`.
@@ -1324,7 +1331,7 @@ mod cli_tests {
         let id = client_id(1);
         for action in [&["add", &id][..], &["renew", "laptop"]] {
             let with = |rest: &[&str]| {
-                clients(&[action, &["--db", "/nonexistent/clients.db"], rest].concat())
+                clients(&[action, &["-c", "/nonexistent/server.toml"], rest].concat())
             };
             assert_eq!(clap_kind(with(&[])), ErrorKind::MissingRequiredArgument);
             assert_eq!(
@@ -1344,7 +1351,7 @@ mod cli_tests {
         let mut mistyped = id.clone();
         mistyped.pop();
         assert_eq!(
-            clap_kind(clients(&["add", &mistyped, "--for", "1d", "--db", "x.db"])),
+            clap_kind(clients(&["add", &mistyped, "--for", "1d", "-c", "x.toml"])),
             ErrorKind::ValueValidation
         );
         assert_eq!(
@@ -1359,8 +1366,8 @@ mod cli_tests {
     #[test]
     fn clients_are_managed_from_the_command_line() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("clients.db");
-        let db = path.to_str().unwrap();
+        let (config, path) = expiring_config(dir.path());
+        let config = config.as_str();
         let (laptop, phone) = (client_id(1), client_id(2));
         let dates = || -> Vec<(String, std::time::SystemTime)> {
             let clients = clients_db::ClientsDb::open_read_only(&path)
@@ -1384,53 +1391,53 @@ mod cli_tests {
         };
 
         // Nothing is there to list, renew or remove, and none of them makes it.
-        assert!(clients(&["list", "--db", db]).is_err());
-        assert!(clients(&["renew", "laptop", "--for", "1d", "--db", db]).is_err());
-        assert!(clients(&["remove", "laptop", "--db", db]).is_err());
+        assert!(clients(&["list", "-c", config]).is_err());
+        assert!(clients(&["renew", "laptop", "--for", "1d", "-c", config]).is_err());
+        assert!(clients(&["remove", "laptop", "-c", config]).is_err());
         assert!(!path.exists());
 
         // Past the limit, `add` adds nothing — not even the database.
         too_long(clients(&[
-            "add", &laptop, "--name", "laptop", "--for", "31d", "--db", db,
+            "add", &laptop, "--name", "laptop", "--for", "31d", "-c", config,
         ]));
         too_long(clients(&[
             "add",
             &laptop,
             "--until",
             &from_now(31),
-            "--db",
-            db,
+            "-c",
+            config,
         ]));
         assert!(!path.exists());
 
         clients(&[
-            "add", &laptop, "--name", "laptop", "--for", "30d", "--db", db,
+            "add", &laptop, "--name", "laptop", "--for", "30d", "-c", config,
         ])
         .unwrap();
-        clients(&["add", &phone, "--until", &from_now(1), "--db", db]).unwrap();
-        clients(&["list", "--db", db]).unwrap();
-        clients(&["list", "--json", "--db", db]).unwrap();
+        clients(&["add", &phone, "--until", &from_now(1), "-c", config]).unwrap();
+        clients(&["list", "-c", config]).unwrap();
+        clients(&["list", "--json", "-c", config]).unwrap();
         let added = dates();
         assert_eq!(added.len(), 2);
         assert_eq!((added[0].0.as_str(), added[1].0.as_str()), ("", "laptop"));
         // The same client again is `renew`'s to do.
-        assert!(clients(&["add", &laptop, "--for", "1d", "--db", db]).is_err());
+        assert!(clients(&["add", &laptop, "--for", "1d", "-c", config]).is_err());
 
         // Past the limit, `renew` leaves the date as it was.
-        too_long(clients(&["renew", "laptop", "--for", "5w", "--db", db]));
+        too_long(clients(&["renew", "laptop", "--for", "5w", "-c", config]));
         too_long(clients(&[
             "renew",
             &phone,
             "--until",
             &from_now(400),
-            "--db",
-            db,
+            "-c",
+            config,
         ]));
         assert_eq!(dates(), added);
 
         // A renewal counts from now, whatever was left: here it shortens.
-        clients(&["renew", "laptop", "--for", "2d", "--db", db]).unwrap();
-        clients(&["renew", &phone, "--for", "3d", "--db", db]).unwrap();
+        clients(&["renew", "laptop", "--for", "2d", "-c", config]).unwrap();
+        clients(&["renew", &phone, "--for", "3d", "-c", config]).unwrap();
         let renewed = dates();
         assert_eq!(
             (renewed[0].0.as_str(), renewed[1].0.as_str()),
@@ -1439,91 +1446,74 @@ mod cli_tests {
         assert!(renewed[0].1 < added[1].1, "30 days left became 2");
         assert!(renewed[1].1 > added[0].1, "1 day left became 3");
 
-        clients(&["remove", &phone, "--db", db]).unwrap();
-        clients(&["remove", "laptop", "--db", db]).unwrap();
+        clients(&["remove", &phone, "-c", config]).unwrap();
+        clients(&["remove", "laptop", "-c", config]).unwrap();
         assert!(dates().is_empty());
-        assert!(clients(&["remove", "laptop", "--db", db]).is_err());
+        assert!(clients(&["remove", "laptop", "-c", config]).is_err());
     }
 
-    /// The database is named itself or through the server's config, whose
-    /// `expiring_clients_db` it is; a config of the other mode has none.
+    /// The database is the one the server's config names: a command is
+    /// given that config, once and after its own name, and a config of the
+    /// other mode has no database.
     #[test]
     fn clients_commands_find_the_database_through_the_config() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("clients.db");
-        let expiring = dir.path().join("expiring.toml");
-        std::fs::write(
-            &expiring,
-            format!("expiring_clients_db = {:?}\n", path.to_str().unwrap()),
-        )
-        .unwrap();
+        let (expiring, path) = expiring_config(dir.path());
+        let expiring = expiring.as_str();
         let listed = dir.path().join("listed.toml");
         std::fs::write(
             &listed,
             "authorized_clients_file = \"./authorized_clients\"\n",
         )
         .unwrap();
-        let (expiring, listed) = (expiring.to_str().unwrap(), listed.to_str().unwrap());
+        let listed = listed.to_str().unwrap();
+        let held = || {
+            let db = clients_db::ClientsDb::open_read_only(&path).unwrap();
+            db.list().unwrap().len()
+        };
 
-        // The location flags go before or after the action.
-        clients(&["-c", expiring, "add", &client_id(1), "--for", "1d"]).unwrap();
-        clients(&["add", &client_id(2), "--for", "1d", "-c", expiring]).unwrap();
-        let held = clients_db::ClientsDb::open_read_only(&path)
-            .unwrap()
-            .list()
-            .unwrap();
-        assert_eq!(held.len(), 2);
+        clients(&["add", &client_id(1), "--for", "1d", "-c", expiring]).unwrap();
+        clients(&["add", &client_id(2), "-c", expiring, "--for", "1d"]).unwrap();
+        assert_eq!(held(), 2);
 
         let error = clients(&["list", "-c", listed]).unwrap_err().to_string();
         assert!(error.contains("sets no expiring_clients_db"), "{error}");
-        let error = clients(&["list"]).unwrap_err().to_string();
-        assert!(error.contains("--db <FILE>"), "{error}");
 
-        // One way of naming the database, wherever the flags are put, and
-        // nothing is written when two are given.
-        let other = dir.path().join("other.db");
-        let other_db = other.to_str().unwrap();
-        let id = client_id(3);
-        for args in [
-            vec!["-c", expiring, "--db", other_db, "add", &id, "--for", "1d"],
-            vec!["-c", expiring, "add", &id, "--for", "1d", "--db", other_db],
-            vec!["--db", other_db, "add", &id, "--for", "1d", "-c", expiring],
-            vec!["add", &id, "--for", "1d", "--db", other_db, "-c", expiring],
-            vec![
-                "--default-config",
-                "add",
-                &id,
-                "--for",
-                "1d",
-                "--db",
-                other_db,
-            ],
-            vec![
-                "-c",
-                expiring,
-                "add",
-                &id,
-                "--for",
-                "1d",
-                "--default-config",
-            ],
-            vec![
-                "-c",
-                "missing.toml",
-                "remove",
-                &client_id(1),
-                "--db",
-                path.to_str().unwrap(),
-            ],
+        // A config, always, and one: no flag names the database itself, and
+        // none is taken before the command's name, where a second could hide.
+        let (id, laptop) = (client_id(3), client_id(1));
+        assert_eq!(
+            clap_kind(clients(&["list"])),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            clap_kind(clients(&["list", "--db", path.to_str().unwrap()])),
+            ErrorKind::UnknownArgument
+        );
+        for (args, kind) in [
+            (
+                vec!["-c", expiring, "add", &id, "--for", "1d"],
+                ErrorKind::UnknownArgument,
+            ),
+            (
+                vec!["-c", listed, "add", &id, "--for", "1d", "-c", expiring],
+                ErrorKind::UnknownArgument,
+            ),
+            (
+                vec!["--default-config", "remove", &laptop, "-c", expiring],
+                ErrorKind::UnknownArgument,
+            ),
+            (
+                vec!["add", &id, "--for", "1d", "-c", listed, "-c", expiring],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec!["remove", &laptop, "-c", expiring, "--default-config"],
+                ErrorKind::ArgumentConflict,
+            ),
         ] {
-            let error = clients(&args).unwrap_err().to_string();
-            assert!(error.contains("one way"), "{args:?}: {error}");
+            assert_eq!(clap_kind(clients(&args)), kind, "{args:?}");
         }
-        assert!(!other.exists());
-        let held = clients_db::ClientsDb::open_read_only(&path)
-            .unwrap()
-            .list()
-            .unwrap();
-        assert_eq!(held.len(), 2);
+        assert_eq!(held(), 2);
     }
 }

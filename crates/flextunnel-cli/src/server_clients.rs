@@ -15,47 +15,29 @@ use jiff::Timestamp;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Where the database is: named itself, or through the server's config.
+/// Where the database is: the server's config says, in its
+/// `expiring_clients_db`. A command is given the config the server is, and
+/// so cannot be pointed at another database than the one that server reads.
+///
+/// Each command takes it after its own name, once: an argument accepted on
+/// either side of the name could be given twice, and clap would take the
+/// second without a word.
 #[derive(Args)]
+#[group(required = true, multiple = false)]
 pub struct Location {
-    /// The server's config file (TOML), for its `expiring_clients_db`.
-    #[arg(short = 'c', long, global = true, value_name = "FILE")]
+    /// The server's config file (TOML), whose `expiring_clients_db` holds
+    /// the clients.
+    #[arg(short = 'c', long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// Use the config ~/.config/flextunnel/server.toml.
-    #[arg(long, global = true)]
+    #[arg(long)]
     default_config: bool,
-    /// The expiring-clients database itself, in place of a config.
-    #[arg(long, global = true, value_name = "FILE")]
-    db: Option<PathBuf>,
 }
 
 impl Location {
-    /// The database's path. The three ways of naming it exclude each other,
-    /// which is checked here and not by clap: a global argument is accepted
-    /// before and after the action's name, and clap sees no conflict between
-    /// two given on either side of it.
     fn resolve(&self) -> Result<PathBuf> {
-        let given = [
-            self.config.is_some(),
-            self.default_config,
-            self.db.is_some(),
-        ];
-        if given.into_iter().filter(|given| *given).count() > 1 {
-            bail!(
-                "Name the expiring-clients database one way: -c <FILE>, --default-config or \
-                 --db <FILE>"
-            );
-        }
-        if let Some(db) = &self.db {
-            return Ok(config::expand_tilde(db));
-        }
-        let Some(file) = config::load_server_config(self.config.as_deref(), self.default_config)?
-        else {
-            bail!(
-                "Name the expiring-clients database: --db <FILE>, or the server's config with \
-                 -c <FILE> or --default-config"
-            );
-        };
+        let file = config::load_server_config(self.config.as_deref(), self.default_config)?
+            .context("Name the server's config: -c <FILE> or --default-config")?;
         let server = config::resolve_server(config::ServerConfig::default(), Some(file))?;
         server.expiring_clients_db.context(
             "That config sets no expiring_clients_db: its server's client authorizations do not \
@@ -81,6 +63,8 @@ pub enum ClientsAction {
         name: Option<String>,
         #[command(flatten)]
         expiry: Expiry,
+        #[command(flatten)]
+        location: Location,
     },
     /// Set a new date on a client, expired or not, at most 30 days ahead. A
     /// connected client stays connected; an expired one can connect again.
@@ -90,12 +74,16 @@ pub enum ClientsAction {
         client: String,
         #[command(flatten)]
         expiry: Expiry,
+        #[command(flatten)]
+        location: Location,
     },
     /// List the clients with when each expires, the soonest first.
     List {
         /// Print the list as JSON.
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        location: Location,
     },
     /// Remove a client. If it is connected, the server disconnects it within
     /// a minute.
@@ -103,6 +91,8 @@ pub enum ClientsAction {
     Remove {
         /// The client's name or its public key ID.
         client: String,
+        #[command(flatten)]
+        location: Location,
     },
 }
 
@@ -257,15 +247,16 @@ fn whole_seconds(time: SystemTime) -> SystemTime {
     }
 }
 
-pub fn run(location: Location, action: ClientsAction) -> Result<()> {
-    let path = location.resolve()?;
+pub fn run(action: ClientsAction) -> Result<()> {
     let now = whole_seconds(SystemTime::now());
     match action {
         ClientsAction::Add {
             public_key_id,
             name,
             expiry,
+            location,
         } => {
+            let path = location.resolve()?;
             let date = expiry.date(now)?;
             let name = name.as_deref().unwrap_or("");
             let added = ClientsDb::open_or_create(&path)?.add(&public_key_id, name, date)?;
@@ -275,7 +266,12 @@ pub fn run(location: Location, action: ClientsAction) -> Result<()> {
                 dated(added.expires_at, now)
             );
         }
-        ClientsAction::Renew { client, expiry } => {
+        ClientsAction::Renew {
+            client,
+            expiry,
+            location,
+        } => {
+            let path = location.resolve()?;
             let date = expiry.date(now)?;
             let (before, after) = ClientsDb::open_existing(&path)?.renew(&client, date)?;
             println!(
@@ -285,14 +281,16 @@ pub fn run(location: Location, action: ClientsAction) -> Result<()> {
                 dated(after.expires_at, now)
             );
         }
-        ClientsAction::List { json } => {
+        ClientsAction::List { json, location } => {
+            let path = location.resolve()?;
             let clients = ClientsDb::open_read_only(&path)?.list()?;
             match json {
                 true => println!("{}", serde_json::to_string_pretty(&as_json(&clients, now))?),
                 false => print!("{}", as_table(&clients, now)),
             }
         }
-        ClientsAction::Remove { client } => {
+        ClientsAction::Remove { client, location } => {
+            let path = location.resolve()?;
             let removed = ClientsDb::open_existing(&path)?.remove(&client)?;
             println!(
                 "Removed {}, which was authorized until {}. If it is connected, the server \

@@ -118,8 +118,7 @@ impl ClientsDb {
             bail!(
                 "The expiring-clients database {} does not exist.\n\
                  Adding the first client creates it: \
-                 flextunnel server clients add <PUBLIC_KEY_ID> --for 30d --db {}",
-                path.display(),
+                 flextunnel server clients add <PUBLIC_KEY_ID> --for 30d -c <CONFIG>",
                 path.display()
             );
         }
