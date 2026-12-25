@@ -67,7 +67,8 @@ impl ClientsDb {
     /// there: the server's to do at its start, since nothing else opens the
     /// file.
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let path = &file_path(path)?;
+        if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create {}", parent.display()))?;
         }
@@ -198,6 +199,18 @@ impl ExpiringClients for ClientsDb {
             .with_context(|| format!("Failed to read {}", self.path.display()))?;
         Ok(seconds.map(from_unix_seconds))
     }
+}
+
+/// The file `path` names, as SQLite is given it: in full. SQLite reads some
+/// names as something other than a file — an empty one is a temporary
+/// database deleted when it is closed, `:memory:` is one never written, a
+/// name starting with `file:` is a URI — and none of them starts as a full
+/// path does. An empty path, which names no file at all, is refused.
+fn file_path(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        bail!("expiring_clients_db is empty: it names no file to keep the clients in");
+    }
+    std::path::absolute(path).with_context(|| format!("Failed to resolve {}", path.display()))
 }
 
 /// The client a command's `<CLIENT>` argument names: a public key ID, or
@@ -485,6 +498,37 @@ mod tests {
         db.add(&id(1), "", in_seconds(60)).unwrap();
         let db = ClientsDb::open(&path).unwrap();
         assert_eq!(db.list().unwrap().len(), 1);
+    }
+
+    /// The database is a file, at the path given. SQLite has names for a
+    /// database that is none — the empty one (a temporary file, gone at
+    /// exit), `:memory:`, a `file:` URI with its own parameters — and a
+    /// server that took one would lose its clients at every restart: the
+    /// empty one is refused, and the others are the plain files they spell.
+    #[test]
+    fn the_database_is_a_file_at_its_path() {
+        let err = ClientsDb::open(Path::new("")).unwrap_err().to_string();
+        assert!(err.contains("names no file"), "{err}");
+
+        for name in [":memory:", "file:clients.db?mode=memory", "clients.db"] {
+            // Given with no directory, it is a file of the current one.
+            let full = file_path(Path::new(name)).unwrap();
+            assert!(full.is_absolute(), "{name}: {}", full.display());
+            assert!(full.ends_with(name), "{name}: {}", full.display());
+        }
+
+        // And at such a path a file is what is made. (Windows has no file
+        // names with a colon or a question mark in them.)
+        #[cfg(unix)]
+        for name in [":memory:", "file:clients.db?mode=memory"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            let db = ClientsDb::open(&path).unwrap();
+            db.add(&id(1), "laptop", in_seconds(60)).unwrap();
+            drop(db);
+            assert!(path.is_file(), "{name} must be a file");
+            assert_eq!(ClientsDb::open(&path).unwrap().list().unwrap().len(), 1);
+        }
     }
 
     #[test]
