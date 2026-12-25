@@ -214,7 +214,7 @@ impl Expiry {
         match self {
             Expiry::ForSecs(0) => bail!("--for needs a duration longer than nothing"),
             Expiry::ForSecs(secs) if secs > MAX_AUTHORIZATION.as_secs() => {
-                bail!("--for {} is too long: {}", span(secs), limit())
+                bail!("--for {} is too long: {}", exact(secs), limit())
             }
             Expiry::ForSecs(secs) => Ok(now + Duration::from_secs(secs)),
             Expiry::Until(seconds) => until_date(seconds, now),
@@ -234,7 +234,7 @@ impl ExpiryChange {
         };
         let by = Duration::from_secs(secs.unsigned_abs());
         if secs > 0 && by > MAX_AUTHORIZATION {
-            bail!("--by +{} is too long: {}", span(by.as_secs()), limit());
+            bail!("--by +{} is too long: {}", exact(by.as_secs()), limit());
         }
         let (sign, date) = if secs > 0 {
             // Time added to a date that has passed is added to now: `+7d`
@@ -244,7 +244,7 @@ impl ExpiryChange {
         } else {
             ('-', was.checked_sub(by))
         };
-        let change = format!("--by {sign}{}", span(by.as_secs()));
+        let change = format!("--by {sign}{}", exact(by.as_secs()));
         let date = date.with_context(|| format!("{change} is out of range"))?;
         if date <= now {
             bail!(
@@ -314,6 +314,27 @@ pub fn span(secs: u64) -> String {
         format!("{m}m {s:02}s")
     } else {
         format!("{s}s")
+    }
+}
+
+/// A duration in full, as one that is refused is named: `30d 1m`, `1d 2h 3m
+/// 4s`, `0s`. [`span`] leaves out what is small beside the rest, and a
+/// duration just past a limit would read as one that is within it.
+fn exact(secs: u64) -> String {
+    let parts = [
+        (secs / DAY, 'd'),
+        (secs % DAY / HOUR, 'h'),
+        (secs % HOUR / MINUTE, 'm'),
+        (secs % MINUTE, 's'),
+    ];
+    let shown: Vec<String> = parts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, unit)| format!("{count}{unit}"))
+        .collect();
+    match shown.is_empty() {
+        true => "0s".to_string(),
+        false => shown.join(" "),
     }
 }
 
@@ -676,6 +697,26 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("no later than 2027-01-31T00:00:00Z"), "{err}");
+        // What is refused is named in full: a minute past 30 days is not
+        // "30d", which an expired client may be given.
+        let minute = MINUTE as i64;
+        for (too_long, named) in [
+            (30 * DAY as i64 + minute, "--by +30d 1m is too long"),
+            (20 * DAY as i64 + minute, "--by +20d 1m would end"),
+        ] {
+            let err = ExpiryChange::BySecs(too_long).date(was, now());
+            let err = err.unwrap_err().to_string();
+            assert!(err.starts_with(named), "{err}");
+        }
+        let err = ExpiryChange::BySecs(-(10 * DAY as i64) - minute).date(was, now());
+        let err = err.unwrap_err().to_string();
+        assert!(err.starts_with("--by -10d 1m would end"), "{err}");
+        let err = Expiry::ForSecs(30 * DAY + MINUTE).date(now()).unwrap_err();
+        assert!(
+            err.to_string().starts_with("--for 30d 1m is too long"),
+            "{err}"
+        );
+
         // Expired, the 30 days are all there to give.
         assert!(by_days(30).date(now() - DAYS, now()).is_ok());
         assert!(by_days(31).date(now() - DAYS, now()).is_err());
@@ -730,6 +771,15 @@ mod tests {
         assert_eq!(span(3 * HOUR + 5 * MINUTE), "3h 05m");
         assert_eq!(span(30 * DAY), "30d");
         assert_eq!(span(29 * DAY + 23 * HOUR + 59), "29d 23h");
+
+        // In full, nothing of it is left out.
+        assert_eq!(exact(0), "0s");
+        assert_eq!(exact(12), "12s");
+        assert_eq!(exact(30 * DAY), "30d");
+        assert_eq!(exact(30 * DAY + MINUTE), "30d 1m");
+        assert_eq!(exact(3 * HOUR + 5), "3h 5s");
+        assert_eq!(exact(29 * DAY + 23 * HOUR + 59), "29d 23h 59s");
+        assert_eq!(exact(DAY + 2 * HOUR + 3 * MINUTE + 4), "1d 2h 3m 4s");
     }
 
     #[test]
