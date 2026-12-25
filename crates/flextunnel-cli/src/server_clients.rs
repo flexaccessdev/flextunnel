@@ -25,12 +25,27 @@ pub struct Location {
     #[arg(long, global = true)]
     default_config: bool,
     /// The expiring-clients database itself, in place of a config.
-    #[arg(long, global = true, value_name = "FILE", conflicts_with_all = ["config", "default_config"])]
+    #[arg(long, global = true, value_name = "FILE")]
     db: Option<PathBuf>,
 }
 
 impl Location {
+    /// The database's path. The three ways of naming it exclude each other,
+    /// which is checked here and not by clap: a global argument is accepted
+    /// before and after the action's name, and clap sees no conflict between
+    /// two given on either side of it.
     fn resolve(&self) -> Result<PathBuf> {
+        let given = [
+            self.config.is_some(),
+            self.default_config,
+            self.db.is_some(),
+        ];
+        if given.into_iter().filter(|given| *given).count() > 1 {
+            bail!(
+                "Name the expiring-clients database one way: -c <FILE>, --default-config or \
+                 --db <FILE>"
+            );
+        }
         if let Some(db) = &self.db {
             return Ok(config::expand_tilde(db));
         }

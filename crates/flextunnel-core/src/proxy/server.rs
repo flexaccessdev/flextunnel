@@ -43,6 +43,15 @@ const CLOSE_DUPLICATE: u32 = 2;
 /// client's authorization expired, or was removed, while it was connected.
 const CLOSE_EXPIRED: u32 = 3;
 
+/// QUIC close code used when the server ends a connection whose heartbeat it
+/// lost: the control stream closed, or went quiet for the liveness window.
+const CLOSE_HEARTBEAT_LOST: u32 = 5;
+
+/// How long past a connected client's date the store may take over the last
+/// look at it, the one that sees a renewal. A store that has not answered by
+/// then is not waited on: the date it last gave stands.
+const EXPIRY_ANSWER_WAIT: Duration = Duration::from_secs(1);
+
 /// How often a connected client's expiry is read again before it is due, so
 /// that a removal or an earlier date reaches a connection this soon.
 const EXPIRY_RECHECK: Duration = Duration::from_secs(60);
@@ -616,11 +625,22 @@ impl ProxyServer {
         let socks = self.serve_socks(&connection, remote_id);
         let heartbeat =
             server_heartbeat_loop(send, recv, self.registry.clone(), remote_id, conn_seq);
-        let expiry =
-            (self.authorized_clients).until_expired(&client_key, authorized_until, EXPIRY_RECHECK);
+        let expiry = self.authorized_clients.until_expired(
+            &client_key,
+            authorized_until,
+            EXPIRY_RECHECK,
+            EXPIRY_ANSWER_WAIT,
+        );
         tokio::select! {
             r = socks => r,
-            r = heartbeat => r,
+            r = heartbeat => {
+                // Without its heartbeat a connection is over, and is closed
+                // as one. Its tunnel streams are tasks of their own that hold
+                // it open: left alone they would go on relaying, off the
+                // registry and with nothing watching the client's date.
+                connection.close(CLOSE_HEARTBEAT_LOST.into(), b"heartbeat lost");
+                r
+            }
             ended = expiry => {
                 log::info!(
                     "Closing the connection from {remote_id}: {}",

@@ -1478,9 +1478,52 @@ mod cli_tests {
         assert!(error.contains("sets no expiring_clients_db"), "{error}");
         let error = clients(&["list"]).unwrap_err().to_string();
         assert!(error.contains("--db <FILE>"), "{error}");
-        assert_eq!(
-            clap_kind(clients(&["list", "-c", expiring, "--db", "x.db"])),
-            ErrorKind::ArgumentConflict
-        );
+
+        // One way of naming the database, wherever the flags are put, and
+        // nothing is written when two are given.
+        let other = dir.path().join("other.db");
+        let other_db = other.to_str().unwrap();
+        let id = client_id(3);
+        for args in [
+            vec!["-c", expiring, "--db", other_db, "add", &id, "--for", "1d"],
+            vec!["-c", expiring, "add", &id, "--for", "1d", "--db", other_db],
+            vec!["--db", other_db, "add", &id, "--for", "1d", "-c", expiring],
+            vec!["add", &id, "--for", "1d", "--db", other_db, "-c", expiring],
+            vec![
+                "--default-config",
+                "add",
+                &id,
+                "--for",
+                "1d",
+                "--db",
+                other_db,
+            ],
+            vec![
+                "-c",
+                expiring,
+                "add",
+                &id,
+                "--for",
+                "1d",
+                "--default-config",
+            ],
+            vec![
+                "-c",
+                "missing.toml",
+                "remove",
+                &client_id(1),
+                "--db",
+                path.to_str().unwrap(),
+            ],
+        ] {
+            let error = clients(&args).unwrap_err().to_string();
+            assert!(error.contains("one way"), "{args:?}: {error}");
+        }
+        assert!(!other.exists());
+        let held = clients_db::ClientsDb::open_read_only(&path)
+            .unwrap()
+            .list()
+            .unwrap();
+        assert_eq!(held.len(), 2);
     }
 }

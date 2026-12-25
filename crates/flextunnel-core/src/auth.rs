@@ -115,23 +115,32 @@ impl AuthorizedClients {
     /// The store is asked again at `until`, and every `recheck` before then,
     /// so the wait follows a renewal and ends soon after a removal or an
     /// earlier date. While the store cannot be read the last date it gave
-    /// stands: a busy store drops nobody, and extends nobody either.
+    /// stands: a busy store drops nobody, and extends nobody either. Nor
+    /// does one that is slow to answer: no answer is waited for longer than
+    /// `answer_wait` past that date, which is the time the look made at the
+    /// date itself has to see a renewal.
     pub async fn until_expired(
         &self,
         public: &PublicKey,
         until: Option<SystemTime>,
         recheck: Duration,
+        answer_wait: Duration,
     ) -> Admission {
         let (Self::Expiring(store), Some(mut until)) = (self, until) else {
             return std::future::pending().await;
         };
         let id = public.id();
-        loop {
-            let left = until
+        let left = |until: SystemTime| {
+            until
                 .duration_since(SystemTime::now())
-                .unwrap_or(Duration::ZERO);
-            tokio::time::sleep(left.min(recheck)).await;
-            match expires_at(store, id).await {
+                .unwrap_or(Duration::ZERO)
+        };
+        loop {
+            tokio::time::sleep(left(until).min(recheck)).await;
+            let answer = tokio::time::timeout(left(until) + answer_wait, expires_at(store, id))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer by the client's date")));
+            match answer {
                 Ok(None) => return Admission::Unknown,
                 Ok(Some(at)) if at <= SystemTime::now() => return Admission::Expired { at },
                 Ok(Some(renewed)) => until = renewed,
@@ -283,6 +292,7 @@ pub(crate) mod testing {
     pub(crate) struct MemoryClients {
         dates: Mutex<HashMap<PublicKeyId, SystemTime>>,
         unreadable: AtomicBool,
+        delay: Mutex<Duration>,
     }
 
     impl MemoryClients {
@@ -300,10 +310,17 @@ pub(crate) mod testing {
         pub(crate) fn set_unreadable(&self, unreadable: bool) {
             self.unreadable.store(unreadable, Ordering::Relaxed);
         }
+
+        /// Make every lookup take `delay` to answer from here on.
+        pub(crate) fn set_delay(&self, delay: Duration) {
+            *self.delay.lock().unwrap() = delay;
+        }
     }
 
     impl ExpiringClients for MemoryClients {
         fn expires_at(&self, id: &PublicKeyId) -> Result<Option<SystemTime>> {
+            let delay = *self.delay.lock().unwrap();
+            std::thread::sleep(delay);
             anyhow::ensure!(
                 !self.unreadable.load(Ordering::Relaxed),
                 "the test store is unreadable"
@@ -333,6 +350,9 @@ mod tests {
     use tempfile::NamedTempFile;
 
     const ALPN: &[u8] = b"flextunnel/test/auth/0";
+
+    /// How long past a date the tests' watchers wait for the store's answer.
+    const ANSWER_WAIT: Duration = Duration::from_millis(100);
 
     fn server_key() -> ServerKey {
         generate_server_key().unwrap()
@@ -562,7 +582,7 @@ mod tests {
         let started = std::time::Instant::now();
         let ended = tokio::time::timeout(
             Duration::from_secs(10),
-            clients.until_expired(&key.public_key(), Some(until), recheck),
+            clients.until_expired(&key.public_key(), Some(until), recheck, ANSWER_WAIT),
         )
         .await
         .expect("the authorization ends");
@@ -639,6 +659,33 @@ mod tests {
         assert!(took >= Duration::from_millis(350), "ended early: {took:?}");
     }
 
+    /// A store that is slow to answer holds a client no longer than the
+    /// answer's wait past its date, and one that answers within it has its
+    /// renewal seen.
+    #[tokio::test]
+    async fn a_slow_store_does_not_extend_a_connected_client() {
+        let key = ClientKey::generate().unwrap();
+        let store = Arc::new(MemoryClients::default());
+        let until = in_ms(300);
+        store.set(&key, until);
+        store.set_delay(Duration::from_millis(1_500));
+        let clients = AuthorizedClients::Expiring(store.clone());
+
+        let (ended, took) = expiry_of(&clients, &key, until, Duration::from_millis(1_000)).await;
+        assert_eq!(ended, Admission::Expired { at: until });
+        assert!(took >= Duration::from_millis(250), "ended early: {took:?}");
+        assert!(took < Duration::from_millis(900), "kept on: {took:?}");
+
+        // Renewed in its last moments, and read at the date by a store that
+        // answers within the wait.
+        let (until, renewed) = (in_ms(200), in_ms(600));
+        store.set(&key, renewed);
+        store.set_delay(ANSWER_WAIT / 2);
+        let (ended, took) = expiry_of(&clients, &key, until, Duration::from_millis(1_000)).await;
+        assert_eq!(ended, Admission::Expired { at: renewed });
+        assert!(took >= Duration::from_millis(550), "ended early: {took:?}");
+    }
+
     /// A client whose authorization does not expire is never waited out, in
     /// any mode.
     #[tokio::test]
@@ -649,7 +696,7 @@ mod tests {
         let never = |clients: AuthorizedClients, until: Option<SystemTime>| {
             let public = key.public_key();
             async move {
-                let wait = clients.until_expired(&public, until, recheck);
+                let wait = clients.until_expired(&public, until, recheck, ANSWER_WAIT);
                 let waited = tokio::time::timeout(Duration::from_millis(200), wait).await;
                 assert!(waited.is_err(), "the wait must not end");
             }

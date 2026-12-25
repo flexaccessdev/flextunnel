@@ -372,6 +372,11 @@ async fn send_hello(
 /// Open a tunnel stream to `127.0.0.1:port` through `conn` and assert the echo
 /// round-trip ("HELLO" greeting + our echoed bytes) completes.
 async fn assert_echo_roundtrip(conn: &Connection, port: u16) {
+    echo_stream(conn, port).await;
+}
+
+/// [`assert_echo_roundtrip`], handing back the tunnel stream it leaves open.
+async fn echo_stream(conn: &Connection, port: u16) -> (SendStream, RecvStream) {
     let (mut send, mut recv) = with_timeout(conn.open_bi()).await.unwrap();
     let target = Target::Ip(format!("127.0.0.1:{port}").parse().unwrap());
     signaling::write_request(&mut send, &StreamRequest::Connect(target))
@@ -387,6 +392,7 @@ async fn assert_echo_roundtrip(conn: &Connection, port: u16) {
     let mut buf = [0u8; 9]; // "HELLO" + "ping"
     with_timeout(recv.read_exact(&mut buf)).await.unwrap();
     assert_eq!(&buf, b"HELLOping");
+    (send, recv)
 }
 
 /// Every endpoint a client under test has built, in build order.
@@ -3362,4 +3368,40 @@ async fn a_renewal_keeps_a_connected_client_connected() {
     );
     assert_eq!(server.connected_client_keys().len(), 1);
     assert_echo_roundtrip(&conn, echo_port).await;
+}
+
+/// A connection is over when its heartbeat is: the server closes it, so that
+/// a tunnel stream opened earlier does not go on relaying with nothing left
+/// to end it at the client's date.
+#[tokio::test]
+async fn a_connection_that_loses_its_heartbeat_is_closed() {
+    let echo_port = spawn_echo().await;
+    let (server_addr, store, server) = spawn_expiring_server("expiring-no-heartbeat").await;
+    let key = ClientKey::generate().unwrap();
+    store.set(&key, crate::auth::testing::in_ms(1_500));
+
+    let (_ep, conn, mut control, _control_recv, resp) =
+        handshake_from_new_endpoint(&server_addr, &key).await;
+    assert!(resp.accepted, "refused: {:?}", resp.reject_reason);
+    let (mut send, mut recv) = echo_stream(&conn, echo_port).await;
+
+    // The client ends its control stream and keeps the tunnel stream.
+    control.finish().unwrap();
+
+    let closed = with_timeout(conn.closed()).await;
+    let iroh::endpoint::ConnectionError::ApplicationClosed(close) = &closed else {
+        panic!("the server must close the connection itself: {closed}");
+    };
+    assert_eq!(close.error_code, 5u32.into());
+    assert_eq!(&close.reason[..], b"heartbeat lost");
+    wait_until("the server to see the connection gone", || {
+        server.connected_client_keys().is_empty()
+    })
+    .await;
+
+    // Nothing more comes through the tunnel stream, at the date or after.
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    let _ = send.write_all(b"ping").await;
+    let mut buf = [0u8; 4];
+    assert!(with_timeout(recv.read_exact(&mut buf)).await.is_err());
 }

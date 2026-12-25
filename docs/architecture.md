@@ -170,8 +170,10 @@ The server asks the store, never a copy of it:
   connection with code 3; a renewal made before the date keeps it.
 
 A store that cannot be read admits nobody at the handshake, and leaves a
-connected client until the last date it gave. Dates are compared with the
-server's own clock.
+connected client until the last date it gave. So does one that is slow to
+answer: the look made at a client's date, which is the one that sees a late
+renewal, is waited on for `EXPIRY_ANSWER_WAIT` (1 s) and no longer. Dates
+are compared with the server's own clock.
 
 Nothing about this is on the wire or in the client: any client connects to
 such a server as to any other. Dropped at its date, it reconnects, is
@@ -305,7 +307,10 @@ The QUIC idle timeout is 180s and can close a silent connection sooner.
 
 Heartbeats refresh the server's duplicate-detection registry. A missing
 heartbeat or acknowledgement ends the connection; the client then follows its
-[connection policy](#connection-policy-client). Heartbeats and iroh's pings run
+[connection policy](#connection-policy-client). The server closes a connection
+whose heartbeat it lost (code 5), its control stream closed or silent for the
+window: the tunnel streams open on it would otherwise hold it open and go on
+relaying, off the registry and past an expiring client's date. Heartbeats and iroh's pings run
 only while a connection is up, so an idle destination sends nothing at all.
 
 ## Duplicate-id detection
@@ -682,6 +687,7 @@ catches accidental identity reuse.
 | `CONNECT_TIMEOUT` (server dial) | 10s | `proxy/dial.rs` |
 | `MAX_CONCURRENT_CONNECTIONS` | 1024 | `proxy/server.rs` |
 | `EXPIRY_RECHECK` (a connected client's expiry, read again) | 60s | `proxy/server.rs` |
+| `EXPIRY_ANSWER_WAIT` (the store's answer, past a connected client's date) | 1s | `proxy/server.rs` |
 | `MAX_AUTHORIZATION` (an expiring client's date, from now) | 30 days at most | `config.rs` |
 | retry backoff | 1s → 60s + ≤500ms jitter | `proxy/client.rs` |
 | `REBUILD_ENDPOINT_ATTEMPTS` / `REBUILD_ENDPOINT_MIN_INTERVAL` (client endpoint rebuild) | After 3 failures, then ≥30 min apart | `proxy/client.rs` |
