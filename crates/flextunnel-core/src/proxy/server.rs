@@ -2,6 +2,7 @@
 //! bi-stream, resolves DNS and connects to the target from its own network,
 //! then pipes bytes. Runs entirely in userspace — no root, no TUN device.
 
+use crate::auth::Admission;
 use crate::blocklist::{self, BlockList};
 use crate::error::{ProxyError, ProxyResult};
 use crate::proxy::signaling::{self, ControlMsg, HelloResponse, StreamRequest, Target};
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, Semaphore};
 
@@ -37,6 +38,18 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
 /// QUIC close code used when the server tears a connection down for a
 /// duplicate-id conflict (distinct from the auth-failure code `1`).
 const CLOSE_DUPLICATE: u32 = 2;
+
+/// QUIC close code used when the server ends a connection because its
+/// client's authorization expired, or was removed, while it was connected.
+const CLOSE_EXPIRED: u32 = 3;
+
+/// How often a connected client's expiry is read again before it is due, so
+/// that a removal or an earlier date reaches a connection this soon.
+const EXPIRY_RECHECK: Duration = Duration::from_secs(60);
+
+/// What a client that proved its key is told when that key's authorization
+/// has expired.
+const REJECT_EXPIRED: &str = "client authorization expired";
 
 /// How long a server that has blocked itself gives its answer to the client
 /// that reported the duplicate, the write and its time to leave together,
@@ -66,6 +79,20 @@ struct ConnEntry {
 /// `EndpointId → (conn_seq → entry)`. Two live entries under one node id with
 /// *different* nonces are a confirmed duplicate client.
 type Registry = HashMap<EndpointId, HashMap<u64, ConnEntry>>;
+
+/// What [`ProxyServer::verify_client_auth`] made of a client's `Hello`.
+enum ClientAuth {
+    /// The client proved a key this server admits, until `until` where its
+    /// authorization expires.
+    Admitted {
+        key: PublicKey,
+        until: Option<SystemTime>,
+    },
+    /// The client proved a key whose authorization has expired.
+    Expired,
+    /// Anything else: a key this server does not know, or one not proven.
+    Refused,
+}
 
 /// RAII cleanup for a registered connection: removes its registry entry on
 /// *every* handler exit path (normal, error, panic-abort), so a dropped
@@ -103,8 +130,8 @@ pub struct ProxyServer {
     /// before the client says anything about itself.
     server_key: crate::auth::ServerKey,
     /// The clients this server admits: its authorized-clients file as loaded
-    /// at startup, or in quick mode the one client whose public key ID was
-    /// entered.
+    /// at startup, its expiring-clients store as it stands at each check, or
+    /// in quick mode the one client whose public key ID was entered.
     authorized_clients: crate::auth::AuthorizedClients,
     /// Host aliases rewritten before connecting. Keys are lowercased and may be an
     /// exact host or a `*.suffix` wildcard; see [`resolve_alias`]/[`apply_alias`].
@@ -364,33 +391,48 @@ impl ProxyServer {
 
     /// Verify a client's credential on `connection`: the presented public key
     /// must be one this server admits, and the signature must prove it on this
-    /// very connection. Returns the key on success. Failures are logged (with
-    /// the reason) but the wire rejection stays generic.
-    fn verify_client_auth(
+    /// very connection. Failures are logged (with the reason) but the wire
+    /// rejection stays generic — except for a client that proved a key whose
+    /// authorization expired, which is told so: its holder is the one who can
+    /// ask for a renewal.
+    async fn verify_client_auth(
         &self,
         hello: &signaling::Hello,
         connection: &Connection,
-    ) -> Option<PublicKey> {
+    ) -> ClientAuth {
         let remote_id = connection.remote_id();
         let public = match hello.public_key.parse::<PublicKey>() {
             Ok(public) => public,
             Err(e) => {
                 log::warn!("Client {remote_id} sent an invalid public key: {e}");
-                return None;
+                return ClientAuth::Refused;
             }
         };
-        if !self.authorized_clients.admits(&public) {
+        let admission = self.authorized_clients.admission(&public).await;
+        if admission == Admission::Unknown {
             log::warn!(
                 "Client {remote_id} presented a key this server does not authorize: {}",
                 crate::auth::public_key_id(&public)
             );
-            return None;
+            return ClientAuth::Refused;
         }
         if !crate::auth::verify_client_proof(&public, connection, &hello.signature) {
             log::warn!("Client {remote_id} sent an invalid auth signature");
-            return None;
+            return ClientAuth::Refused;
         }
-        Some(public)
+        match admission {
+            Admission::Admitted { until } => ClientAuth::Admitted { key: public, until },
+            Admission::Expired { at } => {
+                let ago = SystemTime::now().duration_since(at).unwrap_or_default();
+                log::warn!(
+                    "Client {remote_id} presented a key whose authorization expired {} ago: {}",
+                    super::client_status::human_duration(ago.as_secs()),
+                    crate::auth::public_key_id(&public)
+                );
+                ClientAuth::Expired
+            }
+            Admission::Unknown => ClientAuth::Refused,
+        }
     }
 
     /// Authenticate a connection, then serve its multiplexed SOCKS5 streams and
@@ -444,14 +486,17 @@ impl ProxyServer {
         // server behavior — including the duplicate-server self-block below. The
         // ALPN is not a credential, so without the signature gate an
         // unauthenticated peer could trip self-block + shutdown.
-        let client_key = self.verify_client_auth(&hello, &connection);
+        let auth = self.verify_client_auth(&hello, &connection).await;
         let blocked = self.is_client_blocked(&remote_id);
-        let client_key = match client_key {
-            Some(client_key) if !blocked => client_key,
-            _ => {
+        let (client_key, authorized_until) = match auth {
+            ClientAuth::Admitted { key, until } if !blocked => (key, until),
+            refused => {
                 let reason = if blocked {
                     log::warn!("Rejecting {remote_id}: node id is blocklisted (duplicate id)");
                     "node id is blocklisted (duplicate id previously detected)"
+                } else if matches!(refused, ClientAuth::Expired) {
+                    log::warn!("Rejecting {remote_id}: {REJECT_EXPIRED}");
+                    REJECT_EXPIRED
                 } else {
                     log::warn!("Rejecting {remote_id}: public-key authentication failed");
                     "public-key authentication failed"
@@ -566,14 +611,27 @@ impl ProxyServer {
         }
 
         // Serve SOCKS5 streams and the heartbeat concurrently until either ends
-        // (connection closed, or heartbeat liveness lost). `_guard` cleans the
-        // registry on return via Drop.
+        // (connection closed, or heartbeat liveness lost) or the client's
+        // authorization does. `_guard` cleans the registry on return via Drop.
         let socks = self.serve_socks(&connection, remote_id);
         let heartbeat =
             server_heartbeat_loop(send, recv, self.registry.clone(), remote_id, conn_seq);
+        let expiry =
+            (self.authorized_clients).until_expired(&client_key, authorized_until, EXPIRY_RECHECK);
         tokio::select! {
             r = socks => r,
             r = heartbeat => r,
+            ended = expiry => {
+                log::info!(
+                    "Closing the connection from {remote_id}: {}",
+                    match ended {
+                        Admission::Expired { .. } => "its client's authorization expired",
+                        _ => "its client is no longer authorized",
+                    }
+                );
+                connection.close(CLOSE_EXPIRED.into(), b"authorization expired");
+                Ok(())
+            }
         }
     }
 

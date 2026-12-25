@@ -33,7 +33,14 @@ pub struct ServerConfig {
     /// The authorized-clients file (ssh-`authorized_keys` style: one client's
     /// `mldsa87-id:...` public key ID per line, optionally followed by a
     /// comment naming the client). Always a file — there is no inline list.
+    /// Not with `expiring_clients_db`: a server is in one mode or the other.
     pub authorized_clients_file: Option<PathBuf>,
+    /// The expiring-clients database, which puts the server in its other
+    /// mode: every client is admitted until its own date, at most
+    /// [`MAX_AUTHORIZATION`] ahead, and the dates are set with `flextunnel
+    /// server clients add`/`renew` while the server runs. Not with
+    /// `authorized_clients_file`.
+    pub expiring_clients_db: Option<PathBuf>,
     /// Custom relay URL(s) for failover.
     pub relay_urls: Option<Vec<String>>,
     /// Shared bearer token sent to every custom relay's WebSocket upgrade. Only
@@ -223,7 +230,12 @@ pub struct ClientConfig {
 pub struct ResolvedServer {
     pub secret_file: Option<PathBuf>,
     pub auth_key_file: Option<PathBuf>,
+    /// The authorized-clients file; never set together with
+    /// `expiring_clients_db`.
     pub authorized_clients_file: Option<PathBuf>,
+    /// The expiring-clients database; never set together with
+    /// `authorized_clients_file`.
+    pub expiring_clients_db: Option<PathBuf>,
     pub relay_urls: Vec<String>,
     /// Shared bearer token for custom relays (custom relays only).
     pub relay_auth_token: Option<String>,
@@ -492,6 +504,25 @@ fn default_client_config_path() -> Option<PathBuf> {
     default_config_path("client.toml")
 }
 
+/// The longest a client's authorization runs on a server whose clients
+/// expire: `flextunnel server clients add` and `renew` set no date further
+/// ahead than this. Fixed, so that a mistyped duration or year cannot
+/// authorize a client for long.
+pub const MAX_AUTHORIZATION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// A setting's value and where it was set, the command line winning over the
+/// config file.
+fn setting_with_source<'a>(
+    cli: &'a Option<PathBuf>,
+    file: &'a Option<PathBuf>,
+) -> Option<(&'a PathBuf, &'static str)> {
+    match (cli, file) {
+        (Some(path), _) => Some((path, "command line")),
+        (None, Some(path)) => Some((path, "config file")),
+        (None, None) => None,
+    }
+}
+
 /// Merge CLI-provided values over file values over defaults for the server.
 ///
 /// `cli` carries the CLI flags as a `ServerConfig` (a field is `Some`/non-empty
@@ -502,7 +533,23 @@ pub fn resolve_server(cli: ServerConfig, file: Option<ServerConfig>) -> Result<R
 
     let secret_file = cli.secret_file.or(file.secret_file);
     let auth_key_file = cli.auth_key_file.or(file.auth_key_file);
+    // A server's clients either never expire or all do: the two sources are
+    // never combined, wherever each was set, so that a client cannot be
+    // admitted for good by a file left behind in an expiring setup.
+    if let (Some((list, list_from)), Some((db, db_from))) = (
+        setting_with_source(&cli.authorized_clients_file, &file.authorized_clients_file),
+        setting_with_source(&cli.expiring_clients_db, &file.expiring_clients_db),
+    ) {
+        anyhow::bail!(
+            "Both authorized_clients_file ({}, from the {list_from}) and expiring_clients_db \
+             ({}, from the {db_from}) are set. A server uses one or the other: its clients \
+             either never expire or all do. Remove one.",
+            list.display(),
+            db.display()
+        );
+    }
     let authorized_clients_file = cli.authorized_clients_file.or(file.authorized_clients_file);
+    let expiring_clients_db = cli.expiring_clients_db.or(file.expiring_clients_db);
 
     // Host aliases are file-only (no CLI flag). Lowercase keys so matching is
     // case-insensitive against a lowercased requested host (DNS hostnames are
@@ -563,6 +610,7 @@ pub fn resolve_server(cli: ServerConfig, file: Option<ServerConfig>) -> Result<R
         secret_file: secret_file.map(|p| expand_tilde(&p)),
         auth_key_file: auth_key_file.map(|p| expand_tilde(&p)),
         authorized_clients_file: authorized_clients_file.map(|p| expand_tilde(&p)),
+        expiring_clients_db: expiring_clients_db.map(|p| expand_tilde(&p)),
         relay_urls: cli.relay_urls.or(file.relay_urls).unwrap_or_default(),
         relay_auth_token: cli.relay_auth_token.or(file.relay_auth_token),
         relay_quic_addr_discovery: cli
@@ -1120,6 +1168,66 @@ mod tests {
         assert_eq!(r.relay_urls, vec!["https://file-relay".to_string()]);
     }
 
+    /// A server's clients come from its authorized-clients file or from its
+    /// expiring-clients database, never from both, wherever each is set.
+    #[test]
+    fn the_two_client_sources_are_never_combined() {
+        let list = || ServerConfig {
+            authorized_clients_file: Some(PathBuf::from("/etc/flextunnel/authorized_clients")),
+            ..Default::default()
+        };
+        let db = || ServerConfig {
+            expiring_clients_db: Some(PathBuf::from("~/clients.db")),
+            ..Default::default()
+        };
+        let both = || ServerConfig {
+            expiring_clients_db: db().expiring_clients_db,
+            ..list()
+        };
+
+        // Either alone stands, from the file or from the command line.
+        let r = resolve_server(ServerConfig::default(), Some(list())).unwrap();
+        assert!(r.authorized_clients_file.is_some() && r.expiring_clients_db.is_none());
+        let r = resolve_server(ServerConfig::default(), Some(db())).unwrap();
+        assert!(r.authorized_clients_file.is_none());
+        assert_eq!(
+            r.expiring_clients_db,
+            Some(expand_tilde(Path::new("~/clients.db")))
+        );
+        let r = resolve_server(db(), None).unwrap();
+        assert!(r.expiring_clients_db.is_some() && r.authorized_clients_file.is_none());
+
+        // Both, in any combination of the two places, is refused — a flag
+        // does not quietly replace the other mode's file setting.
+        for (cli, file, list_from, db_from) in [
+            (
+                ServerConfig::default(),
+                both(),
+                "config file",
+                "config file",
+            ),
+            (
+                both(),
+                ServerConfig::default(),
+                "command line",
+                "command line",
+            ),
+            (db(), list(), "config file", "command line"),
+            (list(), db(), "command line", "config file"),
+        ] {
+            let err = resolve_server(cli, Some(file)).unwrap_err().to_string();
+            assert!(err.contains("one or the other"), "{err}");
+            assert!(
+                err.contains(&format!("authorized_clients, from the {list_from}")),
+                "{err}"
+            );
+            assert!(
+                err.contains(&format!("clients.db, from the {db_from}")),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn host_aliases_parsed_and_lowercased() {
         let toml = r#"
@@ -1331,6 +1439,12 @@ mod tests {
         let s: ServerConfig = toml::from_str(server).expect("maximal server config parses");
         assert!(s.secret_file.is_some() && s.auth_key_file.is_some() && s.host_aliases.is_some());
         assert_eq!(s.relay_quic_addr_discovery, Some(false));
+        // The other mode's key, which is never set beside
+        // `authorized_clients_file`.
+        let expiring: ServerConfig =
+            toml::from_str(r#"expiring_clients_db = "~/.config/flextunnel/clients.db""#)
+                .expect("an expiring server config parses");
+        assert!(expiring.expiring_clients_db.is_some());
 
         let client = r#"
             socks_port = 1080

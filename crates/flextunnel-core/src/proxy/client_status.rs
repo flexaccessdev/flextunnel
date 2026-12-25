@@ -363,7 +363,7 @@ fn secs_until(at: Option<Instant>, now: Instant) -> Option<u64> {
 }
 
 /// `1h 02m`, `3m 07s`, `12s`.
-fn human_duration(secs: u64) -> String {
+pub(crate) fn human_duration(secs: u64) -> String {
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     if h > 0 {
         format!("{h}h {m:02}m")

@@ -40,8 +40,8 @@ pub struct ServerOptions {
     /// it proves to every client. Clients pin its fingerprint.
     pub auth_key: crate::auth::ServerKey,
     /// The clients admitted: an authorized-clients list (an empty one admits
-    /// no one), or in quick mode the one client whose public key ID was
-    /// entered.
+    /// no one), an expiring-clients store, or in quick mode the one client
+    /// whose public key ID was entered.
     pub authorized_clients: crate::auth::AuthorizedClients,
     /// Fired on the first client connection (quick mode's idle-exit timer).
     pub first_client: Option<Arc<Notify>>,
@@ -165,6 +165,10 @@ pub fn prepare(opts: ServerOptions) -> Result<PreparedServer> {
         crate::auth::AuthorizedClients::One(client) => {
             log::info!("Quick mode: the one client admitted is {client}")
         }
+        crate::auth::AuthorizedClients::Expiring(_) => log::info!(
+            "Client authorizations expire: each client is admitted until its own date, read \
+             from the expiring-clients store at every check"
+        ),
     }
     let fingerprint = auth_key.fingerprint();
 

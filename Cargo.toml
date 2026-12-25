@@ -43,12 +43,19 @@ flexaccess-iroh = { git = "https://github.com/flexaccessdev/flexaccess-iroh", ta
 # iroh's default features, with the aws-lc-rs TLS backend in place of ring (as
 # flexaccess-iroh requires: only aws-lc-rs has the ML-KEM-1024 key exchange).
 # Keeping ring out leaves rustls one process-default provider.
+# RFC 3339 dates of `flextunnel server clients` (the CLI only). The version
+# env_logger already brings in, with no time-zone database: the dates are UTC.
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 iroh = { version = "1.7.0", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
 libc = "0.2"
 log = "0.4"
 n0-future = "0.3"
 rand = "0.10"
 ratatui = "0.30"
+# The expiring-clients database (`expiring_clients_db`), in the CLI only: the
+# running server reads it while `flextunnel server clients` writes it. SQLite
+# is compiled in, so no system library is needed on any platform.
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

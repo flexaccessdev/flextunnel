@@ -21,12 +21,14 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 mod client_session;
+mod clients_db;
 mod ipc;
 mod lock;
 mod nc;
 #[cfg(windows)]
 mod pipe_security;
 mod prompt;
+mod server_clients;
 mod status;
 mod tui;
 
@@ -114,9 +116,17 @@ enum ServerAction {
         auth_key_file: Option<PathBuf>,
         /// The authorized-clients file (ssh authorized_keys style: one
         /// client's `mldsa87-id:...` public key ID per line, optionally
-        /// followed by a comment naming the client).
+        /// followed by a comment naming the client). Not with
+        /// --expiring-clients-db: a server uses one or the other.
         #[arg(long)]
         authorized_clients_file: Option<PathBuf>,
+        /// The expiring-clients database, in place of the authorized-clients
+        /// file: every client is admitted until its own date, at most 30 days
+        /// ahead, and is disconnected when it passes. `flextunnel server
+        /// clients` adds, renews, lists and removes them while the server
+        /// runs.
+        #[arg(long, value_name = "FILE", conflicts_with = "authorized_clients_file")]
+        expiring_clients_db: Option<PathBuf>,
         /// Custom relay server URL(s) for failover (repeatable).
         #[arg(long = "relay-url")]
         relay_urls: Vec<String>,
@@ -153,9 +163,20 @@ enum ServerAction {
         #[arg(
             long,
             conflicts_with_all = ["config", "default_config", "secret_file",
-                "auth_key_file", "authorized_clients_file"]
+                "auth_key_file", "authorized_clients_file", "expiring_clients_db"]
         )]
         quick: bool,
+    },
+    /// Manage the clients of a server whose client authorizations expire
+    /// (its `expiring_clients_db`): add, renew, list and remove them while
+    /// the server runs. Name the database with --db, or the server's config
+    /// with -c or --default-config.
+    #[command(arg_required_else_help = true)]
+    Clients {
+        #[command(flatten)]
+        location: server_clients::Location,
+        #[command(subcommand)]
+        action: server_clients::ClientsAction,
     },
 }
 
@@ -306,6 +327,10 @@ fn main() -> Result<()> {
         Command::Client {
             action: ClientAction::Nc { host, port },
         } => nc::run(host, port),
+        // Reads or writes the database and exits: no runtime, no network.
+        Command::Server {
+            action: ServerAction::Clients { location, action },
+        } => server_clients::run(location, action),
         Command::GenerateIrohKey {
             output,
             force,
@@ -347,6 +372,7 @@ async fn run_async(command: Command) -> Result<()> {
                     secret_file,
                     auth_key_file,
                     authorized_clients_file,
+                    expiring_clients_db,
                     relay_urls,
                     relay_auth_token,
                     relay_quic_addr_discovery,
@@ -409,6 +435,7 @@ async fn run_async(command: Command) -> Result<()> {
                 secret_file,
                 auth_key_file,
                 authorized_clients_file,
+                expiring_clients_db,
                 relay_urls: (!relay_urls.is_empty()).then_some(relay_urls),
                 relay_auth_token,
                 relay_quic_addr_discovery,
@@ -583,7 +610,9 @@ async fn run_server(r: config::ResolvedServer, quick: Option<QuickServer>) -> Re
 
     // Likewise its authentication key, and the clients it admits: a quick
     // server has no key files, only the key it made and the one client whose
-    // public key ID was entered.
+    // public key ID was entered. A regular server's clients are those of its
+    // expiring-clients database or of its authorized-clients file, never of
+    // both (`config::resolve_server` refuses the two together).
     let (auth_key, authorized_clients) = match &quick {
         Some(q) => (
             q.auth_key.clone(),
@@ -591,11 +620,14 @@ async fn run_server(r: config::ResolvedServer, quick: Option<QuickServer>) -> Re
         ),
         None => (
             resolve_server_auth_key(r.auth_key_file.as_deref())?,
-            auth::AuthorizedClients::List(match &r.authorized_clients_file {
-                Some(path) => auth::load_authorized_clients(path)
-                    .context("Failed to load the authorized-clients file")?,
-                None => Default::default(),
-            }),
+            match (&r.expiring_clients_db, &r.authorized_clients_file) {
+                (Some(path), _) => expiring_clients(path)?,
+                (None, Some(path)) => auth::AuthorizedClients::List(
+                    auth::load_authorized_clients(path)
+                        .context("Failed to load the authorized-clients file")?,
+                ),
+                (None, None) => auth::AuthorizedClients::List(Default::default()),
+            },
         ),
     };
     // Quick mode arms an idle-exit timer; the server fires this on the first
@@ -674,6 +706,30 @@ async fn run_server(r: config::ResolvedServer, quick: Option<QuickServer>) -> Re
 
     close_or_exit(running.close()).await;
     res
+}
+
+/// The clients of a server whose client authorizations expire: its database,
+/// opened to be read at every check from here on, with a word on how its
+/// clients stand now.
+fn expiring_clients(path: &Path) -> Result<auth::AuthorizedClients> {
+    let db = clients_db::ClientsDb::open_read_only(path)?;
+    let clients = db.list()?;
+    let now = std::time::SystemTime::now();
+    let expired = clients.iter().filter(|c| c.expires_at <= now).count();
+    log::info!(
+        "Expiring clients ({}): {} authorized, {expired} expired. Manage them while the server \
+         runs with: flextunnel server clients --db {}",
+        path.display(),
+        clients.len() - expired,
+        path.display()
+    );
+    if clients.len() == expired {
+        log::warn!(
+            "No client is authorized right now: every client is refused until one is added or \
+             renewed (flextunnel server clients add <PUBLIC_KEY_ID> --for 30d)."
+        );
+    }
+    Ok(auth::AuthorizedClients::Expiring(Arc::new(db)))
 }
 
 /// Load a regular server's authentication key from its key file — the only
@@ -1189,5 +1245,242 @@ mod cli_tests {
         assert!(help.contains("start"));
         assert!(help.contains("control"));
         assert!(help.contains("help"));
+    }
+
+    /// `--expiring-clients-db` puts the server in its other mode, so it is
+    /// never taken beside the authorized-clients file, nor by a quick server,
+    /// which has neither.
+    #[test]
+    fn start_takes_one_source_of_clients() {
+        let start = |rest: &[&str]| {
+            Args::try_parse_from(
+                ["flextunnel", "server", "start"]
+                    .into_iter()
+                    .chain(rest.iter().copied()),
+            )
+        };
+        let Ok(Args {
+            command:
+                Command::Server {
+                    action:
+                        ServerAction::Start {
+                            expiring_clients_db,
+                            authorized_clients_file,
+                            ..
+                        },
+                },
+        }) = start(&["--expiring-clients-db", "clients.db"])
+        else {
+            panic!("server start --expiring-clients-db should parse");
+        };
+        assert_eq!(expiring_clients_db, Some(PathBuf::from("clients.db")));
+        assert_eq!(authorized_clients_file, None);
+
+        for both in [
+            &[
+                "--expiring-clients-db",
+                "clients.db",
+                "--authorized-clients-file",
+                "clients",
+            ][..],
+            &["--expiring-clients-db", "clients.db", "--quick"],
+        ] {
+            let Err(error) = start(both) else {
+                panic!("{both:?} must be rejected");
+            };
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{both:?}");
+        }
+    }
+
+    /// `server clients <args>`, parsed and run as the command line would.
+    fn clients(args: &[&str]) -> Result<()> {
+        let args = ["flextunnel", "server", "clients"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Args::try_parse_from(args)?.command {
+            Command::Server {
+                action: ServerAction::Clients { location, action },
+            } => server_clients::run(location, action),
+            _ => panic!("not a clients command"),
+        }
+    }
+
+    /// The public key ID of a client key made from `seed`.
+    fn client_id(seed: u8) -> String {
+        let key = flextunnel_core::flexaccess_keys::PrivateKey::from_seed(&[seed; 32]).unwrap();
+        key.public_key().id().to_string()
+    }
+
+    fn clap_kind(result: Result<()>) -> ErrorKind {
+        let error = result.expect_err("the arguments must be rejected");
+        error
+            .downcast_ref::<clap::Error>()
+            .expect("a clap error")
+            .kind()
+    }
+
+    #[test]
+    fn clients_commands_need_a_date_given_one_way() {
+        let id = client_id(1);
+        for action in [&["add", &id][..], &["renew", "laptop"]] {
+            let with = |rest: &[&str]| {
+                clients(&[action, &["--db", "/nonexistent/clients.db"], rest].concat())
+            };
+            assert_eq!(clap_kind(with(&[])), ErrorKind::MissingRequiredArgument);
+            assert_eq!(
+                clap_kind(with(&["--for", "1d", "--until", "2027-01-01T00:00:00Z"])),
+                ErrorKind::ArgumentConflict
+            );
+            for bad in [
+                &["--for", "soon"][..],
+                &["--for", "30"],
+                &["--until", "tomorrow"],
+                &["--until", "2027-01-01"],
+            ] {
+                assert_eq!(clap_kind(with(bad)), ErrorKind::ValueValidation, "{bad:?}");
+            }
+        }
+        // A mistyped public key ID is refused where it is read.
+        let mut mistyped = id.clone();
+        mistyped.pop();
+        assert_eq!(
+            clap_kind(clients(&["add", &mistyped, "--for", "1d", "--db", "x.db"])),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            clap_kind(clients(&[])),
+            ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+    }
+
+    /// The four commands against one database, as an operator runs them,
+    /// with the 30-day limit holding for `add` and `renew` alike, given as a
+    /// duration or as a date.
+    #[test]
+    fn clients_are_managed_from_the_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clients.db");
+        let db = path.to_str().unwrap();
+        let (laptop, phone) = (client_id(1), client_id(2));
+        let dates = || -> Vec<(String, std::time::SystemTime)> {
+            let clients = clients_db::ClientsDb::open_read_only(&path)
+                .unwrap()
+                .list()
+                .unwrap();
+            clients
+                .into_iter()
+                .map(|c| (c.name, c.expires_at))
+                .collect()
+        };
+        let from_now = |days: u64| {
+            let date = std::time::SystemTime::now() + Duration::from_secs(days * 86_400);
+            jiff::Timestamp::try_from(date).unwrap().to_string()
+        };
+        let too_long = |result: Result<()>| {
+            let error = result
+                .expect_err("more than 30 days must be refused")
+                .to_string();
+            assert!(error.contains("30 days at most"), "{error}");
+        };
+
+        // Nothing is there to list, renew or remove, and none of them makes it.
+        assert!(clients(&["list", "--db", db]).is_err());
+        assert!(clients(&["renew", "laptop", "--for", "1d", "--db", db]).is_err());
+        assert!(clients(&["remove", "laptop", "--db", db]).is_err());
+        assert!(!path.exists());
+
+        // Past the limit, `add` adds nothing — not even the database.
+        too_long(clients(&[
+            "add", &laptop, "--name", "laptop", "--for", "31d", "--db", db,
+        ]));
+        too_long(clients(&[
+            "add",
+            &laptop,
+            "--until",
+            &from_now(31),
+            "--db",
+            db,
+        ]));
+        assert!(!path.exists());
+
+        clients(&[
+            "add", &laptop, "--name", "laptop", "--for", "30d", "--db", db,
+        ])
+        .unwrap();
+        clients(&["add", &phone, "--until", &from_now(1), "--db", db]).unwrap();
+        clients(&["list", "--db", db]).unwrap();
+        clients(&["list", "--json", "--db", db]).unwrap();
+        let added = dates();
+        assert_eq!(added.len(), 2);
+        assert_eq!((added[0].0.as_str(), added[1].0.as_str()), ("", "laptop"));
+        // The same client again is `renew`'s to do.
+        assert!(clients(&["add", &laptop, "--for", "1d", "--db", db]).is_err());
+
+        // Past the limit, `renew` leaves the date as it was.
+        too_long(clients(&["renew", "laptop", "--for", "5w", "--db", db]));
+        too_long(clients(&[
+            "renew",
+            &phone,
+            "--until",
+            &from_now(400),
+            "--db",
+            db,
+        ]));
+        assert_eq!(dates(), added);
+
+        // A renewal counts from now, whatever was left: here it shortens.
+        clients(&["renew", "laptop", "--for", "2d", "--db", db]).unwrap();
+        clients(&["renew", &phone, "--for", "3d", "--db", db]).unwrap();
+        let renewed = dates();
+        assert_eq!(
+            (renewed[0].0.as_str(), renewed[1].0.as_str()),
+            ("laptop", "")
+        );
+        assert!(renewed[0].1 < added[1].1, "30 days left became 2");
+        assert!(renewed[1].1 > added[0].1, "1 day left became 3");
+
+        clients(&["remove", &phone, "--db", db]).unwrap();
+        clients(&["remove", "laptop", "--db", db]).unwrap();
+        assert!(dates().is_empty());
+        assert!(clients(&["remove", "laptop", "--db", db]).is_err());
+    }
+
+    /// The database is named itself or through the server's config, whose
+    /// `expiring_clients_db` it is; a config of the other mode has none.
+    #[test]
+    fn clients_commands_find_the_database_through_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clients.db");
+        let expiring = dir.path().join("expiring.toml");
+        std::fs::write(
+            &expiring,
+            format!("expiring_clients_db = {:?}\n", path.to_str().unwrap()),
+        )
+        .unwrap();
+        let listed = dir.path().join("listed.toml");
+        std::fs::write(
+            &listed,
+            "authorized_clients_file = \"./authorized_clients\"\n",
+        )
+        .unwrap();
+        let (expiring, listed) = (expiring.to_str().unwrap(), listed.to_str().unwrap());
+
+        // The location flags go before or after the action.
+        clients(&["-c", expiring, "add", &client_id(1), "--for", "1d"]).unwrap();
+        clients(&["add", &client_id(2), "--for", "1d", "-c", expiring]).unwrap();
+        let held = clients_db::ClientsDb::open_read_only(&path)
+            .unwrap()
+            .list()
+            .unwrap();
+        assert_eq!(held.len(), 2);
+
+        let error = clients(&["list", "-c", listed]).unwrap_err().to_string();
+        assert!(error.contains("sets no expiring_clients_db"), "{error}");
+        let error = clients(&["list"]).unwrap_err().to_string();
+        assert!(error.contains("--db <FILE>"), "{error}");
+        assert_eq!(
+            clap_kind(clients(&["list", "-c", expiring, "--db", "x.db"])),
+            ErrorKind::ArgumentConflict
+        );
     }
 }
