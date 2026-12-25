@@ -29,15 +29,16 @@ auth_key_file = "./server-auth.key"
 # every client; restart it after adding clients.
 authorized_clients_file = "./authorized_clients"
 
-# Expiring clients — the other mode, in place of authorized_clients_file (the
+# Expiring clients (beta: the commands and the database may still change
+# between releases) — the other mode, in place of authorized_clients_file (the
 # server refuses to start with both set). Every client is admitted until its
 # own date, at most 30 days ahead, and is disconnected when it passes. The
 # server keeps the dates in this database, which it creates and no other
 # program opens. The commands below ask the running server to change them, as
 # the user it runs as, naming it by the EndpointId it logs at startup; nothing
 # needs a restart:
-#   flextunnel server clients add <PUBLIC_KEY_ID> --name laptop --for 30d --server <ENDPOINT_ID>
-#   flextunnel server clients renew laptop --for 30d --server <ENDPOINT_ID>
+#   flextunnel server clients add <PUBLIC_KEY_ID> --name laptop --for 21d --server <ENDPOINT_ID>
+#   flextunnel server clients set-expiry laptop --by +7d --server <ENDPOINT_ID>
 #   flextunnel server clients list --server <ENDPOINT_ID>
 #   flextunnel server clients remove laptop --server <ENDPOINT_ID>
 # expiring_clients_db = "./clients.db"
