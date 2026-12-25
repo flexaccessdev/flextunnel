@@ -173,9 +173,12 @@ for a date (`--until`); the server reads the client's date and replaces it in
 one transaction, and counts time added to a date that has passed from its
 clock instead, so that `+7d` gives an expired client seven days. No date is
 set more than `MAX_AUTHORIZATION` (30 days) from now, so that a mistyped one
-cannot authorize a client for long, and none at or before now: a client is
-cut off by `remove`. The limit is fixed. It logs every client added, given a
-new date and removed. `list` is
+cannot authorize a client for long; the limit is fixed. `add` sets a date
+ahead and no other. `set-expiry` also sets one that has passed, by a change
+or as the date itself, and nothing limits how far back, short of 1970, the
+earliest date the database stores: that expires the client and leaves it
+listed, to be given a date again, where `remove` forgets it. It logs every
+client added, given a new date and removed. `list` is
 asked for a page at a time (`--limit`, 100 unless told and 1000 at most, past
 the first `--offset`), of all the clients or of those that have expired or
 have not on the server's clock (`--expired`, `--not-expired`), and answered
@@ -209,8 +212,9 @@ The server asks the store, never a copy of it:
   (60 s) before then (`AuthorizedClients::until_expired`). When the date has
   passed, or the client is gone from the store, the server closes the
   connection with code 3; a later date set before the date keeps it. A client
-  removed, or whose date is moved earlier than the one it connected under,
-  is so dropped within `EXPIRY_RECHECK` of the change rather than at once.
+  removed, or whose date is moved earlier than the one it connected under
+  (into the past as well), is so dropped within `EXPIRY_RECHECK` of the
+  change rather than at once.
 
 A store that cannot be read admits nobody at the handshake, and leaves a
 connected client until the last date it gave. So does one that is slow to

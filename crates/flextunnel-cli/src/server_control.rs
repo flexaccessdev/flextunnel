@@ -217,15 +217,25 @@ impl Expiry {
                 bail!("--for {} is too long: {}", exact(secs), limit())
             }
             Expiry::ForSecs(secs) => Ok(now + Duration::from_secs(secs)),
-            Expiry::Until(seconds) => until_date(seconds, now),
+            Expiry::Until(seconds) => {
+                let date = until_date(seconds, now)?;
+                if date <= now {
+                    bail!("--until {} is not in the future", timestamp(date));
+                }
+                Ok(date)
+            }
         }
     }
 }
 
 impl ExpiryChange {
-    /// The date this makes of `was`, the date a client has, at `now`: in the
-    /// future, and no further than [`MAX_AUTHORIZATION`], as any date a
-    /// command sets is. Both are whole seconds, and so is the date.
+    /// The date this makes of `was`, the date a client has, at `now`: no
+    /// further ahead than [`MAX_AUTHORIZATION`], as any date a command sets
+    /// is, and as far in the past as it is asked for, back to 1970, the
+    /// earliest date that is stored. A date that has passed expires the
+    /// client, which stays a client of the server: the way to end an
+    /// authorization and keep it for a later date. Both are whole seconds,
+    /// and so is the date.
     fn date(self, was: SystemTime, now: SystemTime) -> Result<SystemTime> {
         let secs = match self {
             ExpiryChange::Until(seconds) => return until_date(seconds, now),
@@ -246,10 +256,9 @@ impl ExpiryChange {
         };
         let change = format!("--by {sign}{}", exact(by.as_secs()));
         let date = date.with_context(|| format!("{change} is out of range"))?;
-        if date <= now {
+        if date < UNIX_EPOCH {
             bail!(
-                "{change} would end the authorization at {}, which is not in the future; a \
-                 client is cut off by removing it",
+                "{change} would end the authorization at {}, and no date before 1970 is kept",
                 timestamp(date)
             );
         }
@@ -275,15 +284,12 @@ fn limit() -> String {
     )
 }
 
-/// The date `--until` gave as `seconds` of Unix time, if at `now` it is in
-/// the future and no further than [`MAX_AUTHORIZATION`].
+/// The date `--until` gave as `seconds` of Unix time, if at `now` it is no
+/// further ahead than [`MAX_AUTHORIZATION`].
 fn until_date(seconds: u64, now: SystemTime) -> Result<SystemTime> {
     let date = UNIX_EPOCH
         .checked_add(Duration::from_secs(seconds))
         .context("--until is out of range")?;
-    if date <= now {
-        bail!("--until {} is not in the future", timestamp(date));
-    }
     let latest = now + MAX_AUTHORIZATION;
     if date > latest {
         bail!(
@@ -674,11 +680,10 @@ mod tests {
         }
     }
 
-    /// No new date ends an authorization in the past or at the present
-    /// second, nor more than 30 days ahead: the date is left for the
-    /// command to be given again.
+    /// No new date ends an authorization more than 30 days ahead: the date
+    /// is left for the command to be given again.
     #[test]
-    fn a_new_date_is_ahead_by_thirty_days_at_most() {
+    fn a_new_date_is_thirty_days_ahead_at_most() {
         let was = now() + 10 * DAYS;
         assert_eq!(by_days(20).date(was, now()).unwrap(), now() + 30 * DAYS);
         for too_long in [
@@ -708,9 +713,6 @@ mod tests {
             let err = err.unwrap_err().to_string();
             assert!(err.starts_with(named), "{err}");
         }
-        let err = ExpiryChange::BySecs(-(10 * DAY as i64) - minute).date(was, now());
-        let err = err.unwrap_err().to_string();
-        assert!(err.starts_with("--by -10d 1m would end"), "{err}");
         let err = Expiry::ForSecs(30 * DAY + MINUTE).date(now()).unwrap_err();
         assert!(
             err.to_string().starts_with("--for 30d 1m is too long"),
@@ -720,32 +722,54 @@ mod tests {
         // Expired, the 30 days are all there to give.
         assert!(by_days(30).date(now() - DAYS, now()).is_ok());
         assert!(by_days(31).date(now() - DAYS, now()).is_err());
+    }
 
-        assert_eq!(
-            ExpiryChange::BySecs(-(10 * DAY as i64) + 1)
-                .date(was, now())
-                .unwrap(),
-            now() + Duration::from_secs(1)
-        );
-        for (was, too_early) in [
-            (was, by_days(-10)),
-            (was, by_days(-11)),
-            (was, ExpiryChange::BySecs(i64::MIN)),
-            (was, ExpiryChange::Until(unix(now()))),
-            // Already expired: no earlier date is ahead.
-            (now() - DAYS, ExpiryChange::BySecs(-60)),
+    /// A new date may have passed, by a moment or by years: that expires the
+    /// client, and nothing limits how far back, short of the earliest date
+    /// that is stored.
+    #[test]
+    fn a_new_date_may_be_in_the_past() {
+        let was = now() + 10 * DAYS;
+        for (was, change, date) in [
+            // To the present second, which has passed as the server reads it.
+            (was, by_days(-10), now()),
+            (was, by_days(-11), now() - DAYS),
+            (was, by_days(-410), now() - 400 * DAYS),
+            (was, ExpiryChange::Until(unix(now())), now()),
+            (was, ExpiryChange::Until(unix(now() - DAYS)), now() - DAYS),
+            (
+                was,
+                ExpiryChange::Until(1_000_000_000),
+                UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+            ),
+            (was, ExpiryChange::Until(0), UNIX_EPOCH),
+            // Already expired, and moved further back.
+            (
+                now() - DAYS,
+                ExpiryChange::BySecs(-60),
+                now() - DAYS - Duration::from_secs(60),
+            ),
+            (now() - DAYS, ExpiryChange::Until(0), UNIX_EPOCH),
         ] {
-            let err = too_early.date(was, now()).unwrap_err().to_string();
+            assert_eq!(change.date(was, now()).unwrap(), date, "{change:?}");
+        }
+        // The first second there is to store, and none before it.
+        let since_1970 = unix(was) as i64;
+        assert_eq!(
+            ExpiryChange::BySecs(-since_1970).date(was, now()).unwrap(),
+            UNIX_EPOCH
+        );
+        for too_early in [-since_1970 - 1, -since_1970 - 60 * DAY as i64, i64::MIN] {
+            let err = ExpiryChange::BySecs(too_early).date(was, now());
+            let err = err.unwrap_err().to_string();
             assert!(
-                err.contains("not in the future") || err.contains("out of range"),
-                "{too_early:?}: {err}"
+                err.contains("no date before 1970") || err.contains("out of range"),
+                "{too_early}: {err}"
             );
         }
-        let err = by_days(-11).date(was, now()).unwrap_err().to_string();
-        assert!(
-            err.starts_with("--by -11d would end the authorization at 2026-12-31T00:00:00Z"),
-            "{err}"
-        );
+        let err = ExpiryChange::BySecs(-since_1970 - DAY as i64).date(was, now());
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("at 1969-12-31T00:00:00Z"), "{err}");
     }
 
     #[test]
@@ -1015,14 +1039,6 @@ mod tests {
         too_long(served.ask(set_expiry("laptop", by_days(1))).await);
         too_long(served.ask(set_expiry(&phone, by_days(30))).await);
         too_long(served.ask(set_expiry(&phone, to_from_now(400))).await);
-        // So it does when the date would no longer be ahead.
-        for (client, into_the_past) in [(phone.as_str(), by_days(-2)), ("laptop", by_days(-30))] {
-            let error = served
-                .ask(set_expiry(client, into_the_past))
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("not in the future"), "{error}");
-        }
         assert_eq!(served.dates(), added);
 
         // A change moves the date the client has, earlier or later, by
@@ -1058,6 +1074,31 @@ mod tests {
             }
             other => panic!("expected ExpirySet, got {other:?}"),
         }
+
+        // A date that has passed is set as any other, however far back, by
+        // a change or as the date itself: the client is expired, and still
+        // a client.
+        let long_ago = whole_seconds(SystemTime::now() - 4000 * DAYS);
+        for (client, into_the_past, date) in [
+            (phone.as_str(), by_days(-4), moved[1].1 - 4 * DAYS),
+            ("laptop", ExpiryChange::Until(unix(long_ago)), long_ago),
+        ] {
+            match served.ask(set_expiry(client, into_the_past)).await.unwrap() {
+                Response::ExpirySet { after, .. } => {
+                    assert_eq!(after.expires_at, date);
+                    assert!(after.expires_at < SystemTime::now());
+                }
+                other => panic!("expected ExpirySet, got {other:?}"),
+            }
+        }
+        let expired = served.dates();
+        assert_eq!(
+            expired,
+            [
+                ("laptop".to_string(), long_ago),
+                (String::new(), moved[1].1 - 4 * DAYS)
+            ]
+        );
 
         match served.ask(remove(&phone)).await.unwrap() {
             Response::Removed { client } => assert_eq!(client.public_key_id, phone),
@@ -1177,8 +1218,13 @@ mod tests {
         assert_eq!(names(Show::Expired).await, ["tablet"]);
         assert_eq!(names(Show::NotExpired).await, ["phone", "laptop"]);
 
-        // Expired, a client has no earlier date to be moved to.
-        assert!(served.ask(set_expiry("tablet", by_days(-1))).await.is_err());
+        // A date ahead moved into the past puts its client among the
+        // expired, and an expired one is moved further back as readily.
+        served.ask(set_expiry("phone", by_days(-2))).await.unwrap();
+        served.ask(set_expiry("tablet", by_days(-1))).await.unwrap();
+        assert_eq!(names(Show::Expired).await, ["tablet", "phone"]);
+        assert_eq!(names(Show::NotExpired).await, ["laptop"]);
+        served.ask(set_expiry("phone", by_days(1))).await.unwrap();
         assert_eq!(names(Show::Expired).await, ["tablet"]);
 
         // Given time, the expired one is among the others, with the time it

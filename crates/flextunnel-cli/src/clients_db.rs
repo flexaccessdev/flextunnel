@@ -396,7 +396,7 @@ fn unix_seconds(time: SystemTime) -> Result<i64> {
 pub const LATEST_DATE: u64 = 253_402_300_799;
 
 /// A stored date. The server writes none more than 30 days ahead, and none
-/// before now: one before the epoch reads as the epoch, long expired either
+/// before 1970: one before the epoch reads as the epoch, long expired either
 /// way, and one past [`LATEST_DATE`] as that, as far from expiring.
 fn from_unix_seconds(seconds: i64) -> SystemTime {
     let seconds = u64::try_from(seconds).unwrap_or(0).min(LATEST_DATE);

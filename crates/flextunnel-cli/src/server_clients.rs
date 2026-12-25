@@ -49,9 +49,11 @@ pub enum ClientsAction {
         server: Server,
     },
     /// Move a client's date, expired or not: later or earlier by a duration,
-    /// or to a date and time. The new date is ahead of now, by 30 days at
-    /// most. A connected client stays connected; an expired one can connect
-    /// again.
+    /// or to a date and time. The new date is 30 days ahead at most, and as
+    /// far in the past as it is given. With a date ahead a connected client
+    /// stays connected, and an expired one can connect again. With one that
+    /// has passed the client is expired: the server disconnects it within a
+    /// minute, and it stays listed for a later date.
     #[command(arg_required_else_help = true)]
     SetExpiry {
         /// The client's name or its public key ID.
@@ -142,7 +144,8 @@ pub struct ExpiryChange {
         value_parser = parse_change
     )]
     by: Option<i64>,
-    /// The date and time itself, RFC 3339 (2027-01-31T17:00:00Z).
+    /// The date and time itself, RFC 3339 (2027-01-31T17:00:00Z): ahead, or
+    /// one that has passed.
     #[arg(long, value_name = "TIME")]
     until: Option<Timestamp>,
 }
@@ -165,8 +168,7 @@ impl ExpiryChange {
 fn until_second(until: Timestamp) -> Result<u64> {
     match u64::try_from(until.as_second()) {
         Ok(second) => Ok(second),
-        // Before 1970.
-        Err(_) => bail!("--until {until} is not in the future"),
+        Err(_) => bail!("--until {until} is before 1970, the earliest date a server keeps"),
     }
 }
 
@@ -547,8 +549,13 @@ mod tests {
             change(None, Some("2027-01-01T00:00:00.999Z")).unwrap(),
             Until(NOW)
         );
+        // A time that has passed is asked for like any other, back to 1970.
+        assert_eq!(
+            change(None, Some("1970-01-01T00:00:00Z")).unwrap(),
+            Until(0)
+        );
         let error = change(None, Some("1969-12-31T23:59:59Z")).unwrap_err();
-        assert!(error.to_string().contains("not in the future"), "{error}");
+        assert!(error.to_string().contains("before 1970"), "{error}");
     }
 
     /// The server is asked for what the command was given: a duration to
@@ -577,7 +584,7 @@ mod tests {
             Asked::Until(NOW + 1)
         );
         let error = until("1969-12-31T23:59:59Z").unwrap_err().to_string();
-        assert!(error.contains("not in the future"), "{error}");
+        assert!(error.contains("before 1970"), "{error}");
     }
 
     #[test]
