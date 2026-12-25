@@ -417,14 +417,27 @@ fn handle(clients: &ClientsDb, request: Request, now: SystemTime) -> Result<Resp
 pub async fn request(server: &EndpointId, request: &Request) -> Result<Response> {
     request_at(&address(server)?, request)
         .await
-        .map_err(|e| match e.downcast_ref::<NotServing>() {
-            Some(_) => anyhow::anyhow!(
-                "No flextunnel server {server} is taking client commands from this user. Either \
-                 it is not running, or it runs as another user, or its client authorizations do \
-                 not expire (its config sets no expiring_clients_db)."
-            ),
-            None => e,
-        })
+        .map_err(|e| explained(server, e))
+}
+
+/// `error` as the command reports it: what only [`request`] can say of it,
+/// which knows the server asked, said in full.
+fn explained(server: &EndpointId, error: anyhow::Error) -> anyhow::Error {
+    if error.is::<NotServing>() {
+        anyhow::anyhow!(
+            "No flextunnel server {server} is taking client commands from this user. Either it \
+             is not running, or it runs as another user, or its client authorizations do not \
+             expire (its config sets no expiring_clients_db)."
+        )
+    } else if error.is::<NoAnswer>() {
+        // A change may have been made all the same.
+        anyhow::anyhow!(
+            "{error}. See how its clients stand with: flextunnel server clients list --server \
+             {server}"
+        )
+    } else {
+        error
+    }
 }
 
 /// Nothing serves the address asked.
@@ -439,6 +452,19 @@ impl std::fmt::Display for NotServing {
 
 impl std::error::Error for NotServing {}
 
+/// The server took the request and has not answered it in time.
+#[derive(Debug)]
+struct NoAnswer;
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = ANSWER_TIMEOUT.as_secs();
+        write!(f, "The server did not answer in {seconds} seconds")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 async fn request_at(address: &Address, request: &Request) -> Result<Response> {
     let stream = match tokio::time::timeout(CONNECT_TIMEOUT, local_socket::open(address)).await {
         Ok(Ok(stream)) => stream,
@@ -451,12 +477,7 @@ async fn request_at(address: &Address, request: &Request) -> Result<Response> {
     match tokio::time::timeout(ANSWER_TIMEOUT, answer).await {
         Ok(Ok(Response::Error { message })) => bail!(message),
         Ok(response) => response,
-        // A change may have been made all the same.
-        Err(_) => bail!(
-            "The server did not answer in {} seconds. See how its clients stand with: \
-             flextunnel server clients list",
-            ANSWER_TIMEOUT.as_secs()
-        ),
+        Err(_) => Err(NoAnswer.into()),
     }
 }
 
@@ -1022,6 +1043,27 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left, ["clients.db"]);
+    }
+
+    /// A command that got no answer is told how to see where its clients
+    /// stand, with the command as it has to be typed: for the server asked.
+    #[test]
+    fn an_unanswered_command_names_its_server() {
+        let server = flextunnel_core::iroh::SecretKey::generate().public();
+        let error = explained(&server, NoAnswer.into()).to_string();
+        assert!(
+            error.starts_with("The server did not answer in 10 seconds."),
+            "{error}"
+        );
+        assert!(
+            error.ends_with(&format!("flextunnel server clients list --server {server}")),
+            "{error}"
+        );
+        let error = explained(&server, NotServing.into()).to_string();
+        assert!(error.contains(&server.to_string()), "{error}");
+        // Any other error is the server's own, or the channel's, as it is.
+        let error = explained(&server, anyhow::anyhow!("--for 31d is too long"));
+        assert_eq!(error.to_string(), "--for 31d is too long");
     }
 
     /// The channel's name is the server's own: another identity's is another.
