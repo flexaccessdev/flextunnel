@@ -77,39 +77,27 @@ impl ClientsDb {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         // Under the write lock, so that two servers creating the file at
         // once cannot both find it empty.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let objects: i64 = tx.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
-        if objects == 0 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| unreadable(path, e))?;
+        // Only a file with nothing in it is new. One with a byte in it is a
+        // database already, somebody's, even while it holds no table: it is
+        // checked as it stands and never written to before it passes. (The
+        // length is the file's own: under this lock SQLite counts a first
+        // page that it has not written yet.)
+        let length = std::fs::metadata(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?
+            .len();
+        if length == 0 {
             log::info!("Creating the expiring-clients database {}", path.display());
             tx.execute_batch(SCHEMA)?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else {
+            check(&tx, path)?;
         }
         tx.commit()
             .with_context(|| format!("Failed to set up {}", path.display()))?;
-        Self::opened(path, conn)
-    }
-
-    fn opened(path: &Path, conn: Connection) -> Result<Self> {
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        let pragma = |name: &str| -> Result<i32> {
-            conn.pragma_query_value(None, name, |r| r.get(0))
-                .with_context(|| format!("Failed to read {}", path.display()))
-        };
-        let (application, version) = (pragma("application_id")?, pragma("user_version")?);
-        if application != APPLICATION_ID {
-            bail!(
-                "{} is not a flextunnel expiring-clients database",
-                path.display()
-            );
-        }
-        if version != SCHEMA_VERSION {
-            bail!(
-                "{} is an expiring-clients database of another flextunnel version (schema \
-                 {version}, this one reads {SCHEMA_VERSION})",
-                path.display()
-            );
-        }
         Ok(Self {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
@@ -224,6 +212,71 @@ impl ExpiringClients for ClientsDb {
             .with_context(|| format!("Failed to read {}", self.path.display()))?;
         Ok(seconds.map(from_unix_seconds))
     }
+}
+
+/// Whether the database at `path`, which has something in it, is this one:
+/// marked as it (`application_id`), at the schema this build reads
+/// (`user_version`), and holding what that schema has. Anything else is told
+/// apart in the error — another application's file, another version's, or
+/// this one damaged — and nothing is written to it.
+fn check(conn: &Connection, path: &Path) -> Result<()> {
+    let pragma = |name: &str| -> Result<i32> {
+        conn.pragma_query_value(None, name, |r| r.get(0))
+            .map_err(|e| unreadable(path, e))
+    };
+    let (application, version) = (pragma("application_id")?, pragma("user_version")?);
+    if application != APPLICATION_ID {
+        bail!(
+            "{} is not a flextunnel expiring-clients database: it is another application's \
+             SQLite database, or one that no application has marked as its own \
+             (application_id {application:#010x}). It was not changed. Name a file that does \
+             not exist yet, and the server creates it.",
+            path.display()
+        );
+    }
+    if version != SCHEMA_VERSION {
+        bail!(
+            "{} is an expiring-clients database of another flextunnel version (schema \
+             {version}, this one reads {SCHEMA_VERSION})",
+            path.display()
+        );
+    }
+    for (kind, name) in [("table", "clients"), ("index", "clients_name")] {
+        let there: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+                params![kind, name],
+                |r| r.get(0),
+            )
+            .map_err(|e| unreadable(path, e))?;
+        if !there {
+            bail!(
+                "{} is damaged: it is marked as a flextunnel expiring-clients database, but \
+                 its {kind} `{name}` is missing. It was not changed. Restore it from a backup, \
+                 or move it away and the server starts a new one with no client in it.",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Why the file at `path` could not be read as a database.
+fn unreadable(path: &Path, error: rusqlite::Error) -> anyhow::Error {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    let what = match error.sqlite_error_code() {
+        Some(NotADatabase) => "is not a SQLite database, so not a flextunnel expiring-clients \
+                               database. It was not changed"
+            .to_string(),
+        Some(DatabaseCorrupt) => "is a damaged SQLite database. Restore it from a backup, or \
+                                  move it away and the server starts a new one with no client \
+                                  in it"
+            .to_string(),
+        _ => {
+            return anyhow::Error::new(error).context(format!("Failed to read {}", path.display()));
+        }
+    };
+    anyhow::anyhow!("{} {what}", path.display())
 }
 
 /// The file `path` names, as SQLite is given it: in full. SQLite reads some
@@ -609,13 +662,99 @@ mod tests {
         // Not a database at all.
         let text = dir.path().join("authorized_clients");
         std::fs::write(&text, format!("{} laptop\n", id(1))).unwrap();
-        assert!(ClientsDb::open(&text).is_err());
+        let err = ClientsDb::open(&text).unwrap_err().to_string();
+        assert!(err.contains("not a SQLite database"), "{err}");
         // And it is left as it was.
         assert!(
             std::fs::read_to_string(&text)
                 .unwrap()
                 .ends_with(" laptop\n")
         );
+    }
+
+    /// The two marks a database carries, which say whose it is.
+    fn marks(path: &Path) -> (i32, i32) {
+        let conn = Connection::open(path).unwrap();
+        let pragma = |name: &str| conn.pragma_query_value(None, name, |r| r.get(0)).unwrap();
+        (pragma("application_id"), pragma("user_version"))
+    }
+
+    /// Only a file with nothing in it is made the database. A SQLite
+    /// database that holds no table is still somebody's — another
+    /// application's, marked as its own, or this one's with its table gone —
+    /// and is refused as it stands, with nothing in it changed.
+    #[test]
+    fn only_a_file_with_nothing_in_it_is_made_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // No file, and a file of no bytes: both are new.
+        let new = dir.path().join("new.db");
+        ClientsDb::open(&new).unwrap();
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        ClientsDb::open(&empty).unwrap();
+        for path in [&new, &empty] {
+            assert_eq!(marks(path), (APPLICATION_ID, SCHEMA_VERSION));
+            assert!(ClientsDb::open(path).unwrap().all().unwrap().is_empty());
+        }
+
+        // Another application's database with no table in it, marked as its
+        // own or not marked at all.
+        for (name, application, version) in [
+            ("marked.db", 0x1234_5678, 7),
+            ("versioned.db", 0, 3),
+            ("unmarked.db", 0, 0),
+        ] {
+            let path = dir.path().join(name);
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "application_id", application)
+                .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            // Written, with or without marks: a database of one empty page.
+            conn.execute_batch("CREATE TABLE t (x); DROP TABLE t; VACUUM")
+                .unwrap();
+            drop(conn);
+            let before = std::fs::read(&path).unwrap();
+            assert!(!before.is_empty());
+
+            let err = ClientsDb::open(&path).unwrap_err().to_string();
+            assert!(
+                err.contains("not a flextunnel expiring-clients database"),
+                "{name}: {err}"
+            );
+            assert!(err.contains("another application"), "{name}: {err}");
+            assert_eq!(marks(&path), (application, version), "{name}");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "{name} must be left as it was"
+            );
+        }
+
+        // This database with its table gone, or its index: damaged, and not
+        // made anew over what is left of it.
+        for (name, damage) in [
+            ("no-table.db", "DROP TABLE clients"),
+            ("no-index.db", "DROP INDEX clients_name"),
+        ] {
+            let path = dir.path().join(name);
+            let db = ClientsDb::open(&path).unwrap();
+            db.add(&id(1), "laptop", in_seconds(60)).unwrap();
+            drop(db);
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(damage)
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+
+            let err = ClientsDb::open(&path).unwrap_err().to_string();
+            assert!(err.contains("is damaged"), "{name}: {err}");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "{name} must be left as it was"
+            );
+        }
     }
 
     #[test]

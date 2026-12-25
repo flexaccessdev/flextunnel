@@ -142,7 +142,11 @@ setup:
   admitted until the file changes and the server restarts.
 - `expiring_clients_db`: every client is admitted until its own date. The
   dates live in a SQLite database that the server process creates and opens,
-  and nothing else does. Each client's date is `NOT NULL`: this mode has no
+  and nothing else does. It creates one only where there is no file, or a
+  file with nothing in it; any other file has to be this database already
+  (its `application_id` and `user_version`, and its table), and one that is
+  another application's, another version's or damaged is refused by name and
+  left as it was. Each client's date is `NOT NULL`: this mode has no
   client that never expires. A row is a public key ID, a date and an optional
   name, nothing else. The name is one DNS label in lowercase, the rule a
   destination's name follows, checked by the server and again by the table
