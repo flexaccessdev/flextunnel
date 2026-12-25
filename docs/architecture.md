@@ -140,9 +140,11 @@ setup:
 
 - `authorized_clients_file`: the clients of the file, loaded at startup and
   admitted until the file changes and the server restarts.
-- `expiring_clients_db`: every client is admitted until its own date. The
-  dates live in a SQLite database that the server process creates and opens,
-  and nothing else does. It creates one only where there is no file, or a
+- `expiring_clients_db` (beta: the commands, the control channel and the
+  database's schema may still change between releases, and the help, the
+  startup log, `server.toml.example` and the user guide say so): every client
+  is admitted until its own date. The dates live in a SQLite database that
+  the server process creates and opens, and nothing else does. It creates one only where there is no file, or a
   file with nothing in it; any other file has to be this database already
   (its `application_id` and `user_version`, and its table), and one that is
   another application's, another version's or damaged is refused by name and

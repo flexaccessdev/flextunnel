@@ -122,12 +122,12 @@ enum ServerAction {
         /// --expiring-clients-db: a server uses one or the other.
         #[arg(long)]
         authorized_clients_file: Option<PathBuf>,
-        /// The expiring-clients database, in place of the authorized-clients
-        /// file: every client is admitted until its own date, at most 30 days
-        /// ahead, and is disconnected when it passes. The server keeps them
-        /// in this file, which it creates; `flextunnel server clients` asks
-        /// the running server to add and list them, set their dates and
-        /// remove them.
+        /// Beta. The expiring-clients database, in place of the
+        /// authorized-clients file: every client is admitted until its own
+        /// date, at most 30 days ahead, and is disconnected when it passes.
+        /// The server keeps them in this file, which it creates; `flextunnel
+        /// server clients` asks the running server to add and list them, set
+        /// their dates and remove them.
         #[arg(long, value_name = "FILE", conflicts_with = "authorized_clients_file")]
         expiring_clients_db: Option<PathBuf>,
         /// Custom relay server URL(s) for failover (repeatable).
@@ -170,10 +170,11 @@ enum ServerAction {
         )]
         quick: bool,
     },
-    /// Manage the clients of a running server whose client authorizations
-    /// expire (its `expiring_clients_db`): add and list them, set their dates
-    /// and remove them, by asking that server, named with --server by the EndpointId it logs
-    /// at startup. Run as the user the server runs as.
+    /// Beta. Manage the clients of a running server whose client
+    /// authorizations expire (its `expiring_clients_db`): add and list them,
+    /// set their dates and remove them, by asking that server, named with
+    /// --server by the EndpointId it logs at startup. Run as the user the
+    /// server runs as.
     #[command(arg_required_else_help = true)]
     Clients {
         #[command(subcommand)]
@@ -744,7 +745,7 @@ fn expiring_clients(
     let (clients, expired) = db.counts(std::time::SystemTime::now())?;
     let control = server_control::spawn(own_id, db.clone())?;
     log::info!(
-        "Expiring clients ({}): {} authorized, {expired} expired. Manage them while the server \
+        "Expiring clients (beta, {}): {} authorized, {expired} expired. Manage them while the server \
          runs with: flextunnel server clients list --server {own_id}",
         path.display(),
         clients - expired
