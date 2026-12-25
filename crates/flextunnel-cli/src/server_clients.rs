@@ -112,7 +112,8 @@ pub struct Expiry {
 
 impl Expiry {
     /// The date this asks for, counted from `now`: in the future, and no
-    /// further than [`MAX_AUTHORIZATION`].
+    /// further than [`MAX_AUTHORIZATION`]. It is a whole second, as `now` is
+    /// taken to be, so that the date checked here is the date stored.
     fn date(&self, now: SystemTime) -> Result<SystemTime> {
         let latest = now + MAX_AUTHORIZATION;
         let limit = || {
@@ -138,6 +139,10 @@ impl Expiry {
             (None, Some(until)) => {
                 let date = SystemTime::try_from(until)
                     .map_err(|_| anyhow::anyhow!("--until {until} is out of range"))?;
+                // Without its fraction, which is not stored: checked with it,
+                // a time later in the present second would pass as a date
+                // ahead and be stored as one already here.
+                let date = whole_seconds(date);
                 if date <= now {
                     bail!("--until {until} is not in the future");
                 }
@@ -449,10 +454,30 @@ mod tests {
     #[test]
     fn an_until_date_is_in_the_future() {
         assert!(until(now() + Duration::from_secs(1)).date(now()).is_ok());
-        for past in [now(), now() - DAYS] {
+        for past in [
+            now(),
+            now() - DAYS,
+            // Later in the present second: stored, it would be `now`.
+            now() + Duration::from_millis(1),
+            now() + Duration::from_millis(999),
+        ] {
             let err = until(past).date(now()).unwrap_err().to_string();
             assert!(err.contains("not in the future"), "{err}");
         }
+        // A fraction is dropped, as storing the date drops it.
+        let a_second = now() + Duration::from_secs(1);
+        assert_eq!(
+            until(a_second + Duration::from_millis(900))
+                .date(now())
+                .unwrap(),
+            a_second
+        );
+        assert_eq!(
+            until(now() + 30 * DAYS + Duration::from_millis(900))
+                .date(now())
+                .unwrap(),
+            now() + 30 * DAYS
+        );
     }
 
     #[test]
