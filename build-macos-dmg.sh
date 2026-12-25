@@ -34,6 +34,8 @@ Options:
                           for testing the signed build on this Mac.
   --unsigned              Neither sign nor notarize: for a build without an Apple
                           Developer account. Gatekeeper blocks a downloaded copy.
+  --check                 Only check that the certificate is there and that Apple
+                          accepts the notarization credentials; build nothing.
   -h, --help              Show this help.
 
 Requires cargo-packager, create-dmg (`brew install create-dmg`) and, unless
@@ -48,6 +50,7 @@ USAGE
 die() { echo "error: $*" >&2; exit 1; }
 
 TARGET=""
+CHECK=0
 SIGN=1
 NOTARIZE=1
 SIGNING_KEYCHAIN=""
@@ -69,6 +72,7 @@ while [[ $# -gt 0 ]]; do
       shift 2 ;;
     --skip-notarize) NOTARIZE=0; shift ;;
     --unsigned)      SIGN=0; NOTARIZE=0; shift ;;
+    --check)         CHECK=1; shift ;;
     -h|--help)       usage; exit 0 ;;
     -*)              die "unknown option: $1 (see --help)" ;;
     *)               [[ -z "$TARGET" ]] || die "unexpected argument: $1 (see --help)"
@@ -106,6 +110,14 @@ if [[ "$SIGN" -eq 1 ]]; then
   [[ -n "$SIGN_IDENTITY" ]] || die "no 'Developer ID Application' certificate with its private key in the keychain (or pass --unsigned; see --help)"
   echo "signing with $(grep -m1 "$SIGN_IDENTITY" <<<"$IDENTITIES" | sed 's/^[^"]*//')"
 fi
+
+if [[ "$NOTARIZE" -eq 1 ]]; then
+  # Any authenticated request will do; this one changes nothing.
+  xcrun notarytool history "${NOTARY_ARGS[@]}" >/dev/null \
+    || die "Apple did not accept the notarization credentials"
+  echo "Apple accepts the notarization credentials"
+fi
+[[ "$CHECK" -eq 0 ]] || exit 0
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 

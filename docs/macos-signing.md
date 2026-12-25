@@ -39,11 +39,13 @@ Then, from a desktop session (over ssh the login keychain is locked):
 The result is `dist/macos/flextunnel-desktop-macos-arm64.dmg`.
 `--skip-notarize` signs only, and `--unsigned` builds the image without an
 Apple Developer account; Gatekeeper blocks a downloaded copy of either.
+`--check` only checks the certificate and the API key.
 
 ## The release workflow's secrets
 
-The workflow reads these repository secrets and stops before building anything
-if one is missing:
+The workflow reads these repository secrets. Its first job imports the
+certificate and has Apple check the API key, so a missing or wrong one stops the
+run before anything is built:
 
 | Secret | Value |
 | --- | --- |
@@ -66,7 +68,8 @@ gh secret set ASC_API_ISSUER_ID -R $R
 
 They are a signing identity and an API key: keep the workflow
 `workflow_dispatch`-only. The certificate goes into a keychain that lasts for
-the job, after everything has been compiled.
+the job ([`ci/gha/import-signing-key.sh`](../ci/gha/import-signing-key.sh)), in
+the build job only after everything has been compiled.
 
 ## Checking an image
 
