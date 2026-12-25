@@ -43,8 +43,9 @@ cargo packager --release -p flextunnel-desktop --formats app   # or wix
 ```
 
 The macOS `.dmg` comes from [`build-macos-dmg.sh`](../../build-macos-dmg.sh)
-at the repo root (needs `brew install create-dmg`), which wraps that `.app` and
-gives the mounted volume [`icons/dmg-volume.icns`](icons/dmg-volume.icns) — a
+at the repo root (needs `brew install create-dmg`), which signs and notarizes
+that `.app` ([`docs/macos-signing.md`](../../docs/macos-signing.md); pass
+`--unsigned` to build without an Apple Developer account), wraps it and gives the mounted volume [`icons/dmg-volume.icns`](icons/dmg-volume.icns) — a
 drive with the app icon on it. Regenerate that icon with
 `uv run icons/make-dmg-volume-icon.py` after changing the app icon.
 
