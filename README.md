@@ -126,10 +126,10 @@ Any client works with any server that speaks the same
 | Linux, macOS, Windows | [CLI](#cli) | client and server | [CLI guide](https://flexaccess.dev/flextunnel/cli#install) |
 | Containers | `ghcr.io/flexaccessdev/flextunnel` | client and server | [Server](https://flexaccess.dev/flextunnel/server#container), [client](https://flexaccess.dev/flextunnel/from-containers) |
 
-The desktop installers are unsigned, so macOS and Windows warn about a copy
-downloaded with a browser; the desktop guide shows how to avoid that. The
-mobile apps have to be signed with your own key or Apple developer team before
-they install.
+The macOS app is signed and notarized. The Windows installer is unsigned, so
+Windows warns about a copy downloaded with a browser; the desktop guide shows
+how to avoid that. The mobile apps have to be signed with your own key or Apple
+developer team before they install.
 
 The CLI binaries, and the core libraries the mobile apps link, are on the
 [Releases](https://github.com/flexaccessdev/flextunnel/releases) page with the
@@ -225,6 +225,8 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
 - [`docs/local-ci.md`](docs/local-ci.md) — clippy and tests on all three host
   platforms via `ci/all.sh`; Linux/macOS run natively on the current host and
   the other platforms use SSH.
+- [`docs/macos-signing.md`](docs/macos-signing.md) — signing and notarizing the
+  macOS app, locally and in the release workflow.
 - [`docs/benchmarks.md`](docs/benchmarks.md) — what a forward or `client nc`
   carries, what limits it, the Linux UDP buffer limit worth raising, and the
   measurements of the current version against an earlier one.
