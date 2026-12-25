@@ -14,12 +14,46 @@ on:
 permissions:
   contents: write
   packages: write
+  # A failed job cancels the others (.github/actions/cancel-run).
+  actions: write
 
 env:
   GHCR_IMAGE: ghcr.io/flexaccessdev/flextunnel
 
 jobs:
+  # First, so that a bad certificate or notarization key stops the run before
+  # anything is built or drafted.
+  check-signing:
+    runs-on: ${{ inputs.mac_runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Import the Developer ID certificate and the notarization key
+        env:
+          DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+        run: ci/gha/import-signing-key.sh
+
+      - name: Check them with Apple
+        env:
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+        run: |
+          ./build-macos-dmg.sh --check \
+            --keychain "$RUNNER_TEMP/app-signing.keychain-db" \
+            --key "$RUNNER_TEMP/AuthKey.p8" \
+            --key-id "$ASC_API_KEY_ID" \
+            --issuer "$ASC_API_ISSUER_ID"
+
+      - name: Remove the signing key
+        if: always()
+        run: ci/gha/import-signing-key.sh remove
+
   setup:
+    needs: check-signing
     runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.tag.outputs.release_tag }}
@@ -61,25 +95,6 @@ jobs:
             echo "::error::Tag ${{ steps.tag.outputs.release_tag }} already exists on remote"
             exit 1
           fi
-
-      - name: Abort if a signing secret is missing
-        # Before anything is built: the macOS desktop app is signed and
-        # notarized at the end of its job.
-        env:
-          DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 != '' }}
-          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD != '' }}
-          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 != '' }}
-          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID != '' }}
-          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID != '' }}
-        run: |
-          missing=0
-          for name in DEVELOPER_ID_CERT_P12 DEVELOPER_ID_CERT_PASSWORD ASC_API_KEY_P8 ASC_API_KEY_ID ASC_API_ISSUER_ID; do
-            if [ "${!name}" != "true" ]; then
-              echo "::error::Secret $name is not set (docs/macos-signing.md)"
-              missing=1
-            fi
-          done
-          exit "$missing"
 
       - name: Create draft release
         env:
@@ -175,6 +190,10 @@ jobs:
           name: release-${{ matrix.suffix }}
           path: target/release/flextunnel-${{ matrix.suffix }}
 
+      - name: Cancel the run if this job failed
+        if: failure()
+        uses: ./.github/actions/cancel-run
+
   build-macos:
     needs: setup
     runs-on: ${{ inputs.mac_runner }}
@@ -223,42 +242,12 @@ jobs:
 
       - name: Import the Developer ID certificate and the notarization key
         env:
-          CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
-          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
           ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
-        run: |
-          set -euo pipefail
-          umask 077
-          keychain="$RUNNER_TEMP/app-signing.keychain-db"
-          cert="$RUNNER_TEMP/developer-id.p12"
-          base64 --decode <<<"$ASC_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
-          base64 --decode <<<"$CERT_P12" > "$cert"
-
-          # The keychain lasts for this job only, and so does its password.
-          keychain_password="$(openssl rand -base64 24)"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$cert" -P "$CERT_PASSWORD" -f pkcs12 -k "$keychain" \
-            -T /usr/bin/codesign -T /usr/bin/security
-          rm -f "$cert"
-
-          # codesign only finds the key in a keychain on the search list: put
-          # this one first and keep the others (one quoted path per line).
-          existing=()
-          while IFS= read -r k; do
-            [[ -n "$k" ]] && existing+=("$k")
-          done < <(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
-          security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
-
-          # Checked before the key's access list is touched, which fails with a
-          # cryptic error when there is no key.
-          if ! security find-identity -v -p codesigning "$keychain" | grep -q "Developer ID Application"; then
-            echo "::error::No 'Developer ID Application' identity after the import: DEVELOPER_ID_CERT_P12 must be exported with its private key (docs/macos-signing.md)"
-            exit 1
-          fi
-          # Let codesign use the key without a password dialog.
-          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+        run: ci/gha/import-signing-key.sh
 
       - name: Package desktop app (.dmg, signed and notarized)
         env:
@@ -275,12 +264,8 @@ jobs:
           mv dist/macos/flextunnel-desktop-macos-arm64.dmg target/release/
 
       - name: Remove the signing key
-        # Deleting the keychain also takes it off the search list, which
-        # outlives the job on a self-hosted runner.
         if: always()
-        run: |
-          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/developer-id.p12"
+        run: ci/gha/import-signing-key.sh remove
 
       - uses: actions/upload-artifact@v7
         with:
@@ -295,6 +280,10 @@ jobs:
       - name: Save the cargo target dir (self-hosted runner, restic)
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save release-aarch64-apple-darwin
+
+      - name: Cancel the run if this job failed
+        if: failure()
+        uses: ./.github/actions/cancel-run
 
   build-ios:
     needs: setup
@@ -335,6 +324,10 @@ jobs:
       - name: Save the cargo target dir (self-hosted runner, restic)
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save release-ios
+
+      - name: Cancel the run if this job failed
+        if: failure()
+        uses: ./.github/actions/cancel-run
 
   # libflextunnel.so, each ABI on a runner with its own CPU (build-android.sh
   # builds no other). package-android merges the halves into one zip.
@@ -378,12 +371,19 @@ jobs:
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save release-android-${{ matrix.abi }}
 
+      - name: Cancel the run if this job failed
+        if: failure()
+        uses: ./.github/actions/cancel-run
+
   # One jniLibs tree for every ABI: the release asset the Android app
   # (../flextunnel-android) pins and downloads.
   package-android:
     needs: build-android
     runs-on: ubuntu-latest
     steps:
+      # For the cancel-run action.
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           pattern: android-jnilibs-*
@@ -401,6 +401,10 @@ jobs:
         with:
           name: release-android
           path: libflextunnel-android.zip
+
+      - name: Cancel the run if this job failed
+        if: failure()
+        uses: ./.github/actions/cancel-run
 
   build-windows:
     needs: setup
@@ -441,6 +445,10 @@ jobs:
         with:
           name: release-desktop-windows-amd64
           path: target/release/flextunnel-desktop-windows-amd64.msi
+
+      - name: Cancel the run if this job failed
+        if: failure()
+        uses: ./.github/actions/cancel-run
 
   publish-release:
     needs: [setup, build-linux, build-macos, build-ios, package-android, build-windows]

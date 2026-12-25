@@ -1,0 +1,16 @@
+name: Cancel the run
+description: >-
+  Stop the run's other jobs, which GitHub leaves running when one fails. The
+  last step of a job whose failure makes the rest pointless, under
+  `if: failure()`. Needs the `actions: write` permission.
+runs:
+  using: composite
+  steps:
+    # curl, not gh: the manylinux containers have no gh.
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        echo "::error::This job failed; cancelling the run"
+        curl -sSf -X POST -H "Authorization: Bearer $GH_TOKEN" \
+          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
