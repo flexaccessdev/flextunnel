@@ -116,8 +116,9 @@ A Unix remote keeps its target directory between runs. The Windows VM keeps
 none, like GitHub Actions' cache: the driver restores the run's target
 directory from this repo's newest matching restic snapshot, keyed on the lock
 and toolchain files and the VM's `rustc -vV`, and after a passing run whose key
-missed it saves one pruned to third-party dependencies, keeping the repo's
-three newest. restic runs on the VM, which has to have it (devtools'
+missed, or that built something the snapshot lacks, it saves one, keeping the
+repo's three newest. Only the crates that changed since the snapshot, and what
+depends on them, are rebuilt. restic runs on the VM, which has to have it (devtools'
 `ci/windows/cache.ps1 provision`); a run fails without it. Drivers lock the
 workspace during CI and cache cleanup; if a terminated run leaves a lock,
 confirm it has stopped before using the removal command printed by the driver.
