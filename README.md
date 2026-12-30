@@ -224,7 +224,8 @@ The desktop app is built with `cargo build --release -p flextunnel-desktop`
   boundaries, and reference constants.
 - [`docs/local-ci.md`](docs/local-ci.md) — clippy and tests on all three host
   platforms via `ci/all.sh`; Linux/macOS run natively on the current host and
-  the other platforms use SSH.
+  the other platforms use SSH. Also releasing without GitHub Actions, with
+  `scripts/publish-release.sh`.
 - [`docs/macos-signing.md`](docs/macos-signing.md) — signing and notarizing the
   macOS app, locally and in the release workflow.
 - [`docs/benchmarks.md`](docs/benchmarks.md) — what a forward or `client nc`

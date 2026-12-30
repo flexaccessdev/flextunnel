@@ -4,7 +4,9 @@ The desktop app's `.dmg` is signed with an Apple **Developer ID**, notarized by
 Apple and stapled, both the image and the app inside it, so a copy downloaded
 with a browser opens without a Gatekeeper warning.
 [`build-macos-dmg.sh`](../build-macos-dmg.sh) does all of it; the **Release
-(Manual)** workflow (`.github/workflows/release.yml`) runs the same script.
+(Manual)** workflow (`.github/workflows/release.yml`) and
+[`scripts/publish-release.sh`](local-ci.md#releasing-without-github-actions) run
+the same script.
 
 The app is distributed outside the App Store and uses no restricted
 entitlement, so it needs no App ID and no provisioning profile. It is signed
@@ -40,6 +42,15 @@ The result is `dist/macos/flextunnel-desktop-macos-arm64.dmg`.
 `--skip-notarize` signs only, and `--unsigned` builds the image without an
 Apple Developer account; Gatekeeper blocks a downloaded copy of either.
 `--check` only checks the certificate and the API key.
+
+`scripts/publish-release.sh` signs on macvm, in its desktop session, with the
+certificate and the notarytool profile in that Mac's login keychain. The profile
+is `s3player-notary`, the team's one there (`notary_profile` in
+[`ci/unix/release.sh`](../ci/unix/release.sh)). To check both without building:
+
+```sh
+ci/unix/remote.sh -H macvm run ./build-macos-dmg.sh --check --notary-profile s3player-notary
+```
 
 ## The release workflow's secrets
 

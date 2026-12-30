@@ -128,5 +128,36 @@ Local hosts use their installed Rust/Xcode versions and OS environments, which
 can differ from GitHub runners. Use `doctor` to inspect a remote host.
 
 Release builds, installer packaging, release uploads and Docker images are not
-checked here. They have additional build and packaging failure modes and are
-covered by the release workflows.
+checked here. They have additional build and packaging failure modes, which a
+test build of the release (below) covers.
+
+## Releasing without GitHub Actions
+
+`scripts/publish-release.sh` makes the release that
+[`release.yml`](../.github/workflows/release.yml) makes, on our own machines
+through the sibling `../devtools` checkout, for when GitHub Actions is down or
+has no runner:
+
+```sh
+scripts/publish-release.sh --build-only                      # test build: publishes nothing
+scripts/publish-release.sh --build-only --only macos-arm64   # ...of one target
+scripts/publish-release.sh                                   # build, then publish
+```
+
+It releases the version in `Cargo.toml` from the tip of the current branch, a
+prerelease from any branch but `main`, and publishes only once every target is
+built. Like the workflow, it runs no clippy and no tests: run `ci/all.sh` first.
+
+| Target | Built on | Assets |
+| --- | --- | --- |
+| `linux-amd64` | this machine | CLI (glibc 2.28), image, Android x86_64 |
+| `linux-arm64` | `debian-vm` | CLI (glibc 2.28), image |
+| `macos-arm64` | `macvm` | CLI, signed and notarized `.dmg`, iOS xcframework, Android arm64-v8a |
+| `windows-amd64` | `windows-ci-build` | CLI, unsigned `.msi` |
+
+What each builds is in [`ci/unix/release.sh`](../ci/unix/release.sh), and
+`ci/windows/ci.ps1 -Package` for Windows: change them together with the
+workflow. The Mac's certificate and notarization key are checked with Apple
+before anything is built for a release. A test build checks them too, but only
+signs the app: it is not notarized, so Gatekeeper blocks a downloaded copy. See
+[Signing and notarizing the macOS app](macos-signing.md).

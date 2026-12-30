@@ -124,10 +124,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 command -v create-dmg >/dev/null || die "create-dmg not found (brew install create-dmg)"
 
 TARGET_ARGS=()
-RELEASE_DIR="target/release"
+# Where cargo puts it: ci/unix/remote.sh moves the target dir out of the workspace.
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+RELEASE_DIR="$TARGET_DIR/release"
 if [[ -n "$TARGET" ]]; then
   TARGET_ARGS=(--target "$TARGET")
-  RELEASE_DIR="target/$TARGET/release"
+  RELEASE_DIR="$TARGET_DIR/$TARGET/release"
 fi
 case "${TARGET:-$(uname -m)}" in
   aarch64*|arm64) ARCH="arm64" ;;
