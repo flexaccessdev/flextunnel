@@ -1994,8 +1994,8 @@ mod tests {
         let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http.local_addr().unwrap();
-        let mut serve_socks = Box::pin(client.serve(LocalListeners::tcp(Some(socks), None)));
-        let mut serve_http = Box::pin(client.serve(LocalListeners::tcp(None, Some(http))));
+        let mut serve_socks = std::pin::pin!(client.serve(LocalListeners::tcp(Some(socks), None)));
+        let mut serve_http = std::pin::pin!(client.serve(LocalListeners::tcp(None, Some(http))));
         assert!(futures::poll!(serve_socks.as_mut()).is_pending());
         assert!(futures::poll!(serve_http.as_mut()).is_pending());
         client.close_local_listeners();
