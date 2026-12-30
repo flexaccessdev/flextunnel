@@ -1,5 +1,7 @@
 name: Release (Manual)
 
+# scripts/publish-release.sh makes the same release without GitHub Actions:
+# change ci/unix/release.sh and ci/windows/ci.ps1 (-Package) together with this.
 on:
   workflow_dispatch:
     inputs:
