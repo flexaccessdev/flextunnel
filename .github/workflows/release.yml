@@ -6,10 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       mac_runner:
-        description: "Runner for the macOS jobs: the self-hosted macvm runners, or GitHub's macos-latest when they are down or for a run from a branch other than main"
+        description: "Runner for the macOS jobs: the self-hosted macvm runners (macmini: only that Mac's), or GitHub's macos-latest when they are down or for a run from a branch other than main"
         type: choice
         options:
           - macvm
+          - macmini
           - macos-latest
         default: macvm
 
