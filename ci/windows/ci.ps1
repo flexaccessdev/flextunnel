@@ -64,7 +64,19 @@ if ($Package) {
 
     # cargo-packager downloads the WiX toolset itself. Unsigned, as in the workflow.
     Invoke-Step 'Build the desktop app' @('build', '--release', '--locked', '-p', 'flextunnel-desktop', '--target', $triple)
-    Invoke-Step 'Package the installer' @('packager', '--release', '-p', 'flextunnel-desktop', '--formats', 'wix', '--target', $triple)
+    # WiX needs a numeric product version, which a prerelease's (-alpha1) is not.
+    # Only the packager's metadata gets it, and the manifest is put back after, so
+    # the app keeps its full version and a checkout stays as it was.
+    $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+    $manifest = (Resolve-Path 'crates\flextunnel-desktop\Cargo.toml').Path
+    $original = [IO.File]::ReadAllText($manifest)
+    $section = '[package.metadata.packager]'
+    try {
+        [IO.File]::WriteAllText($manifest, $original.Replace($section, "$section`nversion = '$(($version -split '[-+]', 2)[0])'"))
+        Invoke-Step 'Package the installer' @('packager', '--release', '-p', 'flextunnel-desktop', '--formats', 'wix', '--target', $triple)
+    } finally {
+        [IO.File]::WriteAllText($manifest, $original)
+    }
     $msi = @(Get-ChildItem (Join-Path $built '*.msi'))
     if ($msi.Count -ne 1) { Write-Host "FAILED: expected one .msi in $built, found $($msi.Count)"; exit 1 }
     Copy-Item $msi[0] (Join-Path $out 'flextunnel-desktop-windows-amd64.msi')

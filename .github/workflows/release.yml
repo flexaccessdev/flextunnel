@@ -410,6 +410,14 @@ jobs:
         run: |
           cargo binstall -y --force cargo-packager@0.11.8
           cargo build --release -p flextunnel-desktop --target x86_64-pc-windows-msvc
+          # WiX needs a numeric product version, which a prerelease's (-alpha1)
+          # is not. Only the packager's metadata gets it, in this checkout, so
+          # the app keeps its full version.
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          $manifest = 'crates/flextunnel-desktop/Cargo.toml'
+          $section = '[package.metadata.packager]'
+          (Get-Content $manifest -Raw).Replace($section, "$section`nversion = '$(($version -split '[-+]', 2)[0])'") |
+            Set-Content $manifest -NoNewline
           cargo packager --release -p flextunnel-desktop --formats wix --target x86_64-pc-windows-msvc
           Move-Item target/x86_64-pc-windows-msvc/release/*.msi target/release/flextunnel-desktop-windows-amd64.msi
 
